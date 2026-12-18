@@ -226,6 +226,16 @@ jobs:
       - name: Build the native engines (universal)
         run: bash tools/build-native.sh
 
+      - name: Keep the native dependency build logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-dependency-logs
+          path: .toolchain/vcpkg-work/buildtrees/**/*.log
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Check the built native dependency versions
         run: |
           set -euo pipefail

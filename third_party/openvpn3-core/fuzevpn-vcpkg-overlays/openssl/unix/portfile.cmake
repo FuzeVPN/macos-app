@@ -140,9 +140,11 @@ vcpkg_configure_make(
     OPTIONS_DEBUG
         --debug
 )
+# build_inst_sw is an OpenSSL 3.6 target; the 3.5 branch built here has
+# build_sw (the target of this port before its update to 3.6.0).
 vcpkg_install_make(
     ${MAKEFILE_OPTIONS}
-    BUILD_TARGET build_inst_sw
+    BUILD_TARGET build_sw
 )
 vcpkg_fixup_pkgconfig()
 

@@ -420,12 +420,31 @@ if [[ "${FUZE_OFFLINE:-0}" == "1" ]]; then
   vcpkg_env+=("X_VCPKG_ASSET_SOURCES=clear;x-block-origin")
 fi
 
+# The end of every port build log written by the failed install: vcpkg only
+# names them, and a CI runner discards them with the build tree.
+show_build_logs() {
+  local marker="$1" log
+  while IFS= read -r log; do
+    if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+      printf '::group::%s\n' "${log#"$work_root/"}" >&2
+    else
+      printf -- '--- %s\n' "$log" >&2
+    fi
+    tail -n 150 "$log" >&2
+    [[ -n "${GITHUB_ACTIONS:-}" ]] && printf '::endgroup::\n' >&2
+  done < <(find "$work_root/buildtrees" -type f -name '*.log' -newer "$marker" 2>/dev/null | LC_ALL=C sort)
+  return 0
+}
+
 mkdir -p "$downloads" "$binary_cache"
 for arch in "${architectures[@]}"; do
   triplet="$(triplet_of "$arch")"
   root="$work_root/installed-$triplet"
   fuze_log "Building OpenVPN 3 Core dependencies for $arch ($triplet)"
-  env -i "${vcpkg_env[@]}" "$vcpkg_root/vcpkg" install \
+  mkdir -p "$work_root/buildtrees"
+  started_marker="$work_root/.install-started"
+  : > "$started_marker"
+  if ! env -i "${vcpkg_env[@]}" "$vcpkg_root/vcpkg" install \
     --x-manifest-root="$manifest_dir" \
     --x-install-root="$root" \
     --x-buildtrees-root="$work_root/buildtrees" \
@@ -433,7 +452,10 @@ for arch in "${architectures[@]}"; do
     --overlay-triplets="$overlay_triplets" \
     --triplet="$triplet" \
     --host-triplet="$host_triplet" \
-    "${install_options[@]}"
+    "${install_options[@]}"; then
+    show_build_logs "$started_marker"
+    fuze_die "vcpkg could not build the OpenVPN 3 Core dependencies for $triplet"
+  fi
   [[ -f "$root/$triplet/include/openssl/configuration.h" ]] || fuze_die "OpenSSL is missing for $triplet"
   grep -q '^# *define OPENSSL_NO_AUTOLOAD_CONFIG' "$root/$triplet/include/openssl/configuration.h" \
     || fuze_die "OpenSSL for $triplet was not configured with no-autoload-config"

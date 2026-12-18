@@ -6,7 +6,11 @@ and patches originate from Microsoft vcpkg revision
 recipe's MIT license. The changes are the release version, the archive
 download with its pinned SHA-512, and an unconditional `no-autoload-config`
 (the library runs in the SYSTEM service and must never load a system-wide
-`openssl.cnf`). OpenSSL retains its Apache-2.0 license.
+`openssl.cnf`). For macOS, the Unix recipe also sets the execute bit of its
+`configure` wrapper when copying it (a Windows checkout does not keep it) and
+builds the `build_sw` target: `build_inst_sw`, which the recipe uses since
+vcpkg's update to OpenSSL 3.6.0, does not exist in the 3.5 branch. OpenSSL
+retains its Apache-2.0 license.
 
 Release: <https://github.com/openssl/openssl/releases/tag/openssl-3.5.10>
 

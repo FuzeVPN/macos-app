@@ -66,6 +66,9 @@ try {
     if ($LASTEXITCODE -eq 0 -or $result -cnotlike '*changed protected term AmneziaWG*') {
       throw "Expected generator to reject protocol substitution. Output: $result"
     }
+    # The expected failure must not become the exit status of the script:
+    # the GitHub Actions pwsh wrapper ends with `exit $LASTEXITCODE`.
+    $global:LASTEXITCODE = 0
   } finally { Pop-Location }
 
   # In a checkout with the installer, mixed batches still update both catalogs.
