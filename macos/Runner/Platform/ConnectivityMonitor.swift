@@ -44,7 +44,7 @@ final class ConnectivityMonitor {
         }
     }
 
-    private func update(_ path: NWPath) {
+    private func update(_ path: Network.NWPath) {
         let satisfied = path.status == .satisfied
         let interfaces = path.availableInterfaces.map { $0.name }.sorted().joined(separator: ",")
         let gateways = path.gateways.map { "\($0)" }.sorted().joined(separator: ",")

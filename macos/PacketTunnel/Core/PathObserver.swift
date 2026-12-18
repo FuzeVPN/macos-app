@@ -69,7 +69,7 @@ final class PathObserver {
             name.hasPrefix("lo") || interface.type == .loopback
     }
 
-    private func update(_ path: NWPath) {
+    private func update(_ path: Network.NWPath) {
         let physical = path.availableInterfaces.first { interface in
             !PathObserver.isTunnel(interface) && interface.type != .other
         } ?? path.availableInterfaces.first { !PathObserver.isTunnel($0) }

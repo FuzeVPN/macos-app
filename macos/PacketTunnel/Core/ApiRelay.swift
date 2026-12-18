@@ -17,7 +17,7 @@ final class ApiRelay {
     private static let maximumPairs = 16
     private static let idleTimeout: TimeInterval = 60
     private static let chunk = 65536
-    private static let apiPort: NWEndpoint.Port = 443
+    private static let apiPort: Network.NWEndpoint.Port = 443
 
     private final class Pair {
         let inbound: NWConnection
@@ -96,7 +96,7 @@ final class ApiRelay {
 
     private func startListener(_ ready: DispatchSemaphore) -> Bool {
         let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        parameters.requiredLocalEndpoint = Network.NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
         parameters.allowLocalEndpointReuse = false
         guard let created = try? NWListener(using: parameters) else {
             TunnelLog.relay.error("relay listener_failed")
@@ -135,7 +135,7 @@ final class ApiRelay {
         return true
     }
 
-    private static func isLoopback(_ endpoint: NWEndpoint?) -> Bool {
+    private static func isLoopback(_ endpoint: Network.NWEndpoint?) -> Bool {
         guard case .hostPort(let host, _)? = endpoint else { return false }
         switch host {
         case .ipv4(let address):
@@ -271,7 +271,7 @@ final class ApiRelay {
 
 /// Numeric address text to a Network.framework host.
 enum IPAddressParser {
-    static func address(_ text: String) -> NWEndpoint.Host? {
+    static func address(_ text: String) -> Network.NWEndpoint.Host? {
         if let v4 = IPv4Address(text) { return .ipv4(v4) }
         if let v6 = IPv6Address(text) { return .ipv6(v6) }
         return nil
