@@ -34,7 +34,10 @@
         "algorithm": "SHA256",
         "hash": "781667bc5e7e89c7fb41256cefd503c33246084dbd2d095063cca1d779c3f0f6",
         "destination": "pkg/sky_engine",
-        "prefix": "sky_engine/"
+        "prefix": "sky_engine/",
+        "outside_prefix": [
+          "LICENSE.zip_old_location.md"
+        ]
       },
       {
         "name": "flutter-89c39edf-flutter-gpu.zip",
@@ -42,7 +45,10 @@
         "algorithm": "SHA256",
         "hash": "5d222f47b02dac040bc8a3a0c60384bb992e656ee5a6cecd7ce797d086dcac90",
         "destination": "pkg/flutter_gpu",
-        "prefix": "flutter_gpu/"
+        "prefix": "flutter_gpu/",
+        "outside_prefix": [
+          "LICENSE.zip_old_location.md"
+        ]
       },
       {
         "name": "flutter-material-fonts-3012db47f313.zip",
@@ -73,7 +79,10 @@
         "algorithm": "SHA256",
         "hash": null,
         "destination": "dart-sdk",
-        "prefix": "dart-sdk/"
+        "prefix": "dart-sdk/",
+        "outside_prefix": [
+          "LICENSE.dart_sdk_archive.md"
+        ]
       },
       {
         "name": "flutter-89c39edf-darwin-arm64-artifacts.zip",
@@ -213,7 +222,10 @@
         "algorithm": "SHA256",
         "hash": null,
         "destination": "dart-sdk",
-        "prefix": "dart-sdk/"
+        "prefix": "dart-sdk/",
+        "outside_prefix": [
+          "LICENSE.dart_sdk_archive.md"
+        ]
       },
       {
         "name": "flutter-89c39edf-darwin-x64-artifacts.zip",

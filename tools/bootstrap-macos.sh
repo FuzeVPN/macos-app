@@ -267,7 +267,23 @@ class Context(object):
                     try:
                         subprocess.check_call(["/usr/bin/unzip", "-o", "-q", archive, "-d", unpack])
                         top = prefix.rstrip("/")
-                        if not valid_relative(top) or "/" in top or sorted(os.listdir(unpack)) != [top]:
+                        # The Flutter tool unzips such an archive into its
+                        # cache, so a file beside the prefix (the Dart SDK
+                        # archive licence) stays outside the tree. Only the
+                        # regular files the entry names are accepted there.
+                        outside = artifact.get("outside_prefix", [])
+                        if not isinstance(outside, list) or not all(
+                                isinstance(name, str) and valid_relative(name) and "/" not in name
+                                and name != top for name in outside):
+                            die("invalid outside_prefix list for " + artifact["name"])
+                        entries = sorted(os.listdir(unpack))
+                        extra = [name for name in entries if name != top]
+                        if (not valid_relative(top) or "/" in top or top not in entries
+                                or not os.path.isdir(os.path.join(unpack, top))
+                                or os.path.islink(os.path.join(unpack, top))
+                                or any(name not in outside for name in extra)
+                                or any(os.path.islink(os.path.join(unpack, name))
+                                       or not os.path.isfile(os.path.join(unpack, name)) for name in extra)):
                             die("%s does not hold exactly the directory %s" % (artifact["name"], prefix))
                         os.rmdir(staging)
                         os.rename(os.path.join(unpack, top), staging)
