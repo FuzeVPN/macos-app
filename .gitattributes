@@ -1,0 +1,16 @@
+# Text files are checked out with LF everywhere: the build scripts run under
+# macOS bash, and the hash-pinned Xray patch must apply byte for byte.
+* text=auto eol=lf
+
+# Generated files must stay byte-identical on every checkout.
+lib/l10n/generated_catalogs.dart text eol=lf
+macos/engine/xray-macos.patch text eol=lf
+macos/Runner.xcodeproj/project.pbxproj text eol=lf
+
+# Binary assets.
+*.png binary
+*.icns binary
+*.ttf binary
+*.otf binary
+*.ico binary
+*.a binary

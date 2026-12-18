@@ -1,0 +1,505 @@
+{
+  "schema_version": 1,
+  "platform": "macos",
+  "flutter": {
+    "version": "3.47.9",
+    "dart_version": "3.13.7",
+    "repository": "https://github.com/flutter/flutter.git",
+    "tag": "3.47.9",
+    "commit": "c197ca5199e9ee5661e865596c9c07294dfab51c",
+    "engine": "89c39edfdfae2949f6806e4a315c0c08522238b7"
+  },
+  "flutter_artifacts": {
+    "comment": "Archives the Flutter tool installs into bin/cache for macOS builds, per host architecture (Apple silicon: darwin-arm64, Intel: darwin-x64). A null hash is not recorded yet: tools/bootstrap-macos.sh refuses it unless --allow-unpinned-flutter-artifacts is given, and then writes the measured values to build/flutter-artifact-pins.<host>.json for review (docs/development.md).",
+    "universal": [
+      {
+        "name": "flutter-89c39edf-flutter-patched-sdk.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/flutter_patched_sdk.zip",
+        "algorithm": "SHA256",
+        "hash": "65f95eb1a3e2034c87dc701d42d71dea3b493b678d70940dccceb86ef6eb3151",
+        "destination": "artifacts/engine/common",
+        "prefix": ""
+      },
+      {
+        "name": "flutter-89c39edf-flutter-patched-sdk-product.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/flutter_patched_sdk_product.zip",
+        "algorithm": "SHA256",
+        "hash": "22a67cf5f4922dce11e747b91f9c504ab6f92aef5df5fa0276c30356a9e64f5a",
+        "destination": "artifacts/engine/common",
+        "prefix": ""
+      },
+      {
+        "name": "flutter-89c39edf-sky-engine.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/sky_engine.zip",
+        "algorithm": "SHA256",
+        "hash": "781667bc5e7e89c7fb41256cefd503c33246084dbd2d095063cca1d779c3f0f6",
+        "destination": "pkg/sky_engine",
+        "prefix": "sky_engine/"
+      },
+      {
+        "name": "flutter-89c39edf-flutter-gpu.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/flutter_gpu.zip",
+        "algorithm": "SHA256",
+        "hash": "5d222f47b02dac040bc8a3a0c60384bb992e656ee5a6cecd7ce797d086dcac90",
+        "destination": "pkg/flutter_gpu",
+        "prefix": "flutter_gpu/"
+      },
+      {
+        "name": "flutter-material-fonts-3012db47f313.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/fonts/3012db47f3130e62f7cc0beabff968a33cbec8d8/fonts.zip",
+        "algorithm": "SHA256",
+        "hash": "e56fa8e9bb4589fde964be3de451f3e5b251e4a1eafb1dc98d94add034dd5a86",
+        "destination": "artifacts/material_fonts",
+        "prefix": ""
+      },
+      {
+        "name": "flutter-gradle-wrapper-fd5c1f2c0135.tgz",
+        "url": "https://storage.googleapis.com/flutter_infra_release/gradle-wrapper/fd5c1f2c013565a3bea56ada6df9d2b8e96d56aa/gradle-wrapper.tgz",
+        "algorithm": "SHA256",
+        "hash": "31e9428baf1a2b2f485f1110c5899f852649b33d46a2e9b07f9d17752d50190a",
+        "destination": "artifacts/gradle_wrapper",
+        "prefix": "",
+        "format": "tgz",
+        "exclude": [
+          "gradle/wrapper/gradle-wrapper.properties",
+          "NOTICE"
+        ]
+      }
+    ],
+    "darwin-arm64": [
+      {
+        "name": "flutter-89c39edf-dart-sdk-darwin-arm64.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/dart-sdk-darwin-arm64.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "dart-sdk",
+        "prefix": "dart-sdk/"
+      },
+      {
+        "name": "flutter-89c39edf-darwin-arm64-artifacts.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-arm64/artifacts.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-framework.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64/framework.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-gen-snapshot.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64/gen_snapshot.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-profile-framework.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64-profile/framework.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64-profile",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-profile-artifacts.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64-profile/artifacts.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64-profile",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-profile-gen-snapshot.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64-profile/gen_snapshot.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64-profile",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-release-framework.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64-release/framework.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64-release",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-release-artifacts.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64-release/artifacts.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64-release",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-release-gen-snapshot.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64-release/gen_snapshot.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64-release",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-arm64-font-subset.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-arm64/font-subset.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      }
+    ],
+    "darwin-x64": [
+      {
+        "name": "flutter-89c39edf-dart-sdk-darwin-x64.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/dart-sdk-darwin-x64.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "dart-sdk",
+        "prefix": "dart-sdk/"
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-artifacts.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64/artifacts.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-framework.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64/framework.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-gen-snapshot.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64/gen_snapshot.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-profile-framework.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64-profile/framework.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64-profile",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-profile-artifacts.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64-profile/artifacts.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64-profile",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-profile-gen-snapshot.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64-profile/gen_snapshot.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64-profile",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-release-framework.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64-release/framework.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64-release",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-release-artifacts.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64-release/artifacts.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64-release",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-release-gen-snapshot.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64-release/gen_snapshot.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64-release",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      },
+      {
+        "name": "flutter-89c39edf-darwin-x64-font-subset.zip",
+        "url": "https://storage.googleapis.com/flutter_infra_release/flutter/89c39edfdfae2949f6806e4a315c0c08522238b7/darwin-x64/font-subset.zip",
+        "algorithm": "SHA256",
+        "hash": null,
+        "destination": "artifacts/engine/darwin-x64",
+        "prefix": "",
+        "remove_basenames": [
+          "entitlements.txt",
+          "without_entitlements.txt",
+          "unsigned_binaries.txt"
+        ]
+      }
+    ]
+  },
+  "flutter_artifact_trees": {
+    "comment": "SHA-256 tree digests (Get-FuzeArtifactTreeDigest of the Windows repository, extended with symbolic links) of bin/cache destinations. The universal digests are shared with the Windows application.",
+    "universal": {
+      "artifacts/engine/common": "75646ed3c269a735b359637d9f3d111f8ec227ade11cecc5cc6b785f63784720",
+      "pkg/sky_engine": "aa9528570a6d3cc2cfea1ab858f26313d5a12477dda9b1b4e017ffb6efa3f28a",
+      "pkg/flutter_gpu": "b11bfa81469f47f975200f63828fddf7a71ba086c0f89183c153dbc667442257",
+      "artifacts/material_fonts": "5253230f3373c48db5a3b58d0634fd979f2f445bd975bced35097e1c1c34ea51",
+      "artifacts/gradle_wrapper": "c200319f4bf221b1e6ba6b07749ce88a33a09a7aea031a7bdc8b47960c41835b"
+    },
+    "darwin-arm64": {
+      "dart-sdk": null,
+      "artifacts/engine/darwin-x64": null,
+      "artifacts/engine/darwin-x64-profile": null,
+      "artifacts/engine/darwin-x64-release": null
+    },
+    "darwin-x64": {
+      "dart-sdk": null,
+      "artifacts/engine/darwin-x64": null,
+      "artifacts/engine/darwin-x64-profile": null,
+      "artifacts/engine/darwin-x64-release": null
+    }
+  },
+  "go": {
+    "version": "1.27.4",
+    "darwin": {
+      "arm64": {
+        "name": "go1.27.4.darwin-arm64.tar.gz",
+        "url": "https://go.dev/dl/go1.27.4.darwin-arm64.tar.gz",
+        "algorithm": "SHA256",
+        "hash": "91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4",
+        "sha256": "91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4"
+      },
+      "amd64": {
+        "name": "go1.27.4.darwin-amd64.tar.gz",
+        "url": "https://go.dev/dl/go1.27.4.darwin-amd64.tar.gz",
+        "algorithm": "SHA256",
+        "hash": "2b799377704ef12db39bd254995d5c348c9cc8d86562ca817724390e56c38f43",
+        "sha256": "2b799377704ef12db39bd254995d5c348c9cc8d86562ca817724390e56c38f43"
+      }
+    },
+    "goroot": ".toolchain/go1.27.4"
+  },
+  "go_modules": {
+    "module": "fuzevpn/macos/engine",
+    "directory": "macos/engine",
+    "require": {
+      "github.com/amnezia-vpn/amneziawg-go/v3": "v3.1.20260814",
+      "github.com/xtls/xray-core": "v1.260327.1-0.20261109052709-676eaf66f8f0",
+      "golang.org/x/net": "v0.62.0",
+      "golang.org/x/sys": "v0.49.0"
+    },
+    "indirect": {
+      "github.com/refraction-networking/utls": "v1.8.3-0.20261108164504-a13c59ffe98b",
+      "github.com/xtls/reality": "v0.0.0-20261108101329-4bb46b2afd8b",
+      "golang.org/x/crypto": "v0.58.0",
+      "google.golang.org/grpc": "v1.85.0",
+      "google.golang.org/protobuf": "v1.36.12",
+      "github.com/apernet/quic-go": "v0.61.1-0.20260806010916-184d081eef3e"
+    },
+    "comment": "go.sum in macos/engine is authoritative for module content hashes; these entries mirror go.mod for review."
+  },
+  "xray": {
+    "module": "github.com/xtls/xray-core",
+    "version": "v1.260327.1-0.20261109052709-676eaf66f8f0",
+    "commit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
+    "stealth_build": "26.11.9",
+    "patch": "macos/engine/xray-macos.patch",
+    "patched_files_sha256": {
+      "app/proxyman/inbound/worker.go": "111c19dfda5e299a091f0c66380a5d84a250c2cee1849a5636ae1795f016ca44",
+      "transport/internet/reality/reality.go": "5e71e68a5bc8ec366f9b9da48499aab04f23dd5a982f0300fcbb3129bf68e3f8",
+      "common/platform/platform.go": "6132f452cb905065675e7c5bcb5de1a99cf39f3ac03f34bfe36d7c6a586828c5",
+      "transport/internet/splithttp/dialer.go": "3a7e02b5664e8662b0996772d6021fb94a096bfad5e367e9645297fe56c838fc"
+    }
+  },
+  "xcode": {
+    "version": "16.4",
+    "build": "16F6",
+    "minimum": "16.0",
+    "runner": "macos-15",
+    "intel_runner": "macos-15-intel",
+    "path": "/Applications/Xcode_16.4.app"
+  },
+  "macos": {
+    "deployment_target": "13.0",
+    "archs": [
+      "arm64",
+      "x86_64"
+    ],
+    "bundle_identifier": "com.fuzevpn.mac",
+    "tunnel_bundle_identifier": "com.fuzevpn.mac.tunnel",
+    "app_name": "FuzeVPN"
+  },
+  "tray_manager_upstream": {
+    "name": "tray_manager-0.5.3.tar.gz",
+    "url": "https://pub.dev/api/archives/tray_manager-0.5.3.tar.gz",
+    "algorithm": "SHA256",
+    "hash": "1a659b08baa6e9b91ef8ce16eda37740de398be1c4cf322b8a1ddfef25c68c5a"
+  },
+  "vcpkg": {
+    "repository": "https://github.com/microsoft/vcpkg.git",
+    "commit": "7e43e0768a5af180a9cf75d87d692dce1b9da34f",
+    "manifest": "third_party/openvpn3-core/vcpkg.json",
+    "overlays": "third_party/openvpn3-core/fuzevpn-vcpkg-overlays",
+    "triplets": [
+      "arm64-osx-fuzevpn",
+      "x64-osx-fuzevpn"
+    ],
+    "overlay_triplets": "tools/vcpkg-triplets",
+    "comment": "The vcpkg tool is built from source by bootstrap-vcpkg.sh at this commit; no prebuilt vcpkg binary is used on macOS."
+  },
+  "openvpn3": {
+    "repository": "https://github.com/OpenVPN/openvpn3.git",
+    "commit": "566cd3a5e9edaa835911468dc1e6c4cae2af143e",
+    "release": "3.11.8",
+    "source": "third_party/openvpn3-core",
+    "patches": "third_party/openvpn3-core/fuzevpn-patches"
+  },
+  "openvpn_dependencies": {
+    "openssl": {
+      "version": "3.5.10",
+      "url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+      "algorithm": "SHA512",
+      "hash": "49493c3a39e46275140dba404d6f0130a5c9a55523284ac2982954fb4797eeb04ae5bccd01efc86f97444cff2416b3a1f684a664be8d7ca098455d9a741987dd",
+      "configure": [
+        "no-autoload-config"
+      ],
+      "linkage": "static"
+    },
+    "asio": {
+      "version": "1.36.0",
+      "repository": "https://github.com/chriskohlhoff/asio",
+      "ref": "asio-1-36-0",
+      "algorithm": "SHA512",
+      "hash": "d44b35d9d1900de35aa10bf339c7e16a06e110377fd70fbefba91599d24cff32cc3dc88a4b0bf1e1706f9ac46177982edb5c7f969b72a57123be6550a3b062d8"
+    },
+    "lz4": {
+      "version": "1.10.0"
+    },
+    "fmt": {
+      "version": "12.2.0",
+      "port_version": 1
+    },
+    "xxhash": {
+      "version": "0.8.3"
+    },
+    "gtest": {
+      "version": "1.18.0",
+      "tests_only": true
+    },
+    "output": "build/macos-native"
+  },
+  "llvm": {
+    "version": "21.1.8",
+    "comment": "Optional, for the libFuzzer harnesses only; use the Homebrew llvm@21 formula or the upstream release. Apple clang from the pinned Xcode builds the application."
+  }
+}

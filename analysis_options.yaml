@@ -1,0 +1,33 @@
+include: package:flutter_lints/flutter.yaml
+
+analyzer:
+  exclude:
+    - build/**
+    - dist/**
+    - .toolchain/**
+    - third_party/**
+    - windows/**
+    - macos/**
+
+# Beyond flutter_lints (audit 1.3.1, section 7): asynchronous work that is
+# neither awaited nor explicitly fire-and-forget, resources left open,
+# untyped dynamic calls on decoded platform/JSON data, and a few
+# correctness checks. A deliberate fire-and-forget call is written
+# `unawaited(...)` so it reads as intended.
+linter:
+  rules:
+    - always_declare_return_types
+    - avoid_dynamic_calls
+    - avoid_type_to_string
+    - avoid_void_async
+    - cancel_subscriptions
+    - close_sinks
+    - discarded_futures
+    - literal_only_boolean_expressions
+    - prefer_final_in_for_each
+    - prefer_final_locals
+    - prefer_void_to_null
+    - test_types_in_equals
+    - throw_in_finally
+    - unawaited_futures
+    - unnecessary_statements

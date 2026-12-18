@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Objective-C interface of the OpenVPN 3 Core engine for the packet tunnel
+// provider (OpenVpnController.swift). The implementation (FZOpenVPNClient.mm)
+// converts the activation for the Core translation unit (FZOpenVPNCore.cpp),
+// pumps the packets between the provider's packet flow and Core, and hands
+// every tunnel configuration Core establishes back to Swift, which builds the
+// Network Extension settings with the shared RoutePlanner.
+//
+// Nothing here carries a key, a profile or an address back to Swift except
+// the tunnel addresses of FZOpenVPNTunnelPlan.
+
+#import <Foundation/Foundation.h>
+#import <NetworkExtension/NetworkExtension.h>
+
+#if FUZE_WITH_OPENVPN
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// Interface parameters of an established Core session. PUSH_REPLY has
+/// already passed the activation network contract (addresses, routes,
+/// resolvers) and the exclusion check when Swift receives this.
+@interface FZOpenVPNTunnelPlan : NSObject
+/// IPv4 interface address and the pushed prefix length (1...32).
+@property (nonatomic, readonly, copy) NSString *ipv4Address;
+@property (nonatomic, readonly) NSInteger ipv4PrefixLength;
+/// IPv6 interface address, set only when `carriesIPv6`.
+@property (nonatomic, readonly, copy, nullable) NSString *ipv6Address;
+@property (nonatomic, readonly) NSInteger ipv6PrefixLength;
+/// IPv6 crosses the tunnel: enabled by the activation, pushed, not blocked
+/// by the profile and not excluded by IPv4 only. Otherwise the packet bridge
+/// drops IPv6 in both directions.
+@property (nonatomic, readonly) BOOL carriesIPv6;
+/// Tunnel MTU (Core's value, 1500 when nothing was pushed).
+@property (nonatomic, readonly) NSInteger mtu;
+/// block-outside-dns (DNS protection): every query goes to the tunnel
+/// resolvers.
+@property (nonatomic, readonly) BOOL strictDNS;
+
+- (instancetype)init NS_UNAVAILABLE;
+@end
+
+/// Decoded `openvpn.importAndConnect` arguments (Windows
+/// OpenVpnActivationInput). The Objective-C++ side re-validates everything,
+/// split-tunnel policy included, with the ported Windows rules.
+@interface FZOpenVPNActivation : NSObject
+@property (nonatomic, copy) NSString *certificatePem;
+@property (nonatomic, copy) NSString *caCertificatePem;
+@property (nonatomic, copy) NSString *tlsCryptV2ClientKey;
+@property (nonatomic, copy) NSString *endpoint;
+@property (nonatomic, copy) NSString *address;
+@property (nonatomic, copy) NSString *serverName;
+@property (nonatomic, copy) NSArray<NSString *> *addresses;
+@property (nonatomic, copy) NSArray<NSString *> *allowedIps;
+@property (nonatomic, copy) NSArray<NSString *> *ciphers;
+@property (nonatomic, copy) NSArray<NSString *> *dns;
+@property (nonatomic) BOOL ipv6Enabled;
+@property (nonatomic) BOOL remoteCertTlsServer;
+@property (nonatomic) BOOL killSwitch;
+@property (nonatomic) BOOL dnsProtection;
+@property (nonatomic) BOOL webRtcProtection;
+@property (nonatomic) BOOL ipv4Only;
+/// "off", "exclude" or "include".
+@property (nonatomic, copy) NSString *splitTunnelMode;
+@property (nonatomic, copy) NSArray<NSString *> *splitTunnelRoutes;
+@property (nonatomic, copy) NSArray<NSString *> *splitTunnelDomains;
+@property (nonatomic) BOOL splitTunnelLan;
+@end
+
+/// Result of one connect attempt.
+@interface FZOpenVPNOutcome : NSObject
+@property (nonatomic, readonly) BOOL succeeded;
+/// Failure code of the Windows vocabulary; empty on success.
+@property (nonatomic, readonly, copy) NSString *code;
+/// Optional "stage" detail of the failure.
+@property (nonatomic, readonly, copy, nullable) NSString *stage;
+/// The attempt went past profile validation (the previous session was or
+/// may have been stopped).
+@property (nonatomic, readonly) BOOL attemptStarted;
+
+- (instancetype)init NS_UNAVAILABLE;
+@end
+
+/// Applies the settings of `plan` and calls `completion` once, with YES when
+/// the system accepted them. Called on a Core thread, which waits at most
+/// 10 s for the completion.
+typedef void (^FZOpenVPNSettingsHandler)(FZOpenVPNTunnelPlan *plan, void (^completion)(BOOL applied));
+/// Core lost (NO) or regained (YES) its server after a successful connect.
+typedef void (^FZOpenVPNHealthHandler)(BOOL healthy);
+/// The session of attempt `generation` ended without a stop request. Called
+/// on Core's worker thread: the handler must not stop the client inline.
+typedef void (^FZOpenVPNEndHandler)(NSString *code, uint64_t generation);
+/// Index of the physical interface (0 when unknown).
+typedef uint32_t (^FZOpenVPNInterfaceIndexProvider)(void);
+
+/// One OpenVPN 3 Core client for the lifetime of the provider. Thread-safe:
+/// connect and stop are serialized internally; the status accessors never
+/// wait for a connect.
+@interface FZOpenVPNClient : NSObject
+
+- (instancetype)initWithPacketFlow:(NEPacketTunnelFlow *)packetFlow
+                   settingsHandler:(FZOpenVPNSettingsHandler)settingsHandler
+                     healthHandler:(FZOpenVPNHealthHandler)healthHandler
+                        endHandler:(FZOpenVPNEndHandler)endHandler
+            interfaceIndexProvider:(FZOpenVPNInterfaceIndexProvider)interfaceIndexProvider
+    NS_SWIFT_NAME(init(packetFlow:settingsHandler:healthHandler:endHandler:interfaceIndexProvider:))
+        NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
+
+/// Windows RunOpenVpnConnectAttempt. Blocks for at most the 25 s connection
+/// deadline plus the stop bounds. `privateKeyPem` is consumed: its bytes are
+/// zeroed and its length set to 0 before this returns. `cancelRequested` is
+/// polled every 100 ms while Core connects. `willStart` runs once the profile
+/// is valid, before the previous session is stopped; NO fails the attempt
+/// with network_protection_failed.
+- (FZOpenVPNOutcome *)connectWithActivation:(FZOpenVPNActivation *)activation
+                              privateKeyPem:(NSMutableData *)privateKeyPem
+                            cancelRequested:(BOOL (^)(void))cancelRequested
+                                  willStart:(BOOL (^)(void))willStart
+    NS_SWIFT_NAME(connect(activation:privateKeyPem:cancelRequested:willStart:));
+
+/// Full stop (20 s bound). nil when confirmed, else the failure code
+/// (openvpn_stop_timeout).
+- (nullable NSString *)stop NS_SWIFT_NAME(stop());
+
+/// Stops attempt `generation` only; nil when confirmed or when another
+/// attempt replaced it.
+- (nullable NSString *)stopGeneration:(uint64_t)generation NS_SWIFT_NAME(stop(generation:));
+
+/// Connected and committed (Windows OpenVpnCoreConnected).
+@property (nonatomic, readonly, getter=isConnected) BOOL connected;
+/// A Core client exists (running, connecting or not yet reclaimed).
+@property (nonatomic, readonly, getter=isRunning) BOOL running;
+/// Generation of the current or last attempt.
+@property (nonatomic, readonly) uint64_t generation;
+
+/// Transport byte counters while connected; NO otherwise.
+- (BOOL)trafficStatisticsReceived:(int64_t *)received
+                             sent:(int64_t *)sent NS_SWIFT_NAME(trafficStatistics(received:sent:));
+
+/// Core reconnect(0) of a connected session (network change, wake).
+- (void)reconnectTransport;
+
+/// Re-applies the settings of the established tunnel through the settings
+/// handler (split-tunnel domains learned new addresses).
+- (void)reapplyTunnelSettings;
+
+/// Fixed-vocabulary diagnostics: stage, last_event, first_error,
+/// last_error, tun_failure (strings), reconnects (number), connected,
+/// running (booleans).
+@property (nonatomic, readonly, copy) NSDictionary<NSString *, id> *diagnostics;
+
+@end
+
+NS_ASSUME_NONNULL_END
+
+#endif  // FUZE_WITH_OPENVPN

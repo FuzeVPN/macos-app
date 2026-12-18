@@ -1,0 +1,42 @@
+Source: https://github.com/OpenVPN/openvpn3.git
+Commit: 566cd3a5e9edaa835911468dc1e6c4cae2af143e
+Base: OpenVPN 3 master, merge commit "Merge release/3.11.8 into master"
+(2026-11-25). It contains the signed security release tag release/3.11.8
+(tag object d49512b558c8c2624232ee798056db2852f3210b, commit
+4f3bdef73245d4ee9e8216c5d65baccc9568f6ef), which fixes CVE-2026-106017 /
+GHSA-rr4q-p38q-3hw2 (remote-cert-tls ignored, server EKU unchecked).
+Previous base: 28469efe3ae770268b2b5c6aa607ed1489e101f0 (master, 2026-08-05).
+Licence: MPL-2.0 option selected for FuzeVPN distribution; see LICENSE.md.
+Local changes: the patch series in fuzevpn-patches/ (inventory in
+fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md). fuzevpn-patches/verify.ps1 checks
+that this tree equals the base commit plus that series. Upstream test private
+keys (*.key) and *.conf samples are omitted by the repository .gitignore.
+Licensing clarification: FUZEVPN-LICENSING-CLARIFICATION.md. The four missed
+header updates were published upstream in e54eb6688d68cd32d0d9f644434db82c789f9fb1
+(part of this base); the former downstream correction and its evidence are
+kept in fuzevpn-license-provenance/ as history.
+
+The vcpkg-built x64-windows dependencies were produced from:
+https://github.com/microsoft/vcpkg.git
+Commit: 7e43e0768a5af180a9cf75d87d692dce1b9da34f
+
+The exact native dependency graph is locked by vcpkg.json. Direct versions:
+- asio 1.36.0 (pinned overlay port)
+- fmt 12.2.0#1
+- gtest 1.18.0 (host tool)
+- jsoncpp 1.9.6
+- lz4 1.10.0
+- OpenSSL 3.5.10 LTS (pinned overlay port, official release archive, no-autoload-config)
+- tap-windows6 9.21.2-0e30f5c#2
+- xxhash 0.8.3
+
+Flutter dependencies are locked separately by the application pubspec.yaml
+and pubspec.lock, using the bundled Flutter 3.47.9 and Dart 3.13.7.
+The supported Flutter SDK range is >=3.47.8 <3.48.0.
+
+ARM64 dependencies were rebuilt for FuzeVPN 1.0.1 from the same pinned vcpkg
+source commit and overlays listed above. Direct runtime port versions match
+the locked graph. Build mode: isolated classic install, arm64-windows, dynamic
+CRT and libraries. Compiler: MSVC 14.50.35717 Hostx64/arm64; OpenSSL assembly
+compiler: official LLVM 21.1.8. No AMD64 dependency files were replaced.
+Build evidence: build/release-1.0.1/native-dependencies/vcpkg-arm64-build.log.

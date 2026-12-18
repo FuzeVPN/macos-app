@@ -1,0 +1,1485 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FuzeVPN local changes <fuzevpn-local@invalid>
+Date: Sat, 5 Dec 2026 00:00:00 +0000
+Subject: [PATCH 1/6] win: add FuzeVPN Windows network safety headers
+
+Thirteen FuzeVPN-authored headers under openvpn/win/ that the patched
+Windows tun, call and DCO code depends on:
+
+- bounded_process.hpp: run a system32 tool with a deadline, a bounded
+  output buffer and cooperative cancellation instead of an unbounded
+  CreateProcess/ReadFile/WaitForSingleObject(INFINITE) sequence.
+- command_context.hpp: per-session CommandControl (cancellation, deadline,
+  timing and failure diagnostics, pending cleanup actions) and the
+  activation network contract carried by the session.
+- network_command_cleanup.hpp: classify netsh commands for diagnostics and
+  treat "already removed" cleanup results as success.
+- activation_network_contract.hpp, network_postcondition.hpp,
+  unicast_address_configuration.hpp: the expected addresses, routes and
+  DNS servers from the authenticated activation, and their comparison with
+  what Windows actually applied.
+- owned_route.hpp, owned_route_row.hpp, owned_route_state.hpp: create
+  routes through IP Helper (or netsh) and delete only the exact tuples this
+  session created, never a pre-existing or concurrently created route.
+- adapter_dns_commands.hpp: build the netsh adapter DNS commands.
+- nrpt_session.hpp: NRPT rule names bound to the owning process id and
+  process creation time, so PID reuse cannot delete another session's rules.
+- dco_adapter_reuse.hpp, fuze_network_journal.hpp: refuse to reuse an
+  ovpn-dco adapter that carries foreign network state, journal owned
+  routes/NRPT rules/adapters so a crashed runtime's state can be reclaimed.
+  An owner counts as gone only when proven so; the FuzeVPN runtime hook
+  FUZEVPN_OPENVPN_JOURNAL_OWNER_GONE also recognises an owner whose PID was
+  reused by a process it cannot open, from its creation time. The header
+  refuses to compile without that hook.
+
+All files carry the tree's canonical SPDX expression and a FuzeVPN
+provenance line.
+
+diff --git a/openvpn/win/activation_network_contract.hpp b/openvpn/win/activation_network_contract.hpp
+new file mode 100644
+index 00000000..ecddb720
+--- /dev/null
++++ b/openvpn/win/activation_network_contract.hpp
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception
++// FuzeVPN addition to the OpenVPN 3 Core tree; not part of upstream OpenVPN 3.
++// Inventory: fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md
++#pragma once
++
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#include <charconv>
++#include <string>
++#include <vector>
++#include <openvpn/win/network_postcondition.hpp>
++
++namespace openvpn::Win {
++// These requirements come from the authenticated activation response, not
++// PUSH_REPLY. A server cannot make a missing family disappear from validation.
++struct ActivationNetworkContract {
++    bool enabled = false;
++    NetworkPostcondition expected;
++    std::vector<unsigned> address_prefixes;
++};
++
++inline bool CanonicalActivationAddress(const std::string& value, bool ipv6,
++                                      std::string* address, unsigned* prefix) {
++    const auto slash = value.find('/');
++    if (!address || !prefix || value.find('\0') != std::string::npos ||
++        slash == std::string::npos || !slash || slash + 1 == value.size()) return false;
++    const auto prefix_text = value.substr(slash + 1);
++    unsigned parsed_prefix = 0;
++    const auto parsed = std::from_chars(prefix_text.data(), prefix_text.data() + prefix_text.size(), parsed_prefix);
++    if (parsed.ec != std::errc{} || parsed.ptr != prefix_text.data() + prefix_text.size() ||
++        parsed_prefix > (ipv6 ? 128u : 32u)) return false;
++    const auto text = value.substr(0, slash);
++    IN_ADDR address4{};
++    IN6_ADDR address6{};
++    void* bytes = ipv6 ? static_cast<void*>(&address6) : static_cast<void*>(&address4);
++    const int family = ipv6 ? AF_INET6 : AF_INET;
++    char canonical[INET6_ADDRSTRLEN]{};
++    if (InetPtonA(family, text.c_str(), bytes) != 1 ||
++        !InetNtopA(family, bytes, canonical, sizeof(canonical))) return false;
++    *address = canonical;
++    *prefix = parsed_prefix;
++    return true;
++}
++
++inline bool BuildActivationNetworkContract(const std::vector<std::string>& addresses,
++                                          const std::vector<std::string>& dns,
++                                          bool ipv6, ActivationNetworkContract* output) {
++    if (!output || addresses.size() != (ipv6 ? 2u : 1u) || dns.empty()) return false;
++    ActivationNetworkContract candidate;
++    for (size_t index = 0; index < addresses.size(); ++index) {
++        std::string address;
++        unsigned prefix = 0;
++        if (!CanonicalActivationAddress(addresses[index], index == 1, &address, &prefix)) return false;
++        candidate.expected.addresses.push_back(std::move(address));
++        candidate.address_prefixes.push_back(prefix);
++    }
++    candidate.expected.routes = {"0.0.0.0/1", "128.0.0.0/1"};
++    if (ipv6) {
++        candidate.expected.routes.emplace_back("::/1");
++        candidate.expected.routes.emplace_back("8000::/1");
++    }
++    for (const auto& value : dns) {
++        std::string address;
++        unsigned prefix = 0;
++        if (!CanonicalActivationAddress(value + "/32", false, &address, &prefix)) return false;
++        candidate.expected.dns.push_back(std::move(address));
++    }
++    candidate.enabled = true;
++    *output = std::move(candidate);
++    return true;
++}
++
++// FuzeVPN split tunneling: the adapter must carry these routes instead of,
++// or in addition to, the full-tunnel halves. Values come from the validated
++// local policy, never from PUSH_REPLY.
++inline bool SetActivationContractRoutes(const std::vector<std::string>& routes,
++                                        bool keep_full_tunnel,
++                                        ActivationNetworkContract* contract) {
++    if (!contract || !contract->enabled) return false;
++    std::vector<std::string> next;
++    if (keep_full_tunnel) next = contract->expected.routes;
++    for (const auto& route : routes) {
++        std::string address;
++        unsigned prefix = 0;
++        if (!CanonicalActivationAddress(route, route.find(':') != std::string::npos, &address, &prefix))
++            return false;
++        next.push_back(address + "/" + std::to_string(prefix));
++    }
++    contract->expected.routes = std::move(next);
++    return true;
++}
++
++inline unsigned ActivationNetworkContractFailures(const ActivationNetworkContract& contract,
++                                                  const NetworkPostcondition& pushed,
++                                                  const std::vector<unsigned>& prefixes) {
++    if (!contract.enabled) return 2u | 4u | 8u;
++    auto canonical = pushed;
++    for (auto& address : canonical.addresses) {
++        unsigned prefix = 0;
++        const bool ipv6 = address.find(':') != std::string::npos;
++        if (!CanonicalActivationAddress(address + (ipv6 ? "/128" : "/32"), ipv6, &address, &prefix)) return 2u;
++    }
++    for (auto& address : canonical.dns) {
++        unsigned prefix = 0;
++        const bool ipv6 = address.find(':') != std::string::npos;
++        if (!CanonicalActivationAddress(address + (ipv6 ? "/128" : "/32"), ipv6, &address, &prefix)) return 8u;
++    }
++    unsigned failures = NetworkPostconditionFailures(contract.expected, canonical, true, true);
++    // The API allocates hosts (/32 IPv4, /128 IPv6). OpenVPN's ifconfig
++    // netmask and ifconfig-ipv6 prefix describe the interface subnets, not
++    // different host allocations. Keep exact host/family checks and validate
++    // both pushed interface prefixes independently of the allocation CIDRs.
++    bool valid_prefixes = prefixes.size() == canonical.addresses.size() &&
++        prefixes.size() == contract.address_prefixes.size();
++    if (valid_prefixes) {
++        for (size_t index = 0; index < prefixes.size(); ++index) {
++            const auto bits = canonical.addresses[index].find(':') == std::string::npos ? 32u : 128u;
++            valid_prefixes &= prefixes[index] > 0 && prefixes[index] <= bits;
++        }
++    }
++    if (contract.expected.addresses != canonical.addresses || !valid_prefixes)
++        failures |= 2u;
++    return failures;
++}
++} // namespace openvpn::Win
+diff --git a/openvpn/win/adapter_dns_commands.hpp b/openvpn/win/adapter_dns_commands.hpp
+new file mode 100644
+index 00000000..3f05c571
+--- /dev/null
++++ b/openvpn/win/adapter_dns_commands.hpp
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception
++// FuzeVPN addition to the OpenVPN 3 Core tree; not part of upstream OpenVPN 3.
++// Inventory: fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md
++#pragma once
++
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#include <array>
++#include <cstring>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace openvpn::Win {
++struct AdapterDnsCommands {
++    std::vector<std::string> create;
++    std::vector<std::string> cleanup;
++};
++
++// Local dhcp-option values are merged with PUSH_REPLY values by Core. Windows
++// rejects adding a DNS address twice, so assign indexes only to unique binary
++// addresses. Preserve the first occurrence and the independent family order.
++inline AdapterDnsCommands BuildAdapterDnsCommands(const std::vector<std::string>& addresses,
++    const std::string& interface_name, bool block_ipv6, bool legacy_vista = false) {
++    AdapterDnsCommands commands;
++    std::set<std::array<unsigned char, 17>> seen;
++    unsigned indices[2] = {0, 0};
++    const std::string noun = legacy_vista ? "dnsserver" : "dnsservers";
++    const std::string validate = legacy_vista ? "" : " validate=no";
++    for (const auto& value : addresses) {
++        if (value.find('\0') != std::string::npos)
++            throw std::invalid_argument("invalid adapter DNS address");
++        const bool ipv6 = value.find(':') != std::string::npos;
++        const int family = ipv6 ? AF_INET6 : AF_INET;
++        std::array<unsigned char, 17> identity{};
++        identity[0] = ipv6 ? 6 : 4;
++        IN_ADDR parsed4{};
++        IN6_ADDR parsed6{};
++        void* bytes = ipv6 ? static_cast<void*>(&parsed6) : static_cast<void*>(&parsed4);
++        if (InetPtonA(family, value.c_str(), bytes) != 1)
++            throw std::invalid_argument("invalid adapter DNS address");
++        std::memcpy(identity.data() + 1, bytes, ipv6 ? sizeof(parsed6) : sizeof(parsed4));
++        if ((ipv6 && block_ipv6) || !seen.insert(identity).second) continue;
++        char text[INET6_ADDRSTRLEN]{};
++        if (!InetNtopA(family, bytes, text, sizeof(text)))
++            throw std::invalid_argument("cannot normalize adapter DNS address");
++        const std::string address(text);
++        const std::string prefix = "netsh interface " + std::string(ipv6 ? "ipv6" : "ip");
++        const unsigned index = ++indices[ipv6 ? 1 : 0];
++        if (index == 1) {
++            commands.create.push_back(prefix + " set " + noun + " " + interface_name +
++                " static " + address + " register=primary" + validate);
++            commands.cleanup.push_back(prefix + " delete " + noun + " " + interface_name + " all" + validate);
++        } else {
++            commands.create.push_back(prefix + " add " + noun + " " + interface_name +
++                " " + address + " " + std::to_string(index) + validate);
++        }
++    }
++    return commands;
++}
++} // namespace openvpn::Win
+diff --git a/openvpn/win/bounded_process.hpp b/openvpn/win/bounded_process.hpp
+new file mode 100644
+index 00000000..7301aa91
+--- /dev/null
++++ b/openvpn/win/bounded_process.hpp
+@@ -0,0 +1,124 @@
++// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception
++// FuzeVPN addition to the OpenVPN 3 Core tree; not part of upstream OpenVPN 3.
++// Inventory: fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md
++#pragma once
++
++#include <windows.h>
++#include <algorithm>
++#include <cstdint>
++#include <functional>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace openvpn::Win {
++struct ProcessResult { DWORD exit_code = 0; std::string output; };
++class ProcessHandle {
++public:
++    explicit ProcessHandle(HANDLE value = nullptr) : value_(value) {}
++    ~ProcessHandle() { if (value_ && value_ != INVALID_HANDLE_VALUE) CloseHandle(value_); }
++    ProcessHandle(const ProcessHandle&) = delete;
++    ProcessHandle& operator=(const ProcessHandle&) = delete;
++    HANDLE get() const { return value_; }
++    HANDLE release() { const auto value = value_; value_ = nullptr; return value; }
++private:
++    HANDLE value_;
++};
++
++// The executable is explicit; the command line is never interpreted by a shell.
++// A kill-on-close job owns all descendants. Output is polled before ReadFile,
++// making cancellation effective even when the child never writes or exits.
++inline ProcessResult RunBoundedProcess(const std::wstring& executable,
++    const std::wstring& arguments, std::uint64_t deadline,
++    const std::function<bool()>& cancelled = {}, std::size_t output_limit = 256 * 1024) {
++    if (executable.empty() || executable.find(L'\0') != std::wstring::npos ||
++        arguments.find(L'\0') != std::wstring::npos)
++        throw std::runtime_error("invalid child process arguments");
++    if (GetTickCount64() >= deadline || (cancelled && cancelled()))
++        throw std::runtime_error("child process cancelled");
++    SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
++    HANDLE read_raw = nullptr, write_raw = nullptr;
++    if (!CreatePipe(&read_raw, &write_raw, &security, 0))
++        throw std::runtime_error("cannot create child output pipe");
++    ProcessHandle reader(read_raw), writer(write_raw);
++    if (!SetHandleInformation(reader.get(), HANDLE_FLAG_INHERIT, 0))
++        throw std::runtime_error("cannot protect child output handle");
++    ProcessHandle job(CreateJobObjectW(nullptr, nullptr));
++    JOBOBJECT_EXTENDED_LIMIT_INFORMATION job_limits{};
++    job_limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++    if (!job.get() || !SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation,
++                                               &job_limits, sizeof(job_limits)))
++        throw std::runtime_error("cannot supervise child process");
++    SIZE_T attribute_size = 0;
++    InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_size);
++    if (!attribute_size) throw std::runtime_error("cannot size child handles");
++    std::vector<unsigned char> attribute_bytes(attribute_size);
++    auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attribute_bytes.data());
++    if (!InitializeProcThreadAttributeList(attributes, 1, 0, &attribute_size))
++        throw std::runtime_error("cannot initialize child handles");
++    struct AttributeCleanup {
++        LPPROC_THREAD_ATTRIBUTE_LIST value;
++        ~AttributeCleanup() { DeleteProcThreadAttributeList(value); }
++    } attribute_cleanup{attributes};
++    HANDLE inherited[] = {writer.get()};
++    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
++                                    inherited, sizeof(inherited), nullptr, nullptr))
++        throw std::runtime_error("cannot restrict child handles");
++    STARTUPINFOEXW startup{};
++    startup.StartupInfo.cb = sizeof(startup);
++    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
++    startup.StartupInfo.hStdOutput = writer.get();
++    startup.StartupInfo.hStdError = writer.get();
++    startup.lpAttributeList = attributes;
++    std::wstring command = L"\"" + executable + L"\"" + (arguments.empty() ? L"" : L" " + arguments);
++    PROCESS_INFORMATION information{};
++    if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
++        CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
++        nullptr, nullptr, &startup.StartupInfo, &information))
++        throw std::runtime_error("cannot start child process");
++    ProcessHandle process(information.hProcess), thread(information.hThread);
++    if (!AssignProcessToJobObject(job.get(), process.get())) {
++        TerminateProcess(process.get(), ERROR_PROCESS_ABORTED);
++        WaitForSingleObject(process.get(), 2000);
++        throw std::runtime_error("cannot assign child supervision");
++    }
++    if (ResumeThread(thread.get()) == static_cast<DWORD>(-1))
++        throw std::runtime_error("cannot resume child process");
++    CloseHandle(writer.release());
++    ProcessResult result;
++    for (;;) {
++        if (GetTickCount64() >= deadline || (cancelled && cancelled())) {
++            TerminateJobObject(job.get(), ERROR_TIMEOUT);
++            WaitForSingleObject(process.get(), 2000);
++            throw std::runtime_error("child process cancelled or timed out");
++        }
++        DWORD available = 0;
++        const bool pipe_open = PeekNamedPipe(reader.get(), nullptr, 0, nullptr, &available, nullptr) != FALSE;
++        if (!pipe_open && GetLastError() != ERROR_BROKEN_PIPE)
++            throw std::runtime_error("cannot read child output");
++        if (available) {
++            char buffer[4096];
++            DWORD count = 0;
++            if (!ReadFile(reader.get(), buffer, std::min<DWORD>(available, sizeof(buffer)), &count, nullptr))
++                throw std::runtime_error("cannot read child output");
++            if (count > output_limit - result.output.size())
++                throw std::runtime_error("child output limit exceeded");
++            result.output.append(buffer, count);
++            continue;
++        }
++        const DWORD state = WaitForSingleObject(process.get(), 0);
++        if (state == WAIT_FAILED) throw std::runtime_error("cannot wait for child process");
++        if (state == WAIT_OBJECT_0) {
++            // The child may have written and exited between the first pipe
++            // probe and the process check. Drain that last output as well.
++            DWORD final_available = 0;
++            if (PeekNamedPipe(reader.get(), nullptr, 0, nullptr, &final_available, nullptr) && final_available)
++                continue;
++            if (!GetExitCodeProcess(process.get(), &result.exit_code))
++                throw std::runtime_error("cannot read child exit code");
++            return result;
++        }
++        Sleep(10);
++    }
++}
++} // namespace openvpn::Win
+diff --git a/openvpn/win/command_context.hpp b/openvpn/win/command_context.hpp
+new file mode 100644
+index 00000000..87bc1bf3
+--- /dev/null
++++ b/openvpn/win/command_context.hpp
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception
++// FuzeVPN addition to the OpenVPN 3 Core tree; not part of upstream OpenVPN 3.
++// Inventory: fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md
++#pragma once
++
++#include <openvpn/win/activation_network_contract.hpp>
++#include <windows.h>
++#include <atomic>
++#include <algorithm>
++#include <cstdint>
++#include <functional>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++namespace openvpn::Win {
++// Only these fixed categories and numeric result codes may leave the worker.
++// Never retain a command line, route, DNS address, profile, or exception text.
++enum class DiagnosticAction : unsigned {
++    none, command_other, command_route_add, command_route_delete,
++    command_address_set, command_address_delete, command_interface,
++    command_dns_set, command_dns_add, command_dns_delete, command_dns_flush,
++    route_lookup, route_create, route_remove, setup_actions,
++    postcondition_adapter, postcondition_address, postcondition_route,
++    postcondition_dns, postcondition_read_adapter, postcondition_read_routes,
++    postcondition_read_nrpt, dns_manager_open, dns_service_open, dns_notify,
++    dns_gpo_notify
++};
++inline const char* CommandFailureActionName(DiagnosticAction action) {
++#define FUZEVPN_ACTION_NAME(value) case DiagnosticAction::value: return #value
++    switch (action) {
++        FUZEVPN_ACTION_NAME(none); FUZEVPN_ACTION_NAME(command_other);
++        FUZEVPN_ACTION_NAME(command_route_add); FUZEVPN_ACTION_NAME(command_route_delete);
++        FUZEVPN_ACTION_NAME(command_address_set); FUZEVPN_ACTION_NAME(command_address_delete);
++        FUZEVPN_ACTION_NAME(command_interface); FUZEVPN_ACTION_NAME(command_dns_set);
++        FUZEVPN_ACTION_NAME(command_dns_add); FUZEVPN_ACTION_NAME(command_dns_delete);
++        FUZEVPN_ACTION_NAME(command_dns_flush); FUZEVPN_ACTION_NAME(route_lookup);
++        FUZEVPN_ACTION_NAME(route_create); FUZEVPN_ACTION_NAME(route_remove);
++        FUZEVPN_ACTION_NAME(setup_actions); FUZEVPN_ACTION_NAME(postcondition_adapter);
++        FUZEVPN_ACTION_NAME(postcondition_address); FUZEVPN_ACTION_NAME(postcondition_route);
++        FUZEVPN_ACTION_NAME(postcondition_dns); FUZEVPN_ACTION_NAME(postcondition_read_adapter);
++        FUZEVPN_ACTION_NAME(postcondition_read_routes); FUZEVPN_ACTION_NAME(postcondition_read_nrpt);
++        FUZEVPN_ACTION_NAME(dns_manager_open); FUZEVPN_ACTION_NAME(dns_service_open);
++        FUZEVPN_ACTION_NAME(dns_notify); FUZEVPN_ACTION_NAME(dns_gpo_notify);
++    }
++#undef FUZEVPN_ACTION_NAME
++    return "unknown";
++}
++inline DiagnosticAction ClassifyNetworkCommand(std::string_view command) {
++    if (command == "ipconfig /flushdns") return DiagnosticAction::command_dns_flush;
++    if (command.starts_with("netsh interface ip ")) command.remove_prefix(19);
++    else if (command.starts_with("netsh interface ipv6 ")) command.remove_prefix(21);
++    else return DiagnosticAction::command_other;
++    if (command.starts_with("add route ")) return DiagnosticAction::command_route_add;
++    if (command.starts_with("delete route ")) return DiagnosticAction::command_route_delete;
++    if (command.starts_with("set address ") || command.starts_with("add address ")) return DiagnosticAction::command_address_set;
++    if (command.starts_with("delete address ")) return DiagnosticAction::command_address_delete;
++    if (command.starts_with("set interface ")) return DiagnosticAction::command_interface;
++    if (command.starts_with("set dnsserver")) return DiagnosticAction::command_dns_set;
++    if (command.starts_with("add dnsserver")) return DiagnosticAction::command_dns_add;
++    if (command.starts_with("delete dnsserver")) return DiagnosticAction::command_dns_delete;
++    return DiagnosticAction::command_other;
++}
++// One context is installed on the VPN worker. Cancellation is requested by the
++// owning thread; cleanup receives its own bounded budget instead of inheriting
++// an already expired connection deadline.
++inline constexpr unsigned kMaximumCleanupFailureCount = 1000000;
++inline constexpr std::uint64_t kCleanupBudgetMs = 15000;
++struct CommandControl {
++    ActivationNetworkContract activation_network;
++    std::atomic<bool> cancelled{false};
++    std::atomic<bool> command_failed{false};
++    std::atomic<DiagnosticAction> first_failed_action{DiagnosticAction::none};
++    std::atomic<DWORD> first_failed_code{ERROR_SUCCESS};
++    std::atomic<unsigned> postcondition_failures{0};
++    std::atomic<unsigned> address_expected{0};
++    std::atomic<unsigned> address_matched{0};
++    std::atomic<unsigned> address_tentative{0};
++    std::atomic<unsigned> address_duplicate{0};
++    std::atomic<std::uint64_t> setup_commands_ms{0};
++    std::atomic<std::uint64_t> setup_validation_ms{0};
++    std::atomic<DiagnosticAction> last_cleanup_action{DiagnosticAction::none};
++    std::atomic<DWORD> last_cleanup_code{ERROR_SUCCESS};
++    std::atomic<unsigned> cleanup_failure_count{0};
++    std::uint64_t connection_deadline = 0;
++    // Populated only on the worker, then retried after that worker is joined.
++    std::vector<std::function<bool()>> cleanup_actions;
++};
++inline thread_local CommandControl* command_control = nullptr;
++inline thread_local std::uint64_t cleanup_deadline = 0;
++
++inline void RecordCommandFailure(DiagnosticAction action, DWORD code = ERROR_GEN_FAILURE) {
++    // Cleanup has separate failure reporting and must not replace the cause of
++    // an unsuccessful connection. The worker writes first; Stop retries only
++    // after joining it. Diagnostics retain fixed categories and numeric codes.
++    if (!command_control) return;
++    if (cleanup_deadline) {
++        command_control->last_cleanup_code.store(code);
++        command_control->last_cleanup_action.store(action);
++        auto count = command_control->cleanup_failure_count.load();
++        while (count < kMaximumCleanupFailureCount &&
++            !command_control->cleanup_failure_count.compare_exchange_weak(count, count + 1)) {}
++        return;
++    }
++    if (command_control->first_failed_action.load() != DiagnosticAction::none) return;
++    command_control->first_failed_code.store(code);
++    command_control->first_failed_action.store(action);
++}
++
++inline void RecordNetworkCommandFailure(DiagnosticAction action, DWORD code,
++                                       bool record_failure = true) {
++    // A caller that reconciles an already-present route records its own final
++    // outcome. Neither that handled error nor cleanup may poison setup state.
++    if (!record_failure || !command_control) return;
++    if (!cleanup_deadline) command_control->command_failed.store(true);
++    RecordCommandFailure(action, code);
++}
++
++class ScopedCommandControl {
++public:
++    explicit ScopedCommandControl(CommandControl* value) : previous_(command_control) { command_control = value; }
++    ~ScopedCommandControl() { command_control = previous_; }
++private:
++    CommandControl* previous_;
++};
++class ScopedCommandCleanup {
++public:
++    ScopedCommandCleanup() : previous_(cleanup_deadline) {
++        if (!cleanup_deadline) cleanup_deadline = GetTickCount64() + kCleanupBudgetMs;
++    }
++    ~ScopedCommandCleanup() { cleanup_deadline = previous_; }
++private:
++    std::uint64_t previous_;
++};
++inline std::uint64_t CommandDeadline(std::uint64_t now, std::uint64_t timeout) {
++    auto deadline = now + timeout;
++    if (cleanup_deadline) return std::min(deadline, cleanup_deadline);
++    if (command_control && command_control->connection_deadline)
++        deadline = std::min(deadline, command_control->connection_deadline);
++    return deadline;
++}
++inline bool CommandCancelled() {
++    return !cleanup_deadline && command_control && command_control->cancelled.load();
++}
++inline bool RetryCommandCleanup(CommandControl* control) {
++    if (!control) return true;
++    ScopedCommandControl scope(control);
++    ScopedCommandCleanup cleanup;
++    auto pending = std::move(control->cleanup_actions);
++    control->cleanup_actions.clear();
++    for (auto& action : pending) {
++        bool removed = false;
++        try { removed = action(); } catch (...) {}
++        if (!removed) control->cleanup_actions.push_back(std::move(action));
++    }
++    return control->cleanup_actions.empty();
++}
++} // namespace openvpn::Win
+diff --git a/openvpn/win/dco_adapter_reuse.hpp b/openvpn/win/dco_adapter_reuse.hpp
+new file mode 100644
+index 00000000..bf4fbcbd
+--- /dev/null
++++ b/openvpn/win/dco_adapter_reuse.hpp
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception
++// FuzeVPN addition to the OpenVPN 3 Core tree; not part of upstream OpenVPN 3.
++// Inventory: fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md
++#pragma once
++
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#include <windows.h>
++#include <iphlpapi.h>
++#include <span>
++
++namespace openvpn::Win {
++enum class DcoAdapterReuse { eligible, configured_address, foreign_route };
++
++inline bool AutomaticDcoAddress(const MIB_UNICASTIPADDRESS_ROW& row) {
++    if (row.Address.si_family == AF_INET) {
++        // Windows may assign APIPA to an otherwise unused adapter. An explicit
++        // address, including a manually configured APIPA address, is not ours.
++        const auto address = ntohl(row.Address.Ipv4.sin_addr.S_un.S_addr);
++        return (address & 0xffff0000u) == 0xa9fe0000u && row.PrefixOrigin != IpPrefixOriginManual;
++    }
++    if (row.Address.si_family == AF_INET6) {
++        const auto& bytes = row.Address.Ipv6.sin6_addr.u.Byte;
++        return bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 &&
++            row.PrefixOrigin != IpPrefixOriginManual;
++    }
++    return false;
++}
++
++inline bool AutomaticDcoRoute(const MIB_IPFORWARD_ROW2& row) {
++    if (row.Protocol != MIB_IPPROTO_LOCAL) return false;
++    const auto& prefix = row.DestinationPrefix;
++    if (prefix.Prefix.si_family == AF_INET) {
++        const auto address = ntohl(prefix.Prefix.Ipv4.sin_addr.S_un.S_addr);
++        return (address == 0xe0000000u && prefix.PrefixLength == 4) ||
++            (address == 0xffffffffu && prefix.PrefixLength == 32) ||
++            ((address & 0xffff0000u) == 0xa9fe0000u && prefix.PrefixLength >= 16);
++    }
++    if (prefix.Prefix.si_family == AF_INET6) {
++        const auto& bytes = prefix.Prefix.Ipv6.sin6_addr.u.Byte;
++        return (bytes[0] == 0xff && prefix.PrefixLength >= 8) ||
++            (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 && prefix.PrefixLength >= 64);
++    }
++    return false;
++}
++
++inline DcoAdapterReuse PlanDcoAdapterReuse(ULONG index,
++    std::span<const MIB_UNICASTIPADDRESS_ROW> addresses,
++    std::span<const MIB_IPFORWARD_ROW2> routes) {
++    for (const auto& row : addresses)
++        if (row.InterfaceIndex == index && !AutomaticDcoAddress(row))
++            return DcoAdapterReuse::configured_address;
++    for (const auto& row : routes)
++        if (row.InterfaceIndex == index && !AutomaticDcoRoute(row))
++            return DcoAdapterReuse::foreign_route;
++    return DcoAdapterReuse::eligible;
++}
++
++// Query only. A generic DCO adapter with unknown/foreign configuration is
++// skipped instead of deleting its routes or overwriting its static addresses.
++inline bool DcoAdapterNetworkStateReusable(ULONG index) {
++    if (!index || index == static_cast<ULONG>(-1)) return false;
++    MIB_UNICASTIPADDRESS_TABLE* addresses = nullptr;
++    if (GetUnicastIpAddressTable(AF_UNSPEC, &addresses) != NO_ERROR) return false;
++    MIB_IPFORWARD_TABLE2* routes = nullptr;
++    if (GetIpForwardTable2(AF_UNSPEC, &routes) != NO_ERROR) {
++        FreeMibTable(addresses);
++        return false;
++    }
++    const auto plan = PlanDcoAdapterReuse(index,
++        std::span<const MIB_UNICASTIPADDRESS_ROW>(addresses->Table, addresses->NumEntries),
++        std::span<const MIB_IPFORWARD_ROW2>(routes->Table, routes->NumEntries));
++    FreeMibTable(routes);
++    FreeMibTable(addresses);
++    return plan == DcoAdapterReuse::eligible;
++}
++} // namespace openvpn::Win
+diff --git a/openvpn/win/fuze_network_journal.hpp b/openvpn/win/fuze_network_journal.hpp
+new file mode 100644
+index 00000000..af760d99
+--- /dev/null
++++ b/openvpn/win/fuze_network_journal.hpp
+@@ -0,0 +1,360 @@
++// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception
++// FuzeVPN addition to the OpenVPN 3 Core tree; not part of upstream OpenVPN 3.
++// Inventory: fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md
++#pragma once
++
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#include <windows.h>
++#include <iphlpapi.h>
++
++#include <cstdint>
++#include <cwchar>
++#include <limits>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include <openvpn/win/dco_adapter_reuse.hpp>
++#include <openvpn/win/nrpt_session.hpp>
++
++namespace openvpn::Win {
++
++// Windows network state that a FuzeVPN OpenVPN runtime created: the routes it
++// owns, on any interface, and the DCO adapter it holds. A runtime that ends
++// abnormally cannot remove them; a later one does, and only for an owner
++// process that no longer exists. The key is volatile: a Windows restart
++// clears it together with that state. Writing it requires administrator
++// rights, like the routes it describes.
++inline constexpr wchar_t kFuzeNetworkJournalParent[] = L"SOFTWARE\\FuzeVPN";
++inline constexpr wchar_t kFuzeNetworkJournalKey[] = L"SOFTWARE\\FuzeVPN\\OpenVpnNetworkState";
++inline constexpr wchar_t kFuzeJournalAdapterValue[] = L"Adapter";
++
++struct JournalOwner {
++    DWORD pid = 0;
++    std::uint64_t created = 0;
++    bool operator==(const JournalOwner&) const = default;
++};
++
++inline std::wstring JournalOwnerName(const JournalOwner& owner) {
++    return std::to_wstring(owner.pid) + L"-" + std::to_wstring(owner.created);
++}
++
++inline bool ParseJournalOwnerName(std::wstring_view name, JournalOwner* owner) {
++    const auto dash = name.find(L'-');
++    if (!owner || dash == std::wstring_view::npos) return false;
++    std::uint64_t pid = 0, created = 0;
++    if (!NrptNumber(name.substr(0, dash), MAXDWORD, &pid) || !pid ||
++        !NrptNumber(name.substr(dash + 1), (std::numeric_limits<std::uint64_t>::max)(), &created) ||
++        !created) return false;
++    *owner = {static_cast<DWORD>(pid), created};
++    return true;
++}
++
++inline JournalOwner CurrentJournalOwner() {
++    return {GetCurrentProcessId(), ProcessCreationValue(GetCurrentProcess())};
++}
++
++// "R|<4|6>|<interface LUID, 16 hex digits>|<destination>|<prefix>|<next hop>":
++// the exact tuple IP Helper needs to delete the route.
++inline std::optional<std::wstring> JournalRouteName(const MIB_IPFORWARD_ROW2& row) {
++    const ADDRESS_FAMILY family = row.DestinationPrefix.Prefix.si_family;
++    if (family != AF_INET && family != AF_INET6) return std::nullopt;
++    NET_LUID luid = row.InterfaceLuid;
++    if (!luid.Value && ConvertInterfaceIndexToLuid(row.InterfaceIndex, &luid) != NO_ERROR)
++        return std::nullopt;
++    if (!luid.Value) return std::nullopt;
++    wchar_t destination[INET6_ADDRSTRLEN]{}, next_hop[INET6_ADDRSTRLEN]{};
++    const void* prefix = family == AF_INET
++        ? static_cast<const void*>(&row.DestinationPrefix.Prefix.Ipv4.sin_addr)
++        : static_cast<const void*>(&row.DestinationPrefix.Prefix.Ipv6.sin6_addr);
++    const void* hop = family == AF_INET
++        ? static_cast<const void*>(&row.NextHop.Ipv4.sin_addr)
++        : static_cast<const void*>(&row.NextHop.Ipv6.sin6_addr);
++    if (!InetNtopW(family, prefix, destination, INET6_ADDRSTRLEN) ||
++        !InetNtopW(family, hop, next_hop, INET6_ADDRSTRLEN)) return std::nullopt;
++    wchar_t interface_luid[17]{};
++    swprintf_s(interface_luid, L"%016llx", static_cast<unsigned long long>(luid.Value));
++    return std::wstring(L"R|") + (family == AF_INET ? L"4" : L"6") + L"|" + interface_luid +
++        L"|" + destination + L"|" + std::to_wstring(row.DestinationPrefix.PrefixLength) + L"|" +
++        next_hop;
++}
++
++inline bool ParseJournalRouteName(std::wstring_view name, MIB_IPFORWARD_ROW2* row) {
++    if (!row) return false;
++    std::vector<std::wstring> fields;
++    for (size_t start = 0;;) {
++        const auto bar = name.find(L'|', start);
++        fields.emplace_back(name.substr(start, bar == std::wstring_view::npos ? bar : bar - start));
++        if (bar == std::wstring_view::npos) break;
++        start = bar + 1;
++    }
++    if (fields.size() != 6 || fields[0] != L"R" || (fields[1] != L"4" && fields[1] != L"6") ||
++        fields[2].size() != 16) return false;
++    const ADDRESS_FAMILY family = fields[1] == L"4" ? AF_INET : AF_INET6;
++    std::uint64_t luid = 0;
++    for (const wchar_t c : fields[2]) {
++        const int digit = c >= L'0' && c <= L'9' ? c - L'0' : c >= L'a' && c <= L'f' ? c - L'a' + 10 : -1;
++        if (digit < 0) return false;
++        luid = (luid << 4) | static_cast<std::uint64_t>(digit);
++    }
++    std::uint64_t prefix = 0;
++    if (!luid || !NrptNumber(fields[4], family == AF_INET ? 32 : 128, &prefix)) return false;
++    MIB_IPFORWARD_ROW2 parsed{};
++    parsed.InterfaceLuid.Value = luid;
++    parsed.DestinationPrefix.Prefix.si_family = family;
++    parsed.NextHop.si_family = family;
++    void* destination = family == AF_INET
++        ? static_cast<void*>(&parsed.DestinationPrefix.Prefix.Ipv4.sin_addr)
++        : static_cast<void*>(&parsed.DestinationPrefix.Prefix.Ipv6.sin6_addr);
++    void* next_hop = family == AF_INET ? static_cast<void*>(&parsed.NextHop.Ipv4.sin_addr)
++                                       : static_cast<void*>(&parsed.NextHop.Ipv6.sin6_addr);
++    if (InetPtonW(family, fields[3].c_str(), destination) != 1 ||
++        InetPtonW(family, fields[5].c_str(), next_hop) != 1) return false;
++    parsed.DestinationPrefix.PrefixLength = static_cast<UINT8>(prefix);
++    *row = parsed;
++    return true;
++}
++
++class JournalKey {
++public:
++    JournalKey() = default;
++    explicit JournalKey(HKEY key) : key_(key) {}
++    JournalKey(const JournalKey&) = delete;
++    JournalKey& operator=(const JournalKey&) = delete;
++    ~JournalKey() { if (key_) RegCloseKey(key_); }
++    HKEY get() const { return key_; }
++private:
++    HKEY key_ = nullptr;
++};
++
++inline HKEY OpenJournalOwnerKey(const JournalOwner& owner, bool create) {
++    const std::wstring path = std::wstring(kFuzeNetworkJournalKey) + L"\\" + JournalOwnerName(owner);
++    HKEY key = nullptr;
++    if (!create) {
++        return RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_SET_VALUE | KEY_QUERY_VALUE,
++                             &key) == ERROR_SUCCESS ? key : nullptr;
++    }
++    // The parent stays persistent: other FuzeVPN keys below it are not
++    // volatile, and a volatile parent would refuse them.
++    HKEY parent = nullptr;
++    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, kFuzeNetworkJournalParent, 0, nullptr, 0,
++                        KEY_CREATE_SUB_KEY, nullptr, &parent, nullptr) != ERROR_SUCCESS) return nullptr;
++    RegCloseKey(parent);
++    return RegCreateKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, nullptr, REG_OPTION_VOLATILE,
++                           KEY_SET_VALUE | KEY_QUERY_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS
++        ? key : nullptr;
++}
++
++// Best effort: a missing entry only loses crash recovery, never a connection.
++inline void JournalOwnedRoute(const MIB_IPFORWARD_ROW2& row, bool present) noexcept {
++    try {
++        const auto name = JournalRouteName(row);
++        if (!name) return;
++        const JournalKey key(OpenJournalOwnerKey(CurrentJournalOwner(), present));
++        if (!key.get()) return;
++        if (present) RegSetValueExW(key.get(), name->c_str(), 0, REG_NONE, nullptr, 0);
++        else RegDeleteValueW(key.get(), name->c_str());
++    } catch (...) {
++    }
++}
++
++inline void JournalDcoAdapter(ULONG index) noexcept {
++    NET_LUID luid{};
++    if (ConvertInterfaceIndexToLuid(index, &luid) != NO_ERROR || !luid.Value) return;
++    const JournalKey key(OpenJournalOwnerKey(CurrentJournalOwner(), true));
++    if (key.get())
++        RegSetValueExW(key.get(), kFuzeJournalAdapterValue, 0, REG_QWORD,
++                       reinterpret_cast<const BYTE*>(&luid.Value), sizeof(luid.Value));
++}
++
++struct JournalEntry {
++    std::wstring name;
++    JournalOwner owner;
++    std::optional<std::uint64_t> adapter;
++    std::vector<std::wstring> routes;
++};
++
++inline bool ReadNetworkJournal(std::vector<JournalEntry>* entries) {
++    HKEY root = nullptr;
++    const auto opened = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kFuzeNetworkJournalKey, 0, KEY_READ, &root);
++    if (opened == ERROR_FILE_NOT_FOUND) return true;
++    if (opened != ERROR_SUCCESS) return false;
++    const JournalKey root_key(root);
++    for (DWORD index = 0;; ++index) {
++        wchar_t name[64]{};
++        DWORD length = static_cast<DWORD>(std::size(name));
++        const auto status = RegEnumKeyExW(root, index, name, &length, nullptr, nullptr, nullptr, nullptr);
++        if (status == ERROR_NO_MORE_ITEMS) break;
++        if (status != ERROR_SUCCESS) return false;
++        JournalEntry entry;
++        entry.name.assign(name, length);
++        if (!ParseJournalOwnerName(entry.name, &entry.owner)) continue;
++        HKEY owner = nullptr;
++        if (RegOpenKeyExW(root, entry.name.c_str(), 0, KEY_QUERY_VALUE, &owner) != ERROR_SUCCESS) return false;
++        const JournalKey owner_key(owner);
++        for (DWORD value = 0;; ++value) {
++            wchar_t value_name[256]{};
++            DWORD value_length = static_cast<DWORD>(std::size(value_name));
++            DWORD type = 0;
++            std::uint64_t data = 0;
++            DWORD size = sizeof(data);
++            const auto read = RegEnumValueW(owner, value, value_name, &value_length, nullptr, &type,
++                                            reinterpret_cast<BYTE*>(&data), &size);
++            if (read == ERROR_NO_MORE_ITEMS) break;
++            if (read != ERROR_SUCCESS) continue;
++            const std::wstring_view value_view(value_name, value_length);
++            if (value_view == kFuzeJournalAdapterValue && type == REG_QWORD && size == sizeof(data))
++                entry.adapter = data;
++            else if (value_view.starts_with(L"R|"))
++                entry.routes.emplace_back(value_view);
++        }
++        entries->push_back(std::move(entry));
++    }
++    return true;
++}
++
++inline NrptProcessState ProbeJournalOwner(const JournalOwner& owner) {
++    if (owner == CurrentJournalOwner()) return NrptProcessState::matching_live;
++    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, owner.pid);
++    if (!process)
++        return GetLastError() == ERROR_INVALID_PARAMETER ? NrptProcessState::orphaned
++                                                         : NrptProcessState::unavailable;
++    const auto created = ProcessCreationValue(process);
++    const auto exited = WaitForSingleObject(process, 0);
++    CloseHandle(process);
++    if (!created || exited == WAIT_FAILED) return NrptProcessState::unavailable;
++    return exited == WAIT_OBJECT_0 || created != owner.created ? NrptProcessState::orphaned
++                                                               : NrptProcessState::matching_live;
++}
++
++// True only when the owner of a journal entry is proven gone. Every
++// translation unit that includes this header must first define
++// FUZEVPN_OPENVPN_JOURNAL_OWNER_GONE(pid, created), a bool expression that
++// also identifies an owner whose PID was reused by a process it cannot open:
++// the creation time is then read from the kernel's process list, which needs
++// no handle (windows/runner/openvpn_nrpt_owner.h, the probe used for NRPT
++// rules). The handle probe above cannot judge such an owner, so an orphaned
++// DCO adapter would never be reclaimed; there is deliberately no silent
++// fallback to it. The current process is never gone.
++#ifndef FUZEVPN_OPENVPN_JOURNAL_OWNER_GONE
++#error "Define FUZEVPN_OPENVPN_JOURNAL_OWNER_GONE(pid, created) before including OpenVPN 3 Core (see windows/runner/openvpn_dco_reclaim.h)"
++#endif
++inline bool JournalOwnerGone(const JournalOwner& owner) {
++    if (owner == CurrentJournalOwner()) return false;
++    return FUZEVPN_OPENVPN_JOURNAL_OWNER_GONE(owner.pid, owner.created);
++}
++
++// The entries that claim the adapter `luid`, provided `owner_gone` proves
++// every one of their owners gone. A single live, unknown or unprovable claim
++// empties the result: the adapter is then neither cleaned nor reused.
++template <typename OwnerGone>
++std::vector<JournalEntry> ReclaimableAdapterClaims(std::vector<JournalEntry> entries,
++                                                   std::uint64_t luid, OwnerGone&& owner_gone) {
++    std::vector<JournalEntry> claims;
++    for (auto& entry : entries) {
++        if (!entry.adapter || *entry.adapter != luid) continue;
++        if (!owner_gone(entry.owner)) return {};
++        claims.push_back(std::move(entry));
++    }
++    return claims;
++}
++
++// Deletes the exact routes an orphaned owner created. A route already gone,
++// for instance with its interface, is not an error.
++inline bool RemoveJournalRoutes(const JournalEntry& entry) {
++    HKEY owner = nullptr;
++    const std::wstring path = std::wstring(kFuzeNetworkJournalKey) + L"\\" + entry.name;
++    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_SET_VALUE, &owner) != ERROR_SUCCESS)
++        return false;
++    const JournalKey owner_key(owner);
++    bool success = true;
++    for (const auto& name : entry.routes) {
++        MIB_IPFORWARD_ROW2 row{};
++        if (ParseJournalRouteName(name, &row)) {
++            const auto status = DeleteIpForwardEntry2(&row);
++            if (status != NO_ERROR && status != ERROR_NOT_FOUND && status != ERROR_FILE_NOT_FOUND) {
++                success = false;
++                continue;
++            }
++        }
++        RegDeleteValueW(owner, name.c_str());
++    }
++    return success;
++}
++
++inline void DeleteJournalOwner(const JournalEntry& entry) {
++    HKEY root = nullptr;
++    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kFuzeNetworkJournalKey, 0, KEY_SET_VALUE | DELETE, &root) ==
++        ERROR_SUCCESS) {
++        RegDeleteTreeW(root, entry.name.c_str());
++        RegCloseKey(root);
++    }
++}
++
++// At runtime start: removes the routes of every owner process that is gone.
++// An owner that held a DCO adapter keeps its entry until that adapter is
++// reclaimed with an exclusive handle (see ReclaimOrphanedDcoAdapter).
++inline void RecoverOrphanedRoutes() noexcept {
++    try {
++        std::vector<JournalEntry> entries;
++        if (!ReadNetworkJournal(&entries)) return;
++        for (auto& entry : entries) {
++            if (!JournalOwnerGone(entry.owner)) continue;
++            if (!RemoveJournalRoutes(entry)) continue;
++            // An adapter that is gone or already clean leaves nothing to
++            // reclaim: the entry would otherwise remain until Windows restarts.
++            NET_IFINDEX index = 0;
++            NET_LUID luid{};
++            if (entry.adapter) luid.Value = *entry.adapter;
++            if (!entry.adapter || ConvertInterfaceLuidToIndex(&luid, &index) != NO_ERROR ||
++                DcoAdapterNetworkStateReusable(index))
++                DeleteJournalOwner(entry);
++        }
++    } catch (...) {
++    }
++}
++
++// Called while this process holds the adapter's exclusive handle. Its
++// leftover configuration is removed only when every claim on it comes from a
++// FuzeVPN process that is proven gone (JournalOwnerGone, which also covers a
++// PID reused by an inaccessible process); unknown or live state is never
++// touched.
++inline bool ReclaimOrphanedDcoAdapter(ULONG index) noexcept {
++    try {
++        NET_LUID luid{};
++        if (ConvertInterfaceIndexToLuid(index, &luid) != NO_ERROR || !luid.Value) return false;
++        std::vector<JournalEntry> entries;
++        if (!ReadNetworkJournal(&entries)) return false;
++        const auto orphaned = ReclaimableAdapterClaims(
++            std::move(entries), luid.Value, [](const JournalOwner& owner) { return JournalOwnerGone(owner); });
++        if (orphaned.empty()) return false;
++        for (const auto& entry : orphaned) RemoveJournalRoutes(entry);
++
++        MIB_UNICASTIPADDRESS_TABLE* addresses = nullptr;
++        if (GetUnicastIpAddressTable(AF_UNSPEC, &addresses) == NO_ERROR) {
++            for (ULONG i = 0; i < addresses->NumEntries; ++i) {
++                auto& row = addresses->Table[i];
++                if (row.InterfaceIndex == index && !AutomaticDcoAddress(row))
++                    DeleteUnicastIpAddressEntry(&row);
++            }
++            FreeMibTable(addresses);
++        }
++        MIB_IPFORWARD_TABLE2* routes = nullptr;
++        if (GetIpForwardTable2(AF_UNSPEC, &routes) == NO_ERROR) {
++            for (ULONG i = 0; i < routes->NumEntries; ++i) {
++                auto& row = routes->Table[i];
++                if (row.InterfaceIndex == index && !AutomaticDcoRoute(row)) DeleteIpForwardEntry2(&row);
++            }
++            FreeMibTable(routes);
++        }
++        const bool reusable = DcoAdapterNetworkStateReusable(index);
++        if (reusable)
++            for (const auto& entry : orphaned) DeleteJournalOwner(entry);
++        return reusable;
++    } catch (...) {
++        return false;
++    }
++}
++} // namespace openvpn::Win
+diff --git a/openvpn/win/network_command_cleanup.hpp b/openvpn/win/network_command_cleanup.hpp
+new file mode 100644
+index 00000000..a5b00e46
+--- /dev/null
++++ b/openvpn/win/network_command_cleanup.hpp
+@@ -0,0 +1,115 @@
++// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception
++// FuzeVPN addition to the OpenVPN 3 Core tree; not part of upstream OpenVPN 3.
++// Inventory: fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md
++#pragma once
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#include <windows.h>
++#include <iphlpapi.h>
++#include <cstdint>
++#include <cstring>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace openvpn::Win {
++struct CleanupCommand {
++    enum class Kind { route, address, dns } kind;
++    ADDRESS_FAMILY family = AF_UNSPEC;
++    DWORD interface_index = 0;
++    SOCKADDR_INET address{};
++    unsigned prefix = 0;
++    SOCKADDR_INET gateway{};
++    bool has_gateway = false;
++};
++inline bool CleanupNumber(const std::string& text, DWORD maximum, DWORD* value) {
++    if (text.empty()) return false;
++    std::uint64_t number = 0;
++    for (const auto c : text) {
++        if (c < '0' || c > '9') return false;
++        number = number * 10 + (c - '0');
++        if (number > maximum) return false;
++    }
++    *value = static_cast<DWORD>(number); return true;
++}
++inline bool CleanupAddress(const std::string& text, ADDRESS_FAMILY family, SOCKADDR_INET* address) {
++    if (text.find('\0') != std::string::npos) return false;
++    address->si_family = family;
++    return InetPtonA(family, text.c_str(), family == AF_INET ?
++        static_cast<void*>(&address->Ipv4.sin_addr) : static_cast<void*>(&address->Ipv6.sin6_addr)) == 1;
++}
++inline bool ParseCleanupCommand(const std::string& command, CleanupCommand* parsed) {
++    if (!parsed || command.find('\0') != std::string::npos) return false;
++    std::istringstream input(command); std::vector<std::string> fields;
++    for (std::string field; input >> field;) fields.push_back(std::move(field));
++    if (fields.size() < 7 || fields[0] != "netsh" || fields[1] != "interface" ||
++        (fields[2] != "ip" && fields[2] != "ipv6") || fields[3] != "delete") return false;
++    parsed->family = fields[2] == "ip" ? AF_INET : AF_INET6;
++    std::string index;
++    if (fields[4] == "route") {
++        parsed->kind = CleanupCommand::Kind::route;
++        const auto slash = fields[5].find('/');
++        DWORD prefix = 0;
++        if (slash == std::string::npos || !CleanupNumber(fields[5].substr(slash + 1),
++            parsed->family == AF_INET ? 32 : 128, &prefix) ||
++            !CleanupAddress(fields[5].substr(0, slash), parsed->family, &parsed->address)) return false;
++        parsed->prefix = prefix;
++        index = fields[6];
++        if (index.starts_with("interface=")) index.erase(0, 10);
++        parsed->has_gateway = fields.size() > 7 && fields[7].find('=') == std::string::npos;
++        if (parsed->has_gateway && !CleanupAddress(fields[7], parsed->family, &parsed->gateway)) return false;
++    } else if (fields[4] == "address") {
++        parsed->kind = CleanupCommand::Kind::address; index = fields[5];
++        if (!CleanupAddress(fields[6], parsed->family, &parsed->address)) return false;
++    } else if ((fields[4] == "dnsservers" || fields[4] == "dnsserver") && fields[6] == "all") {
++        parsed->kind = CleanupCommand::Kind::dns; index = fields[5];
++    } else return false;
++    return CleanupNumber(index, MAXDWORD, &parsed->interface_index) && parsed->interface_index != 0;
++}
++inline bool SameCleanupAddress(const SOCKADDR_INET& a, const SOCKADDR_INET& b) {
++    return a.si_family == b.si_family && (a.si_family == AF_INET
++        ? a.Ipv4.sin_addr.S_un.S_addr == b.Ipv4.sin_addr.S_un.S_addr
++        : std::memcmp(&a.Ipv6.sin6_addr, &b.Ipv6.sin6_addr, sizeof(IN6_ADDR)) == 0);
++}
++// A nonzero delete exit can mean Windows already removed the resource. Only
++// accept that case after a typed, read-only check; never parse localized stderr.
++inline bool NetworkCleanupAlreadyComplete(const std::string& command) {
++    CleanupCommand parsed{};
++    if (!ParseCleanupCommand(command, &parsed)) return false;
++    bool absent = true;
++    if (parsed.kind == CleanupCommand::Kind::route) {
++        MIB_IPFORWARD_TABLE2* table = nullptr;
++        if (GetIpForwardTable2(parsed.family, &table) != NO_ERROR) return false;
++        for (ULONG i = 0; i < table->NumEntries; ++i) {
++            const auto& route = table->Table[i];
++            if (route.InterfaceIndex == parsed.interface_index && route.DestinationPrefix.PrefixLength == parsed.prefix &&
++                SameCleanupAddress(route.DestinationPrefix.Prefix, parsed.address) &&
++                (!parsed.has_gateway || SameCleanupAddress(route.NextHop, parsed.gateway))) absent = false;
++        }
++        FreeMibTable(table);
++    } else if (parsed.kind == CleanupCommand::Kind::address) {
++        MIB_UNICASTIPADDRESS_TABLE* table = nullptr;
++        if (GetUnicastIpAddressTable(parsed.family, &table) != NO_ERROR) return false;
++        for (ULONG i = 0; i < table->NumEntries; ++i)
++            if (table->Table[i].InterfaceIndex == parsed.interface_index &&
++                SameCleanupAddress(table->Table[i].Address, parsed.address)) absent = false;
++        FreeMibTable(table);
++    } else {
++        ULONG size = 16 * 1024; std::vector<BYTE> buffer(size);
++        ULONG result = ERROR_BUFFER_OVERFLOW;
++        for (unsigned attempt = 0; attempt < 3 && result == ERROR_BUFFER_OVERFLOW; ++attempt) {
++            if (size > 1024 * 1024) return false;
++            buffer.resize(size);
++            result = GetAdaptersAddresses(parsed.family, GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
++                nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
++        }
++        if (result != NO_ERROR) return false;
++        for (auto* adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); adapter; adapter = adapter->Next) {
++            if (adapter->IfIndex != parsed.interface_index && adapter->Ipv6IfIndex != parsed.interface_index) continue;
++            for (auto* dns = adapter->FirstDnsServerAddress; dns; dns = dns->Next)
++                if (dns->Address.lpSockaddr && dns->Address.lpSockaddr->sa_family == parsed.family) absent = false;
++        }
++    }
++    return absent;
++}
++} // namespace openvpn::Win
+diff --git a/openvpn/win/network_postcondition.hpp b/openvpn/win/network_postcondition.hpp
+new file mode 100644
+index 00000000..69a923bb
+--- /dev/null
++++ b/openvpn/win/network_postcondition.hpp
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception
++// FuzeVPN addition to the OpenVPN 3 Core tree; not part of upstream OpenVPN 3.
++// Inventory: fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md
++#pragma once
++#include <algorithm>
++#include <string>
++#include <vector>
++
++namespace openvpn::Win {
++struct NetworkPostcondition {
++    std::vector<std::string> addresses;
++    std::vector<std::string> routes;
++    std::vector<std::string> dns;
++};
++inline unsigned NetworkPostconditionFailures(const NetworkPostcondition& expected,
++                                     const NetworkPostcondition& actual,
++                                     bool adapter_up, bool nrpt_present) {
++    const auto contains_all = [](const auto& wanted, const auto& installed) {
++        return std::all_of(wanted.begin(), wanted.end(), [&](const auto& value) {
++            return std::find(installed.begin(), installed.end(), value) != installed.end();
++        });
++    };
++    return (adapter_up ? 0u : 1u) |
++           (contains_all(expected.addresses, actual.addresses) ? 0u : 2u) |
++           (contains_all(expected.routes, actual.routes) ? 0u : 4u) |
++           (contains_all(expected.dns, actual.dns) ? 0u : 8u) |
++           (expected.dns.empty() || nrpt_present ? 0u : 16u);
++}
++inline bool NetworkPostconditionsMet(const NetworkPostcondition& expected,
++                                     const NetworkPostcondition& actual,
++                                     bool adapter_up, bool nrpt_present) {
++    return NetworkPostconditionFailures(expected, actual, adapter_up, nrpt_present) == 0;
++}
++} // namespace openvpn::Win
+diff --git a/openvpn/win/nrpt_session.hpp b/openvpn/win/nrpt_session.hpp
+new file mode 100644
+index 00000000..af6a3d52
+--- /dev/null
++++ b/openvpn/win/nrpt_session.hpp
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception
++// FuzeVPN addition to the OpenVPN 3 Core tree; not part of upstream OpenVPN 3.
++// Inventory: fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md
++#pragma once
++
++#include <windows.h>
++#include <cstdint>
++#include <iterator>
++#include <limits>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace openvpn::Win {
++inline constexpr wchar_t kFuzeNrptPrefix[] = L"FuzeVPNDNSRoutingV1-";
++struct NrptSession { DWORD pid = 0; std::uint64_t created = 0; };
++inline std::uint64_t ProcessCreationValue(HANDLE process) {
++    FILETIME created{}, exited{}, kernel{}, user{};
++    if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return 0;
++    return (std::uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime;
++}
++inline std::wstring NrptSessionRule(DWORD pid, std::uint64_t created,
++                                    std::optional<std::uint32_t> exclude = {}) {
++    auto rule = std::wstring(kFuzeNrptPrefix) + std::to_wstring(pid) + L"-" + std::to_wstring(created);
++    if (exclude) rule += L"-X" + std::to_wstring(*exclude);
++    return rule;
++}
++inline bool NrptNumber(std::wstring_view value, std::uint64_t limit, std::uint64_t* output) {
++    if (value.empty() || (value.size() > 1 && value.front() == L'0')) return false;
++    std::uint64_t number = 0;
++    for (const wchar_t c : value) {
++        if (c < L'0' || c > L'9' || number > (limit - (c - L'0')) / 10) return false;
++        number = number * 10 + (c - L'0');
++    }
++    *output = number;
++    return true;
++}
++inline bool ParseNrptSessionRule(std::wstring_view rule, NrptSession* session) {
++    if (!session || !rule.starts_with(kFuzeNrptPrefix)) return false;
++    rule.remove_prefix(std::size(kFuzeNrptPrefix) - 1);
++    const auto dash = rule.find(L'-');
++    if (dash == std::wstring_view::npos) return false;
++    std::uint64_t pid = 0, created = 0, exclude = 0;
++    if (!NrptNumber(rule.substr(0, dash), MAXDWORD, &pid) || !pid) return false;
++    rule.remove_prefix(dash + 1);
++    const auto suffix = rule.find(L'-');
++    if (!NrptNumber(rule.substr(0, suffix), std::numeric_limits<std::uint64_t>::max(), &created) || !created)
++        return false;
++    if (suffix != std::wstring_view::npos &&
++        (!rule.substr(suffix).starts_with(L"-X") ||
++         !NrptNumber(rule.substr(suffix + 2), MAXDWORD, &exclude))) return false;
++    *session = {static_cast<DWORD>(pid), created};
++    return true;
++}
++enum class NrptProcessState { matching_live, orphaned, unavailable };
++template<typename Probe, typename Remove>
++bool RecoverNrptSessions(const std::vector<std::wstring>& names, Probe probe, Remove remove) {
++    bool success = true;
++    for (const auto& name : names) {
++        NrptSession session;
++        if (!ParseNrptSessionRule(name, &session)) continue;
++        const auto state = probe(session);
++        if (state == NrptProcessState::unavailable) success = false;
++        else if (state == NrptProcessState::orphaned && !remove(name)) success = false;
++    }
++    return success;
++}
++} // namespace openvpn::Win
+diff --git a/openvpn/win/owned_route.hpp b/openvpn/win/owned_route.hpp
+new file mode 100644
+index 00000000..4fb43bfd
+--- /dev/null
++++ b/openvpn/win/owned_route.hpp
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception
++// FuzeVPN addition to the OpenVPN 3 Core tree; not part of upstream OpenVPN 3.
++// Inventory: fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md
++#pragma once
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#include <windows.h>
++#include <iphlpapi.h>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <openvpn/common/action.hpp>
++#include <openvpn/win/command_context.hpp>
++#include <openvpn/win/call.hpp>
++#include <openvpn/win/fuze_network_journal.hpp>
++#include <openvpn/win/owned_route_state.hpp>
++#include <openvpn/win/owned_route_row.hpp>
++
++namespace openvpn::Win {
++struct OwnedRoute {
++    MIB_IPFORWARD_ROW2 row{};
++    OwnedRouteState ownership;
++    std::string creation_command;
++};
++class OwnedRouteAction final : public Action {
++public:
++    OwnedRouteAction(std::shared_ptr<OwnedRoute> route, bool create) : route_(std::move(route)), create_(create) {}
++    void execute(std::ostream& output) override {
++        if (CommandCancelled()) throw std::runtime_error("route action cancelled");
++        DWORD status = ERROR_SUCCESS;
++        if (create_ && !route_->creation_command.empty()) {
++            const auto before = Lookup();
++            if (before == ERROR_SUCCESS) return; // Borrow the exact existing tuple.
++            if (before != ERROR_NOT_FOUND && before != ERROR_FILE_NOT_FOUND) {
++                RecordCommandFailure(DiagnosticAction::route_lookup, before);
++                throw std::runtime_error("cannot inspect Windows route before creation");
++            }
++            try { call(route_->creation_command, false); }
++            catch (const win_call_exit& failure) {
++                // Another creator can win the race after the initial lookup.
++                // Our failed add confers no right to remove that tuple.
++                if (Lookup() == ERROR_SUCCESS) return;
++                RecordCommandFailure(DiagnosticAction::command_route_add, failure.code());
++                throw;
++            } catch (...) {
++                RecordCommandFailure(DiagnosticAction::command_route_add);
++                route_->ownership.MarkUncertain();
++                route_->ownership.ReconcileUncertain(Lookup());
++                throw;
++            }
++            route_->ownership.MarkCreated();
++            JournalOwnedRoute(route_->row, true);
++            status = Lookup();
++        } else if (create_) {
++            status = route_->ownership.CreateRoute([&] { return CreateIpForwardEntry2(&route_->row); });
++            if (status == ERROR_SUCCESS && route_->ownership.owned()) JournalOwnedRoute(route_->row, true);
++        } else {
++            const bool owned = route_->ownership.owned();
++            if (route_->ownership.uncertain()) status = route_->ownership.ReconcileUncertain(Lookup());
++            if (status == ERROR_SUCCESS)
++                status = route_->ownership.RemoveRoute([&] { return DeleteIpForwardEntry2(&route_->row); });
++            if (status == ERROR_SUCCESS && owned) JournalOwnedRoute(route_->row, false);
++        }
++        output << to_string() << '\n';
++        if (status != ERROR_SUCCESS) {
++            RecordCommandFailure(create_ ? DiagnosticAction::route_create : DiagnosticAction::route_remove, status);
++            throw std::runtime_error("Windows route action failed: " + std::to_string(status));
++        }
++    }
++    std::string to_string() const override { return create_ ? "Create owned VPN route" : "Remove owned VPN route"; }
++private:
++    DWORD Lookup() const { auto row = route_->row; return GetIpForwardEntry2(&row); }
++    std::shared_ptr<OwnedRoute> route_;
++    bool create_;
++};
++inline void AddOwnedRoutePair(ActionList& create, ActionList& cleanup,
++    const std::string& destination, unsigned prefix, DWORD interface_index,
++    const std::string& gateway, ULONG metric, const std::string& creation_command = {}) {
++    auto route = std::make_shared<OwnedRoute>();
++    if (!BuildOwnedRouteRow(destination, prefix, interface_index, gateway, metric, &route->row))
++        throw std::runtime_error("invalid Windows route tuple");
++    route->creation_command = creation_command;
++    create.add(new OwnedRouteAction(route, true));
++    cleanup.add(new OwnedRouteAction(std::move(route), false));
++}
++} // namespace openvpn::Win
+diff --git a/openvpn/win/owned_route_row.hpp b/openvpn/win/owned_route_row.hpp
+new file mode 100644
+index 00000000..135e744e
+--- /dev/null
++++ b/openvpn/win/owned_route_row.hpp
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception
++// FuzeVPN addition to the OpenVPN 3 Core tree; not part of upstream OpenVPN 3.
++// Inventory: fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md
++#pragma once
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#include <windows.h>
++#include <iphlpapi.h>
++#include <limits>
++#include <string>
++namespace openvpn::Win {
++inline bool BuildOwnedRouteRow(const std::string& destination, unsigned prefix,
++    DWORD interface_index, const std::string& gateway, ULONG metric, MIB_IPFORWARD_ROW2* row) {
++    if (!row || !interface_index || interface_index == MAXDWORD ||
++        destination.find('\0') != std::string::npos || gateway.find('\0') != std::string::npos) return false;
++    *row = {};
++    const ADDRESS_FAMILY family = destination.find(':') == std::string::npos ? AF_INET : AF_INET6;
++    const unsigned bits = family == AF_INET ? 32 : 128;
++    if (prefix > bits) return false;
++    row->DestinationPrefix.Prefix.si_family = family;
++    row->NextHop.si_family = family;
++    auto* address = family == AF_INET ? reinterpret_cast<BYTE*>(&row->DestinationPrefix.Prefix.Ipv4.sin_addr)
++        : reinterpret_cast<BYTE*>(&row->DestinationPrefix.Prefix.Ipv6.sin6_addr);
++    auto* next_hop = family == AF_INET ? reinterpret_cast<BYTE*>(&row->NextHop.Ipv4.sin_addr)
++        : reinterpret_cast<BYTE*>(&row->NextHop.Ipv6.sin6_addr);
++    if (InetPtonA(family, destination.c_str(), address) != 1 ||
++        (!gateway.empty() && InetPtonA(family, gateway.c_str(), next_hop) != 1)) return false;
++    // netsh accepts an address/prefix and normalizes the network. IP Helper
++    // requires the canonical prefix explicitly (notably the IPv6 gateway /64).
++    for (unsigned bit = prefix; bit < bits; ++bit) address[bit / 8] &= static_cast<BYTE>(~(0x80 >> (bit % 8)));
++    row->DestinationPrefix.PrefixLength = static_cast<UINT8>(prefix);
++    row->InterfaceIndex = interface_index;
++    row->Metric = metric;
++    row->Protocol = static_cast<NL_ROUTE_PROTOCOL>(MIB_IPPROTO_NETMGMT);
++    row->ValidLifetime = row->PreferredLifetime = (std::numeric_limits<ULONG>::max)();
++    // CreateIpForwardEntry2 changes only the active table: same store=active,
++    // lifetime, non-published route, interface and next hop as our netsh calls.
++    return true;
++}
++} // namespace openvpn::Win
+diff --git a/openvpn/win/owned_route_state.hpp b/openvpn/win/owned_route_state.hpp
+new file mode 100644
+index 00000000..ec8fbc1e
+--- /dev/null
++++ b/openvpn/win/owned_route_state.hpp
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception
++// FuzeVPN addition to the OpenVPN 3 Core tree; not part of upstream OpenVPN 3.
++// Inventory: fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md
++#pragma once
++#include <winsock2.h>
++#include <windows.h>
++
++namespace openvpn::Win {
++// Creation is atomic in IP Helper. An existing tuple is usable but remains
++// owned by its creator, including when it appeared concurrently with our call.
++class OwnedRouteState {
++public:
++    template<typename Create> DWORD CreateRoute(Create create) {
++        if (owned_) return ERROR_SUCCESS;
++        const DWORD status = create();
++        if (status == ERROR_SUCCESS) owned_ = true;
++        return status == ERROR_OBJECT_ALREADY_EXISTS ? ERROR_SUCCESS : status;
++    }
++    template<typename Remove> DWORD RemoveRoute(Remove remove) {
++        if (!owned_) return ERROR_SUCCESS;
++        const DWORD status = remove();
++        if (status == ERROR_SUCCESS || status == ERROR_NOT_FOUND || status == ERROR_FILE_NOT_FOUND) {
++            owned_ = false;
++            return ERROR_SUCCESS;
++        }
++        return status;
++    }
++    bool owned() const { return owned_; }
++    void MarkCreated() { owned_ = true; uncertain_ = false; }
++    void MarkUncertain() { uncertain_ = true; }
++    bool uncertain() const { return uncertain_; }
++    DWORD ReconcileUncertain(DWORD lookup_status) {
++        if (!uncertain_) return ERROR_SUCCESS;
++        if (lookup_status == ERROR_NOT_FOUND || lookup_status == ERROR_FILE_NOT_FOUND) {
++            uncertain_ = false;
++            return ERROR_SUCCESS;
++        }
++        // A timed-out CLI does not prove who created a now-present tuple.
++        // Preserve it and expose incomplete cleanup instead of deleting it.
++        return lookup_status == ERROR_SUCCESS ? ERROR_RETRY : lookup_status;
++    }
++private:
++    bool owned_ = false;
++    bool uncertain_ = false;
++};
++} // namespace openvpn::Win
+diff --git a/openvpn/win/unicast_address_configuration.hpp b/openvpn/win/unicast_address_configuration.hpp
+new file mode 100644
+index 00000000..026afbde
+--- /dev/null
++++ b/openvpn/win/unicast_address_configuration.hpp
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception
++// FuzeVPN addition to the OpenVPN 3 Core tree; not part of upstream OpenVPN 3.
++// Inventory: fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md
++#pragma once
++
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#include <windows.h>
++#include <iphlpapi.h>
++#include <cstring>
++#include <span>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace openvpn::Win {
++inline SOCKADDR_INET ParseExpectedUnicastAddress(const std::string& text) {
++    SOCKADDR_INET result{};
++    result.si_family = text.find(':') == std::string::npos ? AF_INET : AF_INET6;
++    void* bytes = result.si_family == AF_INET ? static_cast<void*>(&result.Ipv4.sin_addr)
++        : static_cast<void*>(&result.Ipv6.sin6_addr);
++    if (text.find('\0') != std::string::npos || InetPtonA(result.si_family, text.c_str(), bytes) != 1)
++        throw std::invalid_argument("invalid expected tunnel address");
++    return result;
++}
++inline bool SameUnicastAddress(const SOCKADDR_INET& left, const SOCKADDR_INET& right) {
++    if (left.si_family != right.si_family) return false;
++    if (left.si_family == AF_INET)
++        return left.Ipv4.sin_addr.S_un.S_addr == right.Ipv4.sin_addr.S_un.S_addr;
++    return left.si_family == AF_INET6 &&
++        std::memcmp(&left.Ipv6.sin6_addr, &right.Ipv6.sin6_addr, sizeof(IN6_ADDR)) == 0;
++}
++struct UnicastAddressConfiguration {
++    unsigned expected = 0;
++    unsigned matched = 0;
++    unsigned assigned = 0;
++    unsigned tentative = 0;
++    unsigned duplicate = 0;
++    bool configured() const { return assigned == expected && duplicate == 0; }
++};
++// IP Helper returns addresses in network byte order. Match their bytes on the
++// exact interface instead of comparing strings from different formatters.
++// Tentative confirms assignment while Windows continues DAD; this check does
++// not assert that the address is already usable for IP traffic. OpenVPN can
++// finish initializing its data channel without waiting synchronously for DAD.
++inline UnicastAddressConfiguration EvaluateUnicastAddressConfiguration(
++    std::span<const SOCKADDR_INET> expected, ULONG interface_index,
++    std::span<const MIB_UNICASTIPADDRESS_ROW> observed,
++    std::span<const unsigned> prefixes = {}) {
++    UnicastAddressConfiguration result;
++    result.expected = static_cast<unsigned>(expected.size());
++    for (size_t index = 0; index < expected.size(); ++index) {
++        const auto& address = expected[index];
++        bool matched = false, assigned = false, tentative = false, duplicate = false, rejected = false;
++        for (const auto& row : observed) {
++            if (row.InterfaceIndex != interface_index || !SameUnicastAddress(address, row.Address)) continue;
++            matched = true;
++            if (!prefixes.empty() && (prefixes.size() != expected.size() || row.OnLinkPrefixLength != prefixes[index])) {
++                rejected = true;
++                continue;
++            }
++            assigned |= row.DadState == IpDadStatePreferred || row.DadState == IpDadStateTentative;
++            tentative |= row.DadState == IpDadStateTentative;
++            duplicate |= row.DadState == IpDadStateDuplicate;
++            rejected |= row.DadState != IpDadStatePreferred && row.DadState != IpDadStateTentative;
++        }
++        result.matched += matched;
++        result.assigned += assigned && !rejected;
++        result.tentative += tentative;
++        result.duplicate += duplicate;
++    }
++    return result;
++}
++} // namespace openvpn::Win

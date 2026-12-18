@@ -1,0 +1,3 @@
+# Patches must reach git apply byte for byte, whatever core.autocrlf says.
+*.patch -text
+upstream.json text eol=lf

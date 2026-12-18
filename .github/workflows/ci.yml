@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: MPL-2.0
+name: Source checks
+
+# Source analysis, Flutter tests, the Go engine and an unsigned universal
+# build of the application with its packet tunnel system extension. Nothing
+# is signed or notarized here and no secret is used: an unsigned build cannot
+# activate the system extension, so tunnels are tested on a signed build
+# (docs/releasing.md).
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: source-checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI: 'true'
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+  DART_SUPPRESS_ANALYTICS: 'true'
+  GOTOOLCHAIN: local
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  scripts:
+    name: Build scripts, pins and Xcode project
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check shell syntax
+        run: |
+          set -euo pipefail
+          for script in tools/*.sh tools/lib/*.sh; do
+            bash -n "$script"
+          done
+
+      - name: Check dependency pins
+        run: python3 -I -m json.tool tools/dependency-pins.json > /dev/null
+
+      - name: Check the generated Xcode project
+        run: python3 tools/xcode/generate_project.py --check
+
+  flutter:
+    name: Flutter, analysis and translations
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore verified downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .toolchain/downloads
+            .toolchain/pub-cache
+          key: flutter-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/dependency-pins.json', 'pubspec.lock') }}
+
+      - name: Prepare pinned Flutter SDK
+        run: |
+          set -euo pipefail
+          sdk="$GITHUB_WORKSPACE/.toolchain/flutter"
+          mkdir -p "$(dirname "$sdk")"
+          git clone --depth 1 --branch 3.47.9 https://github.com/flutter/flutter.git "$sdk"
+          revision="$(git -C "$sdk" rev-parse HEAD)"
+          if [ "$revision" != 'c197ca5199e9ee5661e865596c9c07294dfab51c' ]; then
+            echo 'Flutter upstream revision does not match the pinned SDK.' >&2
+            exit 1
+          fi
+          # Verified Dart SDK, precache and pinned cache trees. Darwin
+          # archives without a recorded hash are measured and reported
+          # (docs/development.md); releases never accept them.
+          bash tools/bootstrap-macos.sh --flutter-only --skip-xcode-check --no-pub-get \
+            --allow-unpinned-flutter-artifacts
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+          echo "PUB_CACHE=$GITHUB_WORKSPACE/.toolchain/pub-cache" >> "$GITHUB_ENV"
+
+      - name: Keep measured Flutter artifact hashes
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flutter-artifact-pins-${{ runner.arch }}
+          path: build/flutter-artifact-pins.*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Resolve locked dependencies
+        run: flutter pub get --enforce-lockfile
+
+      - name: Analyze source
+        run: flutter analyze --no-pub
+
+      - name: Check generated translations
+        run: dart run tool/l10n/generate_catalogs.dart --check
+
+      - name: Check the reviewed translation import
+        shell: pwsh
+        run: ./tool/l10n/test_import_review_batch.ps1
+
+      - name: Run Flutter tests with isolated storage
+        run: |
+          set -euo pipefail
+          profile="$RUNNER_TEMP/fuzevpn-test-runtime"
+          mkdir -p "$profile/temp"
+          LOCALAPPDATA="$profile" TMPDIR="$profile/temp/" flutter test --no-pub --reporter expanded
+
+  engine:
+    name: Go engine (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: amd64
+            runner: macos-15-intel
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore verified downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .toolchain/downloads
+            .toolchain/go-modules
+          key: go-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tools/dependency-pins.json', 'macos/engine/go.sum') }}
+
+      - name: Prepare pinned Go toolchain
+        run: |
+          set -euo pipefail
+          bash tools/bootstrap-macos.sh --skip-flutter --skip-xcode-check
+          version="$(python3 -I -c 'import json;print(json.load(open("tools/dependency-pins.json"))["go"]["version"])')"
+          echo "$GITHUB_WORKSPACE/.toolchain/go$version/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: test "$(go env GOVERSION)" = "go$(python3 -I -c 'import json;print(json.load(open("tools/dependency-pins.json"))["go"]["version"])')"
+
+      - name: Verify, vet and test (darwin/${{ matrix.arch }})
+        working-directory: macos/engine
+        env:
+          GOFLAGS: -mod=readonly
+          CGO_ENABLED: '1'
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+        run: |
+          set -euo pipefail
+          go mod verify
+          go vet ./...
+          go test -race -count=1 ./...
+
+      # Both architectures must type-check without cgo as well (the cgo
+      # exports in api_darwin.go are then left out).
+      - name: Vet without cgo (darwin/arm64 and darwin/amd64)
+        working-directory: macos/engine
+        env:
+          GOFLAGS: -mod=readonly
+        run: |
+          set -euo pipefail
+          for arch in arm64 amd64; do
+            GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 go vet ./...
+          done
+
+      # The engine as it is linked: patched Xray-core (xray-macos.patch,
+      # verified file digests) and the Stealth version stamp.
+      - name: Test with the patched Xray-core
+        run: bash tools/build-engine.sh --test-only
+
+  application:
+    name: Unsigned universal application and Swift tests
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Verified public downloads only. SDK checkouts, build outputs and
+      # signing configuration are never cached.
+      - name: Restore verified downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .toolchain/downloads
+            .toolchain/pub-cache
+          key: application-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/dependency-pins.json', 'pubspec.lock', 'third_party/openvpn3-core/vcpkg.json') }}
+
+      - name: Select pinned Xcode
+        run: bash tools/check-xcode.sh --select --exact
+
+      - name: Prepare pinned toolchain
+        run: |
+          set -euo pipefail
+          sdk="$GITHUB_WORKSPACE/.toolchain/flutter"
+          mkdir -p "$(dirname "$sdk")"
+          git clone --depth 1 --branch 3.47.9 https://github.com/flutter/flutter.git "$sdk"
+          test "$(git -C "$sdk" rev-parse HEAD)" = 'c197ca5199e9ee5661e865596c9c07294dfab51c'
+          bash tools/bootstrap-macos.sh --exact-xcode --allow-unpinned-flutter-artifacts
+          cat .toolchain/env.sh
+          version="$(python3 -I -c 'import json;print(json.load(open("tools/dependency-pins.json"))["go"]["version"])')"
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/.toolchain/go$version/bin" >> "$GITHUB_PATH"
+          echo "PUB_CACHE=$GITHUB_WORKSPACE/.toolchain/pub-cache" >> "$GITHUB_ENV"
+
+      - name: Check the generated Xcode project
+        run: python3 tools/xcode/generate_project.py --check
+
+      - name: Build the native engines (universal)
+        run: bash tools/build-native.sh
+
+      - name: Check the built native dependency versions
+        run: |
+          set -euo pipefail
+          if [ -d third_party/openvpn3-core/vcpkg_installed/arm64-osx-fuzevpn ]; then
+            export FUZEVPN_REQUIRE_NATIVE_DEPENDENCIES=arm64-osx-fuzevpn
+          fi
+          flutter test --no-pub test/dependency_lock_test.dart
+
+      - name: Build, verify and package the unsigned application
+        run: bash tools/build-macos.sh --unsigned --exact-xcode
+
+      # Unsigned Debug build hosting the tests. Both architectures keep the
+      # native engines built above (no rebuild for the active one only), and
+      # a single test process avoids clones of the single-instance host.
+      - name: Run the Swift unit tests (RunnerTests)
+        run: |
+          set -euo pipefail
+          flutter build macos --config-only --debug --no-pub
+          xcodebuild test -workspace macos/Runner.xcworkspace -scheme Runner \
+            -configuration Debug -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath build/macos/tests -parallel-testing-enabled NO \
+            ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO
+
+      - name: Keep the unsigned package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzevpn-macos-unsigned
+          path: |
+            dist/macos/*/*.dmg
+            dist/macos/*/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7

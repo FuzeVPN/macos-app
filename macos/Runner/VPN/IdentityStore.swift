@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Engine identities of the current macOS user, in the data-protection
+// Keychain (service com.fuzevpn.mac.identity, this device only, never
+// synchronized). Windows keeps the same values in DPAPI CurrentUser files
+// (wireguard_tunnel.cpp, openvpn_core_module.cpp); the record semantics are
+// the same:
+//
+//   wireguard_identity          {"v":1,"account","privateKey","publicKey"}
+//   amneziawg_native_identity   {"v":1,"account","privateKey"}
+//   amneziawg_native_profile    {"v":1,"user","publicKey","args"} (<= 4 KiB)
+//   openvpn_identity_v1         OVI1 record (openvpn_identity_record.h)
+//   openvpn_pending_identity_v1 OVI1 record of a renewal in progress
+//
+// Private keys leave the application only inside the `secret` of a
+// connect-class request to the packet tunnel extension. Nothing here logs.
+
+import CryptoKit
+import Foundation
+import Security
+
+// MARK: - Keychain
+
+enum IdentityKeychain {
+    static let service = "com.fuzevpn.mac.identity"
+
+    enum ReadResult {
+        case found(Data)
+        case missing
+        case failure(OSStatus)
+    }
+
+    private static func baseQuery(_ account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: true,
+        ]
+    }
+
+    static func read(_ account: String) -> ReadResult {
+        var query = baseQuery(account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        switch status {
+        case errSecSuccess:
+            guard let data = item as? Data else { return .failure(errSecInternalError) }
+            return .found(data)
+        case errSecItemNotFound:
+            return .missing
+        default:
+            return .failure(status)
+        }
+    }
+
+    /// Replaces or adds the item in one Keychain operation.
+    static func write(_ account: String, _ data: Data) -> OSStatus {
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(baseQuery(account) as CFDictionary, attributes as CFDictionary)
+        guard status == errSecItemNotFound else { return status }
+        var item = baseQuery(account)
+        item.merge(attributes) { _, new in new }
+        item[kSecAttrSynchronizable as String] = false
+        return SecItemAdd(item as CFDictionary, nil)
+    }
+
+    /// Overwrites the bytes of a buffer that held key material.
+    static func wipe(_ data: inout Data) {
+        data.resetBytes(in: 0..<data.count)
+        data.removeAll()
+    }
+
+    /// The binding "user" of the Windows runner (ProtectedStoreUserId): the
+    /// macOS account that owns the identities, as a decimal uid.
+    static var userBinding: String { String(getuid()) }
+
+    /// Deletes the item; a missing item counts as deleted.
+    static func delete(_ account: String) -> OSStatus {
+        let status = SecItemDelete(baseQuery(account) as CFDictionary)
+        return status == errSecItemNotFound ? errSecSuccess : status
+    }
+}
+
+
+// MARK: - WireGuard identity
+
+struct WireGuardIdentity {
+    var account: String
+    var privateKey: String
+    var publicKey: String
+
+    /// `secret` part of a connect request: {"privateKey","binding":{...}}.
+    var secret: [String: JSONValue] {
+        [
+            "privateKey": .string(privateKey),
+            "binding": .object([
+                "user": .string(IdentityKeychain.userBinding),
+                "account": .string(account),
+                "publicKey": .string(publicKey),
+            ]),
+        ]
+    }
+}
+
+enum WireGuardKeys {
+    /// 32 random bytes, clamped, and the X25519 base-point product, both in
+    /// standard base64 (the Windows GenerateWireGuardKeypair).
+    static func generate() -> (privateKey: String, publicKey: String)? {
+        var scalar = [UInt8](repeating: 0, count: 32)
+        defer { for index in scalar.indices { scalar[index] = 0 } }
+        guard SecRandomCopyBytes(kSecRandomDefault, scalar.count, &scalar) == errSecSuccess else {
+            return nil
+        }
+        scalar[0] &= 248
+        scalar[31] = (scalar[31] & 127) | 64
+        guard let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: scalar) else {
+            return nil
+        }
+        return (Data(scalar).base64EncodedString(), key.publicKey.rawRepresentation.base64EncodedString())
+    }
+
+    /// Public key of a base64 private key, or nil when it is not a key.
+    static func publicKey(of privateKey: String) -> String? {
+        guard FuzeValidation.isWireGuardKey(privateKey),
+              var raw = Data(base64Encoded: privateKey) else { return nil }
+        defer { IdentityKeychain.wipe(&raw) }
+        guard let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: raw) else {
+            return nil
+        }
+        return key.publicKey.rawRepresentation.base64EncodedString()
+    }
+}
+
+// MARK: - OpenVPN identity record
+
+/// OVI1 record: magic, then key PEM, CSR PEM, account and device, each a
+/// little-endian uint32 length and its bytes (openvpn_identity_record.h).
+struct OpenVpnIdentity: Equatable {
+    var keyPem: String
+    var csrPem: String
+    var account: String
+    var device: String
+
+    private static let magic = Array("OVI1".utf8)
+
+    func encoded() -> Data {
+        var output = Data(OpenVpnIdentity.magic)
+        for field in [keyPem, csrPem, account, device] {
+            let bytes = Array(field.utf8)
+            let length = UInt32(truncatingIfNeeded: bytes.count)
+            output.append(contentsOf: [
+                UInt8(length & 0xff), UInt8((length >> 8) & 0xff),
+                UInt8((length >> 16) & 0xff), UInt8((length >> 24) & 0xff),
+            ])
+            output.append(contentsOf: bytes)
+        }
+        return output
+    }
+
+    static func decode(_ data: Data) -> OpenVpnIdentity? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 4, Array(bytes[0..<4]) == magic else { return nil }
+        var offset = 4
+        var fields: [String] = []
+        for index in 0..<4 {
+            guard bytes.count - offset >= 4 else { return nil }
+            let size = Int(bytes[offset]) | Int(bytes[offset + 1]) << 8 |
+                Int(bytes[offset + 2]) << 16 | Int(bytes[offset + 3]) << 24
+            offset += 4
+            let limit = index < 2 ? 65536 : 128
+            guard size > 0, size <= limit, size <= bytes.count - offset,
+                  let field = String(bytes: bytes[offset..<(offset + size)], encoding: .utf8) else {
+                return nil
+            }
+            fields.append(field)
+            offset += size
+        }
+        guard offset == bytes.count else { return nil }
+        return OpenVpnIdentity(keyPem: fields[0], csrPem: fields[1], account: fields[2], device: fields[3])
+    }
+
+    /// IsPem of openvpn_core_module.cpp.
+    static func isPem(_ value: String) -> Bool {
+        let count = value.utf8.count
+        return count >= 32 && count <= 65536 && value.hasPrefix("-----BEGIN ") &&
+            !value.utf8.contains(0)
+    }
+
+    /// ReadIdentity's validation of a decoded record.
+    var isValid: Bool {
+        OpenVpnIdentity.isPem(keyPem) && OpenVpnIdentity.isPem(csrPem) &&
+            FuzeValidation.isAccountID(account) && FuzeValidation.isAccountID(device)
+    }
+
+    /// `secret` part of an importAndConnect/reconnect request.
+    var secret: [String: JSONValue] {
+        [
+            "privateKeyPem": .string(keyPem),
+            "binding": .object([
+                "user": .string(IdentityKeychain.userBinding),
+                "account": .string(account),
+                "csr": .string(csrPem),
+                "device": .string(device),
+            ]),
+        ]
+    }
+}
+
+// MARK: - Store
+
+enum IdentityStore {
+    static let wireGuardItem = "wireguard_identity"
+    static let amneziaWgIdentityItem = "amneziawg_native_identity"
+    static let amneziaWgProfileItem = "amneziawg_native_profile"
+    static let openVpnActiveItem = "openvpn_identity_v1"
+    static let openVpnPendingItem = "openvpn_pending_identity_v1"
+    static let maximumProfileBytes = 4096
+
+    static func keychainFailure(_ status: OSStatus) -> TunnelError {
+        TunnelError.stage("storage_failure", "keychain", osError: Int(status))
+    }
+
+    private static func jsonObject(_ data: Data) -> [String: Any]? {
+        (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    private static func isVersionOne(_ object: [String: Any]) -> Bool {
+        guard let number = object["v"] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
+        return number.intValue == 1 && number.doubleValue == 1
+    }
+
+    private static func encode(_ object: [String: Any]) -> Data? {
+        try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+
+    // MARK: WireGuard
+
+    /// The stored identity, nil when there is none. A Keychain error or a
+    /// damaged item (bad account, key, or a public key that does not match
+    /// the private key) is `storage_failure`, as on Windows.
+    static func readWireGuard() -> Result<WireGuardIdentity?, TunnelError> {
+        switch IdentityKeychain.read(wireGuardItem) {
+        case .missing:
+            return .success(nil)
+        case .failure(let status):
+            return .failure(keychainFailure(status))
+        case .found(var data):
+            defer { IdentityKeychain.wipe(&data) }
+            guard let object = jsonObject(data), isVersionOne(object),
+                  let account = object["account"] as? String, FuzeValidation.isAccountID(account),
+                  let privateKey = object["privateKey"] as? String,
+                  let publicKey = object["publicKey"] as? String,
+                  FuzeValidation.isWireGuardKey(publicKey),
+                  WireGuardKeys.publicKey(of: privateKey) == publicKey else {
+                return .failure(TunnelError.stage("storage_failure", "keychain_item"))
+            }
+            return .success(WireGuardIdentity(account: account, privateKey: privateKey, publicKey: publicKey))
+        }
+    }
+
+    /// CreateIdentityForAccount: a new key pair bound to `account`, written
+    /// in one item. Key generation failure is `runtime_unavailable`; a write
+    /// failure removes the item and is `storage_failure`.
+    static func createWireGuard(account: String) -> Result<WireGuardIdentity, TunnelError> {
+        guard let keys = WireGuardKeys.generate() else {
+            return .failure(TunnelError("runtime_unavailable"))
+        }
+        let identity = WireGuardIdentity(account: account, privateKey: keys.privateKey, publicKey: keys.publicKey)
+        guard var data = encode([
+            "v": 1,
+            "account": account,
+            "privateKey": keys.privateKey,
+            "publicKey": keys.publicKey,
+        ]) else {
+            return .failure(TunnelError.stage("storage_failure", "keychain_item"))
+        }
+        defer { IdentityKeychain.wipe(&data) }
+        let status = IdentityKeychain.write(wireGuardItem, data)
+        guard status == errSecSuccess else {
+            _ = IdentityKeychain.delete(wireGuardItem)
+            return .failure(keychainFailure(status))
+        }
+        return .success(identity)
+    }
+
+    static func deleteWireGuard() -> TunnelError? {
+        let status = IdentityKeychain.delete(wireGuardItem)
+        return status == errSecSuccess ? nil : keychainFailure(status)
+    }
+
+    // MARK: AmneziaWG
+
+    private enum AmneziaWgRecord {
+        case missing
+        case unreadable
+        case found(account: String, privateKey: String?)
+    }
+
+    private static func readAmneziaWgRecord() -> AmneziaWgRecord {
+        switch IdentityKeychain.read(amneziaWgIdentityItem) {
+        case .missing:
+            return .missing
+        case .failure:
+            return .unreadable
+        case .found(var data):
+            defer { IdentityKeychain.wipe(&data) }
+            guard let object = jsonObject(data), isVersionOne(object),
+                  let account = object["account"] as? String else { return .unreadable }
+            return .found(account: account, privateKey: object["privateKey"] as? String)
+        }
+    }
+
+    /// AmneziaWgIdentity of wireguard_tunnel.cpp. Returns the private and
+    /// public keys for `account`; with `create`, and only while no AmneziaWG
+    /// engine runs, replaces a missing identity or another account's
+    /// identity (deleting the saved profile first). nil means
+    /// `key_unavailable`.
+    static func amneziaWgIdentity(
+        account: String,
+        create: Bool,
+        engineRunning: Bool
+    ) -> (privateKey: String, publicKey: String)? {
+        let record = readAmneziaWgRecord()
+        switch record {
+        case .unreadable:
+            return nil
+        case .found(let stored, let privateKey):
+            guard FuzeValidation.isAccountID(stored) else { return nil }
+            if stored == account {
+                guard let privateKey = privateKey,
+                      let publicKey = WireGuardKeys.publicKey(of: privateKey) else { return nil }
+                return (privateKey, publicKey)
+            }
+        case .missing:
+            break
+        }
+        guard create, !engineRunning, let keys = WireGuardKeys.generate(),
+              IdentityKeychain.delete(amneziaWgProfileItem) == errSecSuccess,
+              var data = encode(["v": 1, "account": account, "privateKey": keys.privateKey]) else {
+            return nil
+        }
+        defer { IdentityKeychain.wipe(&data) }
+        guard IdentityKeychain.write(amneziaWgIdentityItem, data) == errSecSuccess else { return nil }
+        return (keys.privateKey, keys.publicKey)
+    }
+
+    /// ResetAmneziaWgIdentity: with an account, another account's identity is
+    /// left unchanged (success). Deletes the profile and the identity.
+    static func resetAmneziaWg(account: String?) -> Bool {
+        if let account = account {
+            switch readAmneziaWgRecord() {
+            case .unreadable:
+                return false
+            case .found(let stored, _):
+                if stored != account { return true }
+            case .missing:
+                break
+            }
+        }
+        let profile = IdentityKeychain.delete(amneziaWgProfileItem)
+        let identity = IdentityKeychain.delete(amneziaWgIdentityItem)
+        return profile == errSecSuccess && identity == errSecSuccess
+    }
+
+    /// RememberAmneziaWgProfile: the arguments of a successful
+    /// connectAmneziaWg, bound to this user and the identity's public key.
+    static func saveAmneziaWgProfile(arguments: JSONValue, publicKey: String) -> Bool {
+        guard let argumentsObject = arguments.anyValue as? [String: Any] else { return false }
+        let object: [String: Any] = [
+            "v": 1,
+            "user": IdentityKeychain.userBinding,
+            "publicKey": publicKey,
+            "args": argumentsObject,
+        ]
+        guard JSONSerialization.isValidJSONObject(object), var data = encode(object) else { return false }
+        defer { IdentityKeychain.wipe(&data) }
+        guard data.count <= maximumProfileBytes else { return false }
+        return IdentityKeychain.write(amneziaWgProfileItem, data) == errSecSuccess
+    }
+
+    /// The `amneziaWgProfile` part of a reconnect secret: the saved
+    /// arguments with the identity's private key and binding, only when the
+    /// profile belongs to this user and the account's identity still has the
+    /// profile's public key (ReadAmneziaWgReconnectProfile).
+    static func amneziaWgReconnectProfile() -> JSONValue? {
+        guard case .found(var data) = IdentityKeychain.read(amneziaWgProfileItem) else { return nil }
+        defer { IdentityKeychain.wipe(&data) }
+        guard data.count <= maximumProfileBytes,
+              let object = jsonObject(data), isVersionOne(object),
+              object["user"] as? String == IdentityKeychain.userBinding,
+              let publicKey = object["publicKey"] as? String,
+              FuzeValidation.isWireGuardKey(publicKey),
+              let argumentsObject = object["args"] as? [String: Any],
+              let arguments = JSONValue(any: argumentsObject),
+              let account = arguments["accountId"]?.stringValue,
+              FuzeValidation.isAccountID(account),
+              let keys = amneziaWgIdentity(account: account, create: false, engineRunning: true),
+              keys.publicKey == publicKey else { return nil }
+        return .object([
+            "args": arguments,
+            "privateKey": .string(keys.privateKey),
+            "binding": .object([
+                "user": .string(IdentityKeychain.userBinding),
+                "account": .string(account),
+                "publicKey": .string(publicKey),
+            ]),
+        ])
+    }
+
+    // MARK: OpenVPN
+
+    /// ReadIdentity: nil when the slot is empty; a Keychain error or a
+    /// damaged record is a failure (never silently regenerated).
+    static func readOpenVpn(pending: Bool) -> Result<OpenVpnIdentity?, TunnelError> {
+        switch IdentityKeychain.read(pending ? openVpnPendingItem : openVpnActiveItem) {
+        case .missing:
+            return .success(nil)
+        case .failure(let status):
+            return .failure(keychainFailure(status))
+        case .found(var data):
+            defer { IdentityKeychain.wipe(&data) }
+            guard let identity = OpenVpnIdentity.decode(data), identity.isValid else {
+                return .failure(TunnelError.stage("storage_failure", "keychain_item"))
+            }
+            return .success(identity)
+        }
+    }
+
+    static func saveOpenVpn(_ identity: OpenVpnIdentity, pending: Bool) -> Bool {
+        var data = identity.encoded()
+        defer { IdentityKeychain.wipe(&data) }
+        return IdentityKeychain.write(pending ? openVpnPendingItem : openVpnActiveItem, data) == errSecSuccess
+    }
+
+    static func deleteOpenVpn(pending: Bool) -> Bool {
+        IdentityKeychain.delete(pending ? openVpnPendingItem : openVpnActiveItem) == errSecSuccess
+    }
+
+    /// PendingToActive: save the active record, then delete the pending one.
+    static func promoteOpenVpn(_ identity: OpenVpnIdentity) -> Bool {
+        saveOpenVpn(identity, pending: false) && deleteOpenVpn(pending: true)
+    }
+}

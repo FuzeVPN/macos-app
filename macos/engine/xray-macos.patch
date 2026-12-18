@@ -1,0 +1,105 @@
+SPDX-License-Identifier: MPL-2.0
+
+FuzeVPN changes to github.com/xtls/xray-core
+v1.260327.1-0.20261109052709-676eaf66f8f0 (Xray 26.11.9), applied by
+tools/build-engine.sh to a staged copy of the module before the engine is
+built with -tags fuzevpn_xray_patched. Zero-context hunks: apply with
+git apply --unidiff-zero. The build script checks the SHA-256 of every
+patched file and refuses to build if one differs.
+
+- app/proxyman/inbound/worker.go: larger UDP queue and hub for WireGuard
+  bursts (same as the Windows and Android clients).
+- transport/internet/reality/reality.go: close the entry connection when a
+  REALITY handshake fails; abort on a genuine certificate when SpiderX is
+  empty (no page is fetched over the entry).
+- common/platform/platform.go: ignore Xray's environment settings
+  (browser listener, logging, custom XUDP settings).
+- transport/internet/splithttp/dialer.go: DialerCache, an XHTTP client pool
+  owned by one relay instead of the process-wide map (Android client).
+
+--- a/app/proxyman/inbound/worker.go
++++ b/app/proxyman/inbound/worker.go
+@@ -289 +289 @@
+-	pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(16*1024))
++	pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(1024*1024))
+@@ -416 +416 @@
+-	h, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, udp.HubCapacity(256))
++	h, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, udp.HubCapacity(2048))
+--- a/transport/internet/reality/reality.go
++++ b/transport/internet/reality/reality.go
+@@ -142 +142,7 @@
+-func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destination) (net.Conn, error) {
++func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destination) (conn net.Conn, err error) {
++	// FuzeVPN: return the connection slot on every failed handshake.
++	defer func() {
++		if conn == nil {
++			c.Close()
++		}
++	}()
+@@ -206,0 +213,5 @@
++	// FuzeVPN supplies an empty SpiderX. A genuine certificate does not
++	// authenticate our entry. Do not fetch any pages over this connection.
++	if !uConn.Verified && config.SpiderX == "" {
++		return nil, errors.New("REALITY: processed invalid connection")
++	}
+--- a/common/platform/platform.go
++++ b/common/platform/platform.go
+@@ -42,0 +43,5 @@
++	// FuzeVPN: never enable a browser listener, logging or custom
++	// XUDP settings from the environment, even during package init.
++	if strings.HasPrefix(f.Name, "xray.") {
++		return defaultValue()
++	}
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -46,0 +47,31 @@
++// FuzeVPN: one XHTTP pool per outbound. The process-wide map otherwise
++// keeps its stream settings and clients after that outbound has stopped.
++type DialerCache struct {
++	pools map[dialerConf]*XmuxManager
++}
++
++type dialerCacheKey struct{}
++
++func NewDialerCache() *DialerCache {
++	return &DialerCache{pools: make(map[dialerConf]*XmuxManager)}
++}
++
++func (c *DialerCache) WithContext(ctx context.Context) context.Context {
++	return context.WithValue(ctx, dialerCacheKey{}, c)
++}
++
++func (c *DialerCache) Len() int {
++	globalDialerAccess.Lock()
++	defer globalDialerAccess.Unlock()
++	return len(c.pools)
++}
++
++// Close releases this outbound's references only. The caller cancels its
++// sessions and closes their sockets separately. A late dial cannot repopulate
++// a closed cache or place its clients in the process-wide map.
++func (c *DialerCache) Close() {
++	globalDialerAccess.Lock()
++	defer globalDialerAccess.Unlock()
++	c.pools = nil
++}
++
+@@ -57,2 +88,8 @@
+-	if globalDialerMap == nil {
+-		globalDialerMap = make(map[dialerConf]*XmuxManager)
++	var pools map[dialerConf]*XmuxManager
++	if cache, ok := ctx.Value(dialerCacheKey{}).(*DialerCache); ok {
++		pools = cache.pools
++	} else {
++		if globalDialerMap == nil {
++			globalDialerMap = make(map[dialerConf]*XmuxManager)
++		}
++		pools = globalDialerMap
+@@ -63 +100 @@
+-	xmuxManager, found := globalDialerMap[key]
++	xmuxManager, found := pools[key]
+@@ -75 +112,3 @@
+-		globalDialerMap[key] = xmuxManager
++		if pools != nil {
++			pools[key] = xmuxManager
++		}

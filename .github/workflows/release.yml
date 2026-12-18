@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: MPL-2.0
+name: Signed macOS release
+
+# Builds, signs (Developer ID), notarizes and staples the universal DMG for a
+# version tag, then attaches it and its SHA256SUMS to a draft GitHub release.
+# Publishing the draft stays a manual step (docs/releasing.md).
+#
+# Runs only when the repository variable MACOS_SIGNED_RELEASES is 'true' and
+# in the protected `release` environment, which holds these secrets:
+#   MACOS_DEVELOPER_ID_APPLICATION_P12           base64 .p12 (certificate + key)
+#   MACOS_DEVELOPER_ID_APPLICATION_P12_PASSWORD
+#   MACOS_PROVISIONING_PROFILE_APP               base64 Developer ID profile
+#   MACOS_PROVISIONING_PROFILE_TUNNEL            base64 Developer ID profile
+#   APPLE_TEAM_ID
+#   NOTARY_API_KEY_P8                            base64 App Store Connect key
+#   NOTARY_API_KEY_ID
+#   NOTARY_API_ISSUER_ID
+# Darwin Flutter artifacts must be pinned: a release never accepts unpinned
+# archives. Nothing from this workflow is cached.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CI: 'true'
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+  DART_SUPPRESS_ANALYTICS: 'true'
+  GOTOOLCHAIN: local
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    name: Build, sign, notarize and staple
+    if: vars.MACOS_SIGNED_RELEASES == 'true' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-15
+    timeout-minutes: 180
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag against pubspec.yaml
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version: \([0-9][0-9.]*\)+[0-9][0-9]*$/\1/p' pubspec.yaml)"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "The tag $GITHUB_REF_NAME does not match pubspec.yaml ($version)." >&2
+            exit 1
+          fi
+          echo "FUZE_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Select pinned Xcode
+        run: bash tools/check-xcode.sh --select --exact
+
+      - name: Prepare pinned toolchain
+        run: |
+          set -euo pipefail
+          sdk="$GITHUB_WORKSPACE/.toolchain/flutter"
+          mkdir -p "$(dirname "$sdk")"
+          git clone --depth 1 --branch 3.47.9 https://github.com/flutter/flutter.git "$sdk"
+          test "$(git -C "$sdk" rev-parse HEAD)" = 'c197ca5199e9ee5661e865596c9c07294dfab51c'
+          bash tools/bootstrap-macos.sh --exact-xcode
+
+      - name: Install the signing identity and profiles
+        env:
+          P12: ${{ secrets.MACOS_DEVELOPER_ID_APPLICATION_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_APPLICATION_P12_PASSWORD }}
+          PROFILE_APP: ${{ secrets.MACOS_PROVISIONING_PROFILE_APP }}
+          PROFILE_TUNNEL: ${{ secrets.MACOS_PROVISIONING_PROFILE_TUNNEL }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for name in P12 P12_PASSWORD PROFILE_APP PROFILE_TUNNEL TEAM_ID; do
+            if [ -z "${!name}" ]; then echo "The release secret for $name is missing." >&2; exit 1; fi
+          done
+          keychain="$RUNNER_TEMP/fuzevpn-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/identity.p12"
+          security import "$RUNNER_TEMP/identity.p12" -k "$keychain" -P "$P12_PASSWORD" \
+            -f pkcs12 -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/identity.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$keychain_password" "$keychain" > /dev/null
+          # Xcode looks up identities in the user search list.
+          existing="$(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"$//')"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$keychain" $existing
+          install_profile() {
+            local file uuid
+            file="$RUNNER_TEMP/$1.provisionprofile"
+            printf '%s' "$2" | base64 --decode > "$file"
+            uuid="$(security cms -D -i "$file" | plutil -extract UUID raw -o - -)"
+            for directory in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" \
+                             "$HOME/Library/MobileDevice/Provisioning Profiles"; do
+              mkdir -p "$directory"
+              cp "$file" "$directory/$uuid.provisionprofile"
+            done
+            rm -f "$file"
+            printf '%s' "$uuid"
+          }
+          app_profile="$(install_profile app "$PROFILE_APP")"
+          tunnel_profile="$(install_profile tunnel "$PROFILE_TUNNEL")"
+          {
+            echo '// Generated by the release workflow; deleted when the job ends.'
+            echo 'FUZE_SIGNING = signed'
+            echo "DEVELOPMENT_TEAM = $TEAM_ID"
+            echo 'CODE_SIGN_IDENTITY = Developer ID Application'
+            echo "PROVISIONING_PROFILE_SPECIFIER = $app_profile"
+            echo "FUZE_TUNNEL_PROVISIONING_PROFILE = $tunnel_profile"
+            echo "OTHER_CODE_SIGN_FLAGS = --timestamp --keychain $keychain"
+          } > macos/Configs/Signing.local.xcconfig
+          echo "FUZE_SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+      - name: Build and sign
+        run: bash tools/build-macos.sh --signed --exact-xcode
+
+      - name: Notarize and staple
+        env:
+          NOTARY_KEY: ${{ secrets.NOTARY_API_KEY_P8 }}
+          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "$NOTARY_KEY" ] || [ -z "$NOTARY_API_KEY_ID" ] || [ -z "$NOTARY_API_ISSUER_ID" ]; then
+            echo 'The notarization secrets are missing.' >&2
+            exit 1
+          fi
+          export NOTARY_API_KEY_PATH="$RUNNER_TEMP/notary-key.p8"
+          printf '%s' "$NOTARY_KEY" | base64 --decode > "$NOTARY_API_KEY_PATH"
+          chmod 600 "$NOTARY_API_KEY_PATH"
+          bash tools/notarize-macos.sh "dist/macos/$FUZE_VERSION" --team "$TEAM_ID"
+          rm -f "$NOTARY_API_KEY_PATH"
+
+      - name: Verify the stapled package
+        run: |
+          set -euo pipefail
+          directory="dist/macos/$FUZE_VERSION"
+          for dmg in "$directory"/*.dmg; do
+            xcrun stapler validate "$dmg"
+            spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+          done
+          (cd "$directory" && shasum -a 256 -c SHA256SUMS)
+
+      - name: Keep the release package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzevpn-macos-${{ env.FUZE_VERSION }}
+          path: |
+            dist/macos/${{ env.FUZE_VERSION }}/*.dmg
+            dist/macos/${{ env.FUZE_VERSION }}/SHA256SUMS
+            build/notarization/*.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach to a draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          directory="dist/macos/$FUZE_VERSION"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "FuzeVPN for macOS $FUZE_VERSION" \
+            --notes "Universal (Apple silicon and Intel), macOS 13 or later. Signed with Developer ID, notarized and stapled. Verify the download with SHA256SUMS." \
+            "$directory"/*.dmg "$directory/SHA256SUMS"
+
+      - name: Remove signing material
+        if: always()
+        run: |
+          if [ -n "${FUZE_SIGNING_KEYCHAIN:-}" ]; then
+            security delete-keychain "$FUZE_SIGNING_KEYCHAIN" || true
+          fi
+          rm -f macos/Configs/Signing.local.xcconfig "$RUNNER_TEMP/notary-key.p8" \
+            "$RUNNER_TEMP/identity.p12" "$RUNNER_TEMP"/*.provisionprofile
+          rm -f "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"*.provisionprofile \
+            "$HOME/Library/MobileDevice/Provisioning Profiles/"*.provisionprofile

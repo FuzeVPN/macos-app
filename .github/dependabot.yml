@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: MPL-2.0
+# Dependabot configuration (version 2). Security-oriented:
+# - Workflows pin every action to a full commit SHA with a version comment
+#   (test/dependency_lock_test.dart enforces it). Dependabot keeps that form:
+#   its pull requests replace the SHA and update the comment, so a reviewer
+#   checks the new commit before merging.
+# - A cooldown leaves new releases out for a week, so a compromised or
+#   withdrawn release is usually caught upstream before it is proposed here.
+#   Security updates are not delayed by the cooldown.
+# - Dart packages are pinned to exact versions that test/dependency_lock_test.dart
+#   checks and tray_manager is a local fork: only security updates are opened
+#   (open-pull-requests-limit: 0 turns routine version updates off), and every
+#   one of them must also update the lock test, on purpose.
+# - The Go modules of the packet tunnel engine (macos/engine) follow the same
+#   rule: the Xray-core revision is patched (xray-macos.patch) and mirrored in
+#   tools/dependency-pins.json, so only security updates are opened.
+# Not covered (no Dependabot ecosystem): the Flutter SDK clone pinned in the
+# workflows, the Go toolchain, Xcode, vcpkg ports, OpenSSL and OpenVPN 3; they
+# follow tools/dependency-pins.json and their advisories are tracked manually.
+# "Dependabot security updates" must also be enabled in the repository
+# settings.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '06:00'
+      timezone: Europe/Paris
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        applies-to: version-updates
+        patterns:
+          - '*'
+    commit-message:
+      prefix: ci
+      include: scope
+
+  - package-ecosystem: pub
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '06:00'
+      timezone: Europe/Paris
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: deps
+      include: scope
+
+  - package-ecosystem: gomod
+    directory: /macos/engine
+    schedule:
+      interval: weekly
+      day: monday
+      time: '06:00'
+      timezone: Europe/Paris
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: deps
+      include: scope

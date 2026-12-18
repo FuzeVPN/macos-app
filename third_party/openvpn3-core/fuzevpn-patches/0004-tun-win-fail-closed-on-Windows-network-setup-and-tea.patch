@@ -1,0 +1,889 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FuzeVPN local changes <fuzevpn-local@invalid>
+Date: Sat, 5 Dec 2026 00:00:00 +0000
+Subject: [PATCH 4/6] tun/win: fail closed on Windows network setup and
+ teardown
+
+Windows network setup previously treated every failed netsh/IP Helper
+action as success, and teardown removed routes and NRPT rules by name
+pattern. FuzeVPN changes, active when FUZEVPN_ENABLE_OPENVPN3_CORE is
+defined (some apply to all builds):
+
+- tunsetup.hpp: check the result of the add actions and roll back before
+  CONNECTED; on ovpn-dco validate the authenticated activation contract
+  before applying the PUSH_REPLY and verify the applied addresses, routes,
+  adapter state and NRPT DNS afterwards; retry failed removal actions from
+  the session cleanup queue; create routes (including the server bypass
+  route, which upstream now also installs for IPv6 servers) as owned route
+  pairs; support IPv6 exclude routes through the IPv6 default gateway; do
+  not clear all routes on a reused DCO adapter; use "add address" with the
+  prefix on DCO for IPv6.
+- tunutil.hpp: refuse to reuse an ovpn-dco adapter with foreign network
+  state (reclaiming state left by a dead FuzeVPN runtime), journal the
+  adapter, and fail when stale routes cannot be enumerated or removed.
+- dns.hpp: fail when DNS settings or the GPO NRPT refresh cannot be
+  applied, record diagnostics, and use GetModuleHandleW for ntdll.
+- nrpt.hpp: name rules with a FuzeVPN prefix bound to the process creation
+  time, delete only this session's exact rules, and fail when the NRPT
+  policy table cannot be read instead of treating it as empty.
+
+diff --git a/openvpn/tun/win/client/tunsetup.hpp b/openvpn/tun/win/client/tunsetup.hpp
+index 6f20fc09..3ca9b00c 100644
+--- a/openvpn/tun/win/client/tunsetup.hpp
++++ b/openvpn/tun/win/client/tunsetup.hpp
+@@ -14,10 +14,12 @@
+ 
+ #pragma once
+ 
++#include <limits>
+ #include <string>
+ #include <sstream>
+ #include <ostream>
+ #include <memory>
++#include <optional>
+ #include <utility>
+ #include <thread>
+ #include <algorithm>
+@@ -37,6 +39,12 @@
+ #include <openvpn/tun/win/client/setupbase.hpp>
+ #include <openvpn/win/scoped_handle.hpp>
+ #include <openvpn/win/cmd.hpp>
++#include <openvpn/win/owned_route.hpp>
++#include <openvpn/win/adapter_dns_commands.hpp>
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++#include <openvpn/win/network_postcondition.hpp>
++#include <openvpn/win/unicast_address_configuration.hpp>
++#endif
+ 
+ #if _WIN32_WINNT >= 0x0600 // Vista+
+ #include <openvpn/tun/win/nrpt.hpp>
+@@ -137,6 +145,13 @@ class Setup : public SetupBase
+             adapter_handle.replace(get_handle(os));
+         vpn_interface_index_ = tap_.index;
+ 
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++        // Validate the independent activation contract before executing any
++        // address, DNS or route mutation from the server's PUSH_REPLY.
++        if (tun_type_ == OvpnDco && !activation_contract_met(pull))
++            throw tun_win_setup("activation network contract mismatch");
++#endif
++
+         // create ActionLists for setting up and removing adapter properties
+         ActionList::Ptr add_cmds(new ActionList());
+         remove_cmds.reset(new ActionList());
+@@ -153,12 +168,30 @@ class Setup : public SetupBase
+         default:
+             throw tun_win_setup("layer undefined");
+         }
+-        // execute the add actions
+-        add_cmds->execute(os);
+-
+-        // now that the add actions have succeeded,
+-        // enable the remove actions
++        // A partially configured adapter still needs rollback. ActionList
++        // catches exceptions, so its result must be checked before CONNECTED.
+         remove_cmds->enable_destroy(true);
++        const auto commands_started = GetTickCount64();
++        const auto failed = add_cmds->execute(os);
++        if (Win::command_control)
++            Win::command_control->setup_commands_ms.fetch_add(GetTickCount64() - commands_started);
++        if (!failed.empty()) {
++            Win::RecordCommandFailure(Win::DiagnosticAction::setup_actions, static_cast<DWORD>(failed.size()));
++            destroy(os);
++            throw tun_win_setup("Windows network configuration failed");
++        }
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++        if (tun_type_ == OvpnDco) {
++            const auto validation_started = GetTickCount64();
++            const bool configured = verify_configuration(pull);
++            if (Win::command_control)
++                Win::command_control->setup_validation_ms.fetch_add(GetTickCount64() - validation_started);
++            if (!configured) {
++                destroy(os);
++                throw tun_win_setup("Windows network configuration postconditions failed");
++            }
++        }
++#endif
+ 
+         // if layer 2, save state
+         if (pull.layer() == Layer::OSI_LAYER_2)
+@@ -216,6 +249,7 @@ class Setup : public SetupBase
+ 
+     void destroy(std::ostream &os) override // defined by DestructorBase
+     {
++        Win::ScopedCommandCleanup command_cleanup;
+         // l2_state
+         l2_state.reset();
+ 
+@@ -235,7 +269,26 @@ class Setup : public SetupBase
+         // remove_cmds
+         if (remove_cmds)
+         {
+-            remove_cmds->destroy(os);
++            if (remove_cmds->destruction_enabled()) {
++                auto failed = remove_cmds->execute_failures(os);
++                remove_cmds->enable_destroy(false);
++                if (!failed.empty() && Win::command_control) {
++                    ActionList::Ptr pending(new ActionList());
++                    for (const auto& action : failed) pending->add(action);
++                    Win::command_control->cleanup_actions.emplace_back([pending]() mutable {
++                        std::ostringstream ignored;
++                        const auto remaining = pending->execute_failures(ignored);
++                        pending->assign(remaining.begin(), remaining.end());
++                        // A prior successful notification predates any DNS
++                        // action that only succeeded during this retry.
++                        if (pending->empty()) {
++                            DNS::ActionApply().execute(ignored);
++                            WinCmd("ipconfig /flushdns").execute(ignored);
++                        }
++                        return pending->empty();
++                    });
++                }
++            }
+             remove_cmds.reset();
+         }
+ 
+@@ -280,13 +333,192 @@ class Setup : public SetupBase
+         // relies entirely on this route, so a missing IPv6 bypass route makes
+         // the server address fall into the block-ipv6 blackhole.
+         const std::string proto = ipv6 ? "ipv6" : "ip";
+-        const std::string prefix = ipv6 ? "/128" : "/32";
+-        const std::string route_args = route + prefix + " " + to_string(gw.interface_index()) + ' ' + gw.gateway_address() + " store=active";
+-        add_cmds.add(new WinCmd("netsh interface " + proto + " add route " + route_args));
+-        remove_cmds_bypass_gw.add(new WinCmd("netsh interface " + proto + " delete route " + route_args));
++        const unsigned prefix_length = ipv6 ? 128 : 32;
++        const std::string route_args = route + "/" + std::to_string(prefix_length) + " " + to_string(gw.interface_index()) + ' ' + gw.gateway_address() + " store=active";
++        // FuzeVPN: the route is created through netsh as before, but removal is
++        // tied to the exact IP Helper tuple and only happens when this session
++        // created it, so a pre-existing or concurrently created route is never
++        // deleted by our cleanup.
++        Win::AddOwnedRoutePair(add_cmds, remove_cmds_bypass_gw, route, prefix_length,
++            gw.interface_index(), gw.gateway_address(), (std::numeric_limits<ULONG>::max)(),
++            "netsh interface " + proto + " add route " + route_args);
+     }
+ 
+   private:
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++    static Win::NetworkPostcondition pushed_configuration(const TunBuilderCapture& pull)
++    {
++        Win::NetworkPostcondition expected;
++        if (const auto* local = pull.vpn_ipv4()) expected.addresses.push_back(IP::Addr(local->address).to_string());
++        if (!pull.block_ipv6) {
++            if (const auto* local = pull.vpn_ipv6()) expected.addresses.push_back(IP::Addr(local->address).to_string());
++        }
++        if (pull.reroute_gw.ipv4) expected.routes = {"0.0.0.0/1", "128.0.0.0/1"};
++        if (pull.reroute_gw.ipv6 && !pull.block_ipv6) {
++            expected.routes.emplace_back("::/1");
++            expected.routes.emplace_back("8000::/1");
++        }
++        // FuzeVPN: every explicit tunnel route (split-tunnel ranges and VPN DNS
++        // hosts from the local profile, or pushed routes) must be installed on
++        // the adapter too. Setup skips IPv6 routes while IPv6 is blocked.
++        for (const auto& route : pull.add_routes) {
++            if (route.ipv6 && pull.block_ipv6) continue;
++            std::string address;
++            unsigned prefix = 0;
++            if (Win::CanonicalActivationAddress(route.address + "/" + std::to_string(route.prefix_length),
++                                                route.ipv6, &address, &prefix))
++                expected.routes.push_back(address + "/" + std::to_string(prefix));
++            else
++                expected.routes.push_back(route.address + "/" + std::to_string(route.prefix_length));
++        }
++        if (!pull.dns_options.servers.empty()) {
++            for (const auto& dns : pull.dns_options.servers.begin()->second.addresses)
++                if (UseDNS::enabled(dns.address, pull)) expected.dns.push_back(IP::Addr(dns.address).to_string());
++        }
++        return expected;
++    }
++
++    static std::vector<unsigned> pushed_address_prefixes(const TunBuilderCapture& pull)
++    {
++        std::vector<unsigned> prefixes;
++        if (const auto* local = pull.vpn_ipv4()) prefixes.push_back(local->prefix_length);
++        if (!pull.block_ipv6)
++            if (const auto* local = pull.vpn_ipv6()) prefixes.push_back(local->prefix_length);
++        return prefixes;
++    }
++
++    static bool activation_contract_met(const TunBuilderCapture& pull)
++    {
++        const auto prefixes = pushed_address_prefixes(pull);
++        const auto failures = Win::command_control ? Win::ActivationNetworkContractFailures(
++            Win::command_control->activation_network, pushed_configuration(pull), prefixes) : 14u;
++        if (!failures) return true;
++        if (Win::command_control) Win::command_control->postcondition_failures.store(failures);
++        Win::RecordCommandFailure((failures & 2) ? Win::DiagnosticAction::postcondition_address :
++            (failures & 4) ? Win::DiagnosticAction::postcondition_route : Win::DiagnosticAction::postcondition_dns,
++            ERROR_INVALID_DATA);
++        return false;
++    }
++
++    bool verify_configuration(const TunBuilderCapture& pull)
++    {
++        if (!activation_contract_met(pull)) return false;
++        const auto expected = pushed_configuration(pull);
++        std::vector<SOCKADDR_INET> expected_unicast;
++        for (const auto& address : expected.addresses)
++            expected_unicast.push_back(Win::ParseExpectedUnicastAddress(address));
++#ifdef FUZEVPN_OPENVPN_CONFIGURATION_DIAGNOSTIC
++        // Observation only: retain the exact pushed expectations locally for a
++        // later manual read-only check. This hook cannot affect setup outcome.
++        FUZEVPN_OPENVPN_CONFIGURATION_DIAGNOSTIC(expected, tap_.index,
++            NRPT::rule_id(GetCurrentProcessId()), dns_adapter_configured_, dns_nrpt_configured_);
++#endif
++        const auto text = [](const SOCKADDR* address) -> std::string {
++            if (!address) return {};
++            char buffer[INET6_ADDRSTRLEN]{};
++            const void* bytes = address->sa_family == AF_INET
++                ? static_cast<const void*>(&reinterpret_cast<const SOCKADDR_IN*>(address)->sin_addr)
++                : address->sa_family == AF_INET6
++                    ? static_cast<const void*>(&reinterpret_cast<const SOCKADDR_IN6*>(address)->sin6_addr) : nullptr;
++            return bytes && InetNtopA(address->sa_family, bytes, buffer, sizeof(buffer))
++                ? std::string(buffer) : std::string{};
++        };
++        // Verify the configuration that Windows accepted. Tentative addresses
++        // are assigned while DAD continues; do not block OpenVPN's subsequent
++        // data-channel initialization waiting for that independent transition.
++        if (Win::CommandCancelled()) return false;
++        Win::NetworkPostcondition actual;
++        bool adapter_up = false, nrpt_present = expected.dns.empty();
++        ULONG size = 16 * 1024;
++        std::vector<BYTE> buffer(size);
++        ULONG result = ERROR_BUFFER_OVERFLOW;
++        for (unsigned attempt = 0; attempt < 3 && result == ERROR_BUFFER_OVERFLOW; ++attempt) {
++            if (size > 1024 * 1024) {
++                Win::RecordCommandFailure(Win::DiagnosticAction::postcondition_read_adapter, ERROR_BUFFER_OVERFLOW);
++                return false;
++            }
++            buffer.resize(size);
++            result = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
++                nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
++        }
++        if (result != NO_ERROR) {
++            Win::RecordCommandFailure(Win::DiagnosticAction::postcondition_read_adapter, result);
++            return false;
++        }
++        for (auto* adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); adapter; adapter = adapter->Next) {
++            if (adapter->IfIndex != tap_.index) continue;
++            adapter_up = adapter->OperStatus == IfOperStatusUp;
++        }
++        MIB_UNICASTIPADDRESS_TABLE* unicast = nullptr;
++        const auto unicast_status = GetUnicastIpAddressTable(AF_UNSPEC, &unicast);
++        if (unicast_status != NO_ERROR) {
++            Win::RecordCommandFailure(Win::DiagnosticAction::postcondition_read_adapter, unicast_status);
++            return false;
++        }
++        const auto address_state = Win::EvaluateUnicastAddressConfiguration(expected_unicast, tap_.index,
++            std::span<const MIB_UNICASTIPADDRESS_ROW>(unicast->Table, unicast->NumEntries),
++            pushed_address_prefixes(pull));
++        FreeMibTable(unicast);
++        if (Win::command_control) {
++            Win::command_control->address_expected.store(address_state.expected);
++            Win::command_control->address_matched.store(address_state.matched);
++            Win::command_control->address_tentative.store(address_state.tentative);
++            Win::command_control->address_duplicate.store(address_state.duplicate);
++        }
++        if (address_state.duplicate) {
++            if (Win::command_control) Win::command_control->postcondition_failures.store(2);
++            Win::RecordCommandFailure(Win::DiagnosticAction::postcondition_address, ERROR_DUP_NAME);
++            return false;
++        }
++        if (address_state.configured()) actual.addresses = expected.addresses;
++        MIB_IPFORWARD_TABLE2* routes = nullptr;
++        const auto route_status = GetIpForwardTable2(AF_UNSPEC, &routes);
++        if (route_status != NO_ERROR) {
++            Win::RecordCommandFailure(Win::DiagnosticAction::postcondition_read_routes, route_status);
++            return false;
++        }
++        for (ULONG index = 0; index < routes->NumEntries; ++index) {
++            const auto& route = routes->Table[index];
++            if (route.InterfaceIndex == tap_.index)
++                actual.routes.push_back(text(reinterpret_cast<const SOCKADDR*>(&route.DestinationPrefix.Prefix)) +
++                    "/" + std::to_string(route.DestinationPrefix.PrefixLength));
++        }
++        FreeMibTable(routes);
++        if (!expected.dns.empty()) {
++            HKEY policy = nullptr;
++            const auto policy_status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, Win::Reg::gpol_nrpt_subkey, 0, KEY_READ, &policy);
++            if (policy) RegCloseKey(policy);
++            if (policy_status != ERROR_SUCCESS && policy_status != ERROR_FILE_NOT_FOUND) {
++                Win::RecordCommandFailure(Win::DiagnosticAction::postcondition_read_nrpt, policy_status);
++                return false;
++            }
++            Win::Reg::Key base(policy_status == ERROR_SUCCESS ? Win::Reg::gpol_nrpt_subkey : Win::Reg::local_nrpt_subkey);
++            if (!base.defined()) {
++                Win::RecordCommandFailure(Win::DiagnosticAction::postcondition_read_nrpt);
++                return false;
++            }
++            Win::Reg::Key rule(base, wstring::from_utf8(NRPT::rule_id(GetCurrentProcessId())));
++            if (rule.defined()) {
++                const auto [servers, error] = Win::Reg::get_string(rule, L"GenericDNSServers");
++                if (error == ERROR_SUCCESS) {
++                    nrpt_present = true;
++                    for (const auto& server : string::split(wstring::to_utf8(servers), ';'))
++                        actual.dns.push_back(IP::Addr(server).to_string());
++                }
++            }
++        }
++        const unsigned failures = Win::NetworkPostconditionFailures(expected, actual, adapter_up, nrpt_present);
++        if (Win::command_control) Win::command_control->postcondition_failures.store(failures);
++        if (Win::CommandCancelled()) return false;
++        if (!failures) return true;
++        const auto unmet = (failures & 1) ? Win::DiagnosticAction::postcondition_adapter
++            : (failures & 2) ? Win::DiagnosticAction::postcondition_address
++            : (failures & 4) ? Win::DiagnosticAction::postcondition_route
++            : Win::DiagnosticAction::postcondition_dns;
++        Win::RecordCommandFailure(unmet, ERROR_INVALID_DATA);
++        return false;
++    }
++#endif
+     struct L2State
+     {
+         L2State(const Util::TapNameGuidPair &tap_arg,
+@@ -373,32 +605,11 @@ class Setup : public SetupBase
+         //  [[index=]<integer>] [[validate=]yes|no]
+         // Usage: delete dnsservers [name=]<string> [[address=]<IPv6 address>|all] [[validate=]yes|no]
+ 
+-        // fix for vista and dnsserver vs win7+ dnsservers
+-        std::string dns_servers_cmd = "dnsservers";
+-        std::string validate_cmd = " validate=no";
+-        if (IsWindowsVistaOrGreater() && !IsWindows7OrGreater())
+-        {
+-            dns_servers_cmd = "dnsserver";
+-            validate_cmd = "";
+-        }
+-
+-        UseDNS dc;
+-        for (const auto &address : addresses)
+-        {
+-            // 0-based index for specific IPv4/IPv6 protocol, or -1 if disabled
+-            const int count = dc.add(address, pull);
+-            if (count >= 0)
+-            {
+-                const std::string proto = IP::Addr(address).is_ipv6() ? "ipv6" : "ip";
+-                if (count)
+-                    create.add(new WinCmd("netsh interface " + proto + " add " + dns_servers_cmd + " " + itf_index_name + ' ' + address + " " + to_string(count + 1) + validate_cmd));
+-                else
+-                {
+-                    create.add(new WinCmd("netsh interface " + proto + " set " + dns_servers_cmd + " " + itf_index_name + " static " + address + " register=primary" + validate_cmd));
+-                    destroy.add(new WinCmd("netsh interface " + proto + " delete " + dns_servers_cmd + " " + itf_index_name + " all" + validate_cmd));
+-                }
+-            }
+-        }
++        const auto commands = Win::BuildAdapterDnsCommands(addresses, itf_index_name,
++            pull.block_ipv6, IsWindowsVistaOrGreater() && !IsWindows7OrGreater());
++        dns_adapter_configured_ |= !commands.create.empty();
++        for (const auto& command : commands.create) create.add(new WinCmd(command));
++        for (const auto& command : commands.cleanup) destroy.add(new WinCmd(command));
+     }
+ 
+     void register_rings(HANDLE handle, RingBuffer::Ptr ring_buffer)
+@@ -447,6 +658,11 @@ class Setup : public SetupBase
+         const TunBuilderCapture::RouteAddress *local4 = pull.vpn_ipv4();
+         const TunBuilderCapture::RouteAddress *local6 = pull.vpn_ipv6();
+ 
++        if (!l2_post) {
++            dns_adapter_configured_ = false;
++            dns_nrpt_configured_ = false;
++        }
++
+         if (!l2_post)
+         {
+             // set TAP media status to CONNECTED
+@@ -454,7 +670,12 @@ class Setup : public SetupBase
+                 Util::tap_set_media_status(th, true);
+ 
+             // try to delete any stale routes on interface left over from previous session
+-            create.add(new Util::ActionDeleteAllRoutesOnInterface(tap.index));
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++            // Selection rejects DCO adapters with foreign network state. Never
++            // clear routes wholesale: new route actions already track ownership.
++            if (tun_type_ != OvpnDco)
++#endif
++                create.add(new Util::ActionDeleteAllRoutesOnInterface(tap.index));
+         }
+ 
+         // Set IPv4 Interface
+@@ -524,8 +745,11 @@ class Setup : public SetupBase
+             };
+             for (size_t i = 0; i < array_size(block_ipv6_net); ++i)
+             {
+-                create.add(new WinCmd("netsh interface ipv6 add route " + std::string(block_ipv6_net[i]) + " interface=1 store=active"));
+-                destroy.add(new WinCmd("netsh interface ipv6 delete route " + std::string(block_ipv6_net[i]) + " interface=1 store=active"));
++                const std::string cidr = block_ipv6_net[i];
++                const auto slash = cidr.find('/');
++                Win::AddOwnedRoutePair(create, destroy, cidr.substr(0, slash),
++                    static_cast<unsigned>(std::stoul(cidr.substr(slash + 1))), 1, "", (std::numeric_limits<ULONG>::max)(),
++                    "netsh interface ipv6 add route " + cidr + " interface=1 store=active");
+             }
+         }
+ 
+@@ -540,11 +764,18 @@ class Setup : public SetupBase
+         //  [[store=]active|persistent]
+         if (local6 && !pull.block_ipv6 && !l2_post)
+         {
+-            create.add(new WinCmd("netsh interface ipv6 set address " + tap_index_name + ' ' + local6->address + " store=active"));
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++            if (tun_type_ == OvpnDco)
++                create.add(new WinCmd("netsh interface ipv6 add address " + tap_index_name + ' ' + local6->address + '/' +
++                    to_string(local6->prefix_length) + " store=active"));
++            else
++#endif
++                create.add(new WinCmd("netsh interface ipv6 set address " + tap_index_name + ' ' + local6->address + " store=active"));
+             destroy.add(new WinCmd("netsh interface ipv6 delete address " + tap_index_name + ' ' + local6->address + " store=active"));
+ 
+-            create.add(new WinCmd("netsh interface ipv6 add route " + local6->gateway + '/' + to_string(local6->prefix_length) + ' ' + tap_index_name + ' ' + ipv6_next_hop + " store=active"));
+-            destroy.add(new WinCmd("netsh interface ipv6 delete route " + local6->gateway + '/' + to_string(local6->prefix_length) + ' ' + tap_index_name + ' ' + ipv6_next_hop + " store=active"));
++            Win::AddOwnedRoutePair(create, destroy, local6->gateway, local6->prefix_length,
++                tap.index, ipv6_next_hop, (std::numeric_limits<ULONG>::max)(),
++                "netsh interface ipv6 add route " + local6->gateway + '/' + to_string(local6->prefix_length) + ' ' + tap_index_name + ' ' + ipv6_next_hop + " store=active");
+         }
+ 
+         // Process Routes
+@@ -576,8 +807,9 @@ class Setup : public SetupBase
+                     if (!pull.block_ipv6)
+                     {
+                         const std::string metric = route_metric_opt(pull, route, MT_NETSH);
+-                        create.add(new WinCmd("netsh interface ipv6 add route " + route.address + '/' + to_string(route.prefix_length) + ' ' + tap_index_name + ' ' + ipv6_next_hop + metric + " store=active"));
+-                        destroy.add(new WinCmd("netsh interface ipv6 delete route " + route.address + '/' + to_string(route.prefix_length) + ' ' + tap_index_name + ' ' + ipv6_next_hop + " store=active"));
++                        Win::AddOwnedRoutePair(create, destroy, route.address, route.prefix_length,
++                            tap.index, ipv6_next_hop, (std::numeric_limits<ULONG>::max)(),
++                            "netsh interface ipv6 add route " + route.address + '/' + to_string(route.prefix_length) + ' ' + tap_index_name + ' ' + ipv6_next_hop + metric + " store=active");
+                     }
+                 }
+                 else
+@@ -587,8 +819,8 @@ class Setup : public SetupBase
+                         int metric = pull.route_metric_default;
+                         if (route.metric >= 0)
+                             metric = route.metric;
+-                        create.add(new TUNWINDOWS::AddRoute4Cmd(route.address, route.prefix_length, tap.index, tap.name, local4->gateway, metric, true));
+-                        destroy.add(new TUNWINDOWS::AddRoute4Cmd(route.address, route.prefix_length, tap.index, tap.name, local4->gateway, metric, false));
++                        Win::AddOwnedRoutePair(create, destroy, route.address, route.prefix_length,
++                            tap.index, local4->gateway, static_cast<ULONG>(metric));
+                     }
+                     else
+                         throw tun_win_setup("IPv4 routes pushed without IPv4 ifconfig");
+@@ -596,34 +828,43 @@ class Setup : public SetupBase
+             }
+         }
+ 
+-        // Process exclude routes
++        // Process exclude routes. FuzeVPN: IPv6 exclusions follow the best
++        // physical IPv6 default gateway. A missing gateway leaves the range in
++        // the tunnel (never outside it) and is only noted.
+         if (!pull.exclude_routes.empty())
+         {
+             const Util::BestGateway gw{AF_INET};
+-            if (gw.defined())
++            // Read the IPv6 table only when an IPv6 exclusion needs it.
++            std::optional<Util::BestGateway> gw6;
++            for (const auto &route : pull.exclude_routes)
++                if (route.ipv6 && !pull.block_ipv6) { gw6.emplace(AF_INET6); break; }
++            bool ipv4_error = false, ipv6_error = false;
++            for (auto &route : pull.exclude_routes)
+             {
+-                bool ipv6_error = false;
+-                for (auto &route : pull.exclude_routes)
+-                {
+-                    int metric = pull.route_metric_default;
+-                    if (route.metric >= 0)
+-                        metric = route.metric;
++                int metric = pull.route_metric_default;
++                if (route.metric >= 0)
++                    metric = route.metric;
+ 
+-                    if (route.ipv6)
+-                    {
++                if (route.ipv6)
++                {
++                    if (pull.block_ipv6 || !gw6 || !gw6->defined())
+                         ipv6_error = true;
+-                    }
+                     else
+-                    {
+-                        create.add(new TUNWINDOWS::AddRoute4Cmd(route.address, route.prefix_length, gw.interface_index(), "", gw.gateway_address(), metric, true));
+-                        destroy.add(new TUNWINDOWS::AddRoute4Cmd(route.address, route.prefix_length, gw.interface_index(), "", gw.gateway_address(), metric, false));
+-                    }
++                        Win::AddOwnedRoutePair(create, destroy, route.address, route.prefix_length,
++                            gw6->interface_index(), gw6->gateway_address(), static_cast<ULONG>(metric));
+                 }
+-                if (ipv6_error)
+-                    os << "NOTE: exclude IPv6 routes not currently supported\n";
++                else if (gw.defined())
++                {
++                    Win::AddOwnedRoutePair(create, destroy, route.address, route.prefix_length,
++                        gw.interface_index(), gw.gateway_address(), static_cast<ULONG>(metric));
++                }
++                else
++                    ipv4_error = true;
+             }
+-            else
++            if (ipv4_error)
+                 os << "NOTE: exclude routes error: cannot detect default gateway\n";
++            if (ipv6_error)
++                os << "NOTE: exclude IPv6 routes skipped: no IPv6 default gateway\n";
+         }
+ 
+         // Process IPv4 redirect-gateway
+@@ -645,19 +886,19 @@ class Setup : public SetupBase
+                     throw tun_win_setup("redirect-gateway error: cannot find gateway for bypass route");
+             }
+ 
+-            create.add(new WinCmd("netsh interface ip add route 0.0.0.0/1 " + tap_index_name + ' ' + local4->gateway + " store=active"));
+-            create.add(new WinCmd("netsh interface ip add route 128.0.0.0/1 " + tap_index_name + ' ' + local4->gateway + " store=active"));
+-            destroy.add(new WinCmd("netsh interface ip delete route 0.0.0.0/1 " + tap_index_name + ' ' + local4->gateway + " store=active"));
+-            destroy.add(new WinCmd("netsh interface ip delete route 128.0.0.0/1 " + tap_index_name + ' ' + local4->gateway + " store=active"));
++            Win::AddOwnedRoutePair(create, destroy, "0.0.0.0", 1, tap.index, local4->gateway, (std::numeric_limits<ULONG>::max)(),
++                "netsh interface ip add route 0.0.0.0/1 " + tap_index_name + ' ' + local4->gateway + " store=active");
++            Win::AddOwnedRoutePair(create, destroy, "128.0.0.0", 1, tap.index, local4->gateway, (std::numeric_limits<ULONG>::max)(),
++                "netsh interface ip add route 128.0.0.0/1 " + tap_index_name + ' ' + local4->gateway + " store=active");
+         }
+ 
+         // Process IPv6 redirect-gateway
+         if (pull.reroute_gw.ipv6 && !pull.block_ipv6)
+         {
+-            create.add(new WinCmd("netsh interface ipv6 add route 0::/1 " + tap_index_name + ' ' + ipv6_next_hop + " store=active"));
+-            create.add(new WinCmd("netsh interface ipv6 add route 8000::/1 " + tap_index_name + ' ' + ipv6_next_hop + " store=active"));
+-            destroy.add(new WinCmd("netsh interface ipv6 delete route 0::/1 " + tap_index_name + ' ' + ipv6_next_hop + " store=active"));
+-            destroy.add(new WinCmd("netsh interface ipv6 delete route 8000::/1 " + tap_index_name + ' ' + ipv6_next_hop + " store=active"));
++            Win::AddOwnedRoutePair(create, destroy, "::", 1, tap.index, ipv6_next_hop, (std::numeric_limits<ULONG>::max)(),
++                "netsh interface ipv6 add route 0::/1 " + tap_index_name + ' ' + ipv6_next_hop + " store=active");
++            Win::AddOwnedRoutePair(create, destroy, "8000::", 1, tap.index, ipv6_next_hop, (std::numeric_limits<ULONG>::max)(),
++                "netsh interface ipv6 add route 8000::/1 " + tap_index_name + ' ' + ipv6_next_hop + " store=active");
+         }
+ 
+         // Process redirect-gateway "block-local" flag:
+@@ -732,6 +973,7 @@ class Setup : public SetupBase
+                 if (!allow_local_dns_resolvers || !split_domains.empty())
+                 {
+                     create.add(new NRPT::ActionCreate(pid, split_domains, addresses, wide_search_domains, dnssec));
++                    dns_nrpt_configured_ = true;
+                     destroy.add(new NRPT::ActionDelete(pid));
+                 }
+                 else if (allow_local_dns_resolvers && pull.block_outside_dns)
+@@ -826,6 +1068,7 @@ class Setup : public SetupBase
+                             wide_search_domains.emplace_back(wstring::from_utf8(domain.to_string()));
+                         }
+                         create.add(new NRPT::ActionCreate(pid, split_domains, dserv, wide_search_domains, false));
++                        dns_nrpt_configured_ = true;
+                         destroy.add(new NRPT::ActionDelete(pid));
+ 
+                         // Apply changes to DNS settings
+@@ -977,6 +1220,8 @@ class Setup : public SetupBase
+     const Type tun_type_;
+     Util::TapNameGuidPair tap_;
+     bool allow_local_dns_resolvers = false;
++    bool dns_adapter_configured_ = false;
++    bool dns_nrpt_configured_ = false;
+     DWORD process_id_ = 0;
+ };
+ } // namespace openvpn::TunWin
+diff --git a/openvpn/tun/win/dns.hpp b/openvpn/tun/win/dns.hpp
+index 3fac4205..d28cb634 100644
+--- a/openvpn/tun/win/dns.hpp
++++ b/openvpn/tun/win/dns.hpp
+@@ -45,6 +45,10 @@
+ #pragma once
+ 
+ #include <array>
++#include <stdexcept>
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++#include <openvpn/win/command_context.hpp>
++#endif
+ 
+ #include <winternl.h>
+ 
+@@ -500,14 +504,20 @@ class Dns
+         void execute(std::ostream &log) override
+         {
+             const char *gpol_status = "";
++            bool gpol_applied = true;
+             Reg::Key gpol_nrpt_key(Reg::gpol_nrpt_subkey);
+             if (gpol_nrpt_key.defined())
+             {
+-                gpol_status = apply_gpol_nrtp_rules() ? " [gpol successful]" : " [gpol failed]";
++                gpol_applied = apply_gpol_nrtp_rules();
++                gpol_status = gpol_applied ? " [gpol successful]" : " [gpol failed]";
+             }
+ 
+-            const char *status = apply_dns_settings() ? "successful" : "failed";
++            const bool applied = apply_dns_settings();
++            const char *status = applied ? "successful" : "failed";
+             log << to_string() << ": " << status << gpol_status << "\n";
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++            if (!applied || !gpol_applied) throw std::runtime_error("Windows DNS settings could not be applied");
++#endif
+         }
+ 
+         /**
+@@ -521,6 +531,18 @@ class Dns
+         }
+ 
+       private:
++        static void diagnostic_failure(unsigned stage, DWORD code)
++        {
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++            const auto category = stage == 0 ? Win::DiagnosticAction::dns_manager_open
++                : stage == 1 ? Win::DiagnosticAction::dns_service_open
++                : stage == 2 ? Win::DiagnosticAction::dns_notify
++                : Win::DiagnosticAction::dns_gpo_notify;
++            Win::RecordCommandFailure(category, code);
++#else
++            (void)stage; (void)code;
++#endif
++        }
+         /**
+          * @brief Signal the DNS resolver to reload its settings
+          *
+@@ -535,18 +557,21 @@ class Dns
+             scm = ::OpenSCManager(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+             if (scm == nullptr)
+             {
++                diagnostic_failure(0, GetLastError());
+                 goto out;
+             }
+ 
+             dnssvc = ::OpenServiceA(scm, "Dnscache", SERVICE_PAUSE_CONTINUE);
+             if (dnssvc == nullptr)
+             {
++                diagnostic_failure(1, GetLastError());
+                 goto out;
+             }
+ 
+             SERVICE_STATUS status;
+             if (::ControlService(dnssvc, SERVICE_CONTROL_PARAMCHANGE, &status) == 0)
+             {
++                diagnostic_failure(2, GetLastError());
+                 goto out;
+             }
+ 
+@@ -575,7 +600,9 @@ class Dns
+             ::GetSystemInfo(&si);
+             const bool win_32bit = si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL;
+ 
+-            return win_32bit ? apply_gpol_nrtp_rules_32() : apply_gpol_nrtp_rules_64();
++            const bool result = win_32bit ? apply_gpol_nrtp_rules_32() : apply_gpol_nrtp_rules_64();
++            if (!result) diagnostic_failure(3, ERROR_GEN_FAILURE);
++            return result;
+         }
+ 
+         /**
+@@ -597,7 +624,7 @@ class Dns
+             constexpr DWORD WNF_GPOL_SYSTEM_CHANGES_HI = 0x0D891E2A;
+             constexpr DWORD WNF_GPOL_SYSTEM_CHANGES_LO = 0xA3BC0875;
+ 
+-            HMODULE ntdll = ::LoadLibraryA("ntdll.dll");
++            HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+             if (ntdll == nullptr)
+                 return false;
+ 
+@@ -628,7 +655,7 @@ class Dns
+             publish_fn_t RtlPublishWnfStateData;
+             constexpr INT64 WNF_GPOL_SYSTEM_CHANGES = 0x0D891E2AA3BC0875;
+ 
+-            HMODULE ntdll = ::LoadLibraryA("ntdll.dll");
++            HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+             if (ntdll == nullptr)
+                 return false;
+ 
+diff --git a/openvpn/tun/win/nrpt.hpp b/openvpn/tun/win/nrpt.hpp
+index 2f9570ef..d36a71dd 100644
+--- a/openvpn/tun/win/nrpt.hpp
++++ b/openvpn/tun/win/nrpt.hpp
+@@ -45,6 +45,9 @@
+ #include <openvpn/win/reg.hpp>
+ #include <openvpn/win/netutil.hpp>
+ #include <openvpn/win/winerr.hpp>
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++#include <openvpn/win/nrpt_session.hpp>
++#endif
+ 
+ namespace openvpn::TunWin {
+ 
+@@ -156,6 +159,36 @@ class Nrpt
+      */
+     static void delete_rules(DWORD process_id)
+     {
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++        // Enumeration failures must not look like an empty policy table.
++        // Work on exact session keys only, preserving every foreign/GPO rule.
++        const auto created = Win::ProcessCreationValue(GetCurrentProcess());
++        if (process_id != GetCurrentProcessId() || !created)
++            throw nrpt_error("cannot identify owned NRPT session");
++        for (const auto* path : {REG::gpol_nrpt_subkey, REG::local_nrpt_subkey}) {
++            HKEY key = nullptr;
++            const auto opened = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0,
++                KEY_READ | KEY_WRITE | DELETE, &key);
++            if (opened == ERROR_FILE_NOT_FOUND) continue;
++            if (opened != ERROR_SUCCESS) throw nrpt_error("cannot open NRPT cleanup state");
++            struct CloseKey { HKEY key; ~CloseKey() { RegCloseKey(key); } } close_key{key};
++            std::vector<std::wstring> names;
++            for (DWORD index = 0;; ++index) {
++                wchar_t name[256]{}; DWORD length = static_cast<DWORD>(std::size(name));
++                const auto status = RegEnumKeyExW(key, index, name, &length, nullptr, nullptr, nullptr, nullptr);
++                if (status == ERROR_NO_MORE_ITEMS) break;
++                if (status != ERROR_SUCCESS) throw nrpt_error("cannot enumerate NRPT cleanup state");
++                Win::NrptSession session;
++                if (Win::ParseNrptSessionRule(std::wstring(name, length), &session) &&
++                    session.pid == process_id && session.created == created) names.emplace_back(name, length);
++            }
++            for (const auto& name : names) {
++                const auto status = RegDeleteTreeW(key, name.c_str());
++                if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND)
++                    throw nrpt_error("cannot remove owned NRPT rule");
++            }
++        }
++#else
+         std::vector<std::wstring> del_subkeys;
+         static constexpr std::array<PCWSTR, 2> nrpt_subkeys{
+             REG::gpol_nrpt_subkey, REG::local_nrpt_subkey};
+@@ -168,11 +201,20 @@ class Nrpt
+ 
+             for (const auto &nrpt_rule_id : nrpt_rules)
+             {
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++                Win::NrptSession session;
++                // Never delete another OpenVPN application's rules or a PID
++                // reused by a different process generation.
++                if (!process_id || !Win::ParseNrptSessionRule(nrpt_rule_id, &session) ||
++                    session.pid != process_id || process_id != GetCurrentProcessId() ||
++                    session.created != Win::ProcessCreationValue(GetCurrentProcess())) continue;
++#else
+                 // remove only own policies
+                 if (nrpt_rule_id.find(wstring::from_utf8(id_prefix())) != 0)
+                     continue;
+                 if (process_id && nrpt_rule_id.rfind(pid) != (nrpt_rule_id.size() - pid.size()))
+                     continue;
++#endif
+ 
+                 std::wostringstream rule_subkey;
+                 rule_subkey << nrpt_subkey << L"\\" << nrpt_rule_id;
+@@ -182,8 +224,11 @@ class Nrpt
+         // Now delete the rules
+         for (const auto &subkey : del_subkeys)
+         {
+-            REG::delete_subkey(subkey);
++            const auto status = REG::delete_subkey(subkey);
++            if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND)
++                throw nrpt_error("cannot remove owned NRPT rule");
+         }
++#endif
+     }
+ 
+   private:
+@@ -327,12 +372,21 @@ class Nrpt
+      */
+     static typename REG::Key open_nrpt_base_key()
+     {
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++        HKEY policy = nullptr;
++        const auto status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, REG::gpol_nrpt_subkey, 0, KEY_READ, &policy);
++        if (policy) RegCloseKey(policy);
++        if (status == ERROR_SUCCESS) return typename REG::Key(REG::gpol_nrpt_subkey);
++        if (status != ERROR_FILE_NOT_FOUND) throw nrpt_error("cannot inspect NRPT policy precedence");
++        return typename REG::Key(REG::local_nrpt_subkey, true);
++#else
+         typename REG::Key key(REG::gpol_nrpt_subkey);
+         if (key.defined())
+         {
+             return key;
+         }
+-        return typename REG::Key(REG::local_nrpt_subkey);
++        return typename REG::Key(REG::local_nrpt_subkey, true);
++#endif
+     }
+ 
+     /**
+@@ -342,7 +396,11 @@ class Nrpt
+      */
+     static const char *id_prefix()
+     {
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++        static const char prefix[] = "FuzeVPNDNSRoutingV1-";
++#else
+         static const char prefix[] = "OpenVPNDNSRouting";
++#endif
+         return prefix;
+     }
+ 
+@@ -356,6 +414,13 @@ class Nrpt
+      */
+     static std::string gen_rule_id(DWORD process_id, bool exclude_rule, std::uint32_t n)
+     {
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++        const auto created = Win::ProcessCreationValue(GetCurrentProcess());
++        if (!created || process_id != GetCurrentProcessId())
++            throw nrpt_error("cannot identify NRPT session owner");
++        return wstring::to_utf8(Win::NrptSessionRule(process_id, created,
++            exclude_rule ? std::optional<std::uint32_t>(n) : std::nullopt));
++#else
+         std::ostringstream ss;
+         ss << id_prefix();
+         if (exclude_rule)
+@@ -364,6 +429,7 @@ class Nrpt
+         }
+         ss << "-" << process_id;
+         return ss.str();
++#endif
+     }
+ 
+   public:
+diff --git a/openvpn/tun/win/tunutil.hpp b/openvpn/tun/win/tunutil.hpp
+index 257ee871..4389d1ef 100644
+--- a/openvpn/tun/win/tunutil.hpp
++++ b/openvpn/tun/win/tunutil.hpp
+@@ -62,6 +62,9 @@
+ #include <openvpn/win/unicode.hpp>
+ #include <openvpn/win/cmd.hpp>
+ #include <openvpn/win/winerr.hpp>
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++#include <openvpn/win/fuze_network_journal.hpp>
++#endif
+ 
+ namespace openvpn::TunWin {
+ enum Type
+@@ -576,6 +579,18 @@ inline HANDLE tap_open(const Type tun_type,
+ 
+             if (hand.defined())
+             {
++#ifdef FUZEVPN_ENABLE_OPENVPN3_CORE
++                // Inspect after acquiring the exclusive handle, so another VPN
++                // cannot configure and release the adapter between the check
++                // and our acquisition. Unknown state is never reset on reuse;
++                // state left by a FuzeVPN runtime that is gone is reclaimed.
++                if (tun_type == OvpnDco && !Win::DcoAdapterNetworkStateReusable(tap.index) &&
++                    !Win::ReclaimOrphanedDcoAdapter(tap.index)) {
++                    hand.reset();
++                    continue;
++                }
++                if (tun_type == OvpnDco) Win::JournalDcoAdapter(tap.index);
++#endif
+                 used = tap;
+                 path_opened = path;
+                 break;
+@@ -1214,7 +1229,8 @@ class ActionDeleteAllRoutesOnInterface : public Action
+         ActionList::Ptr actions = new ActionList();
+         remove_all_ipv4_routes_on_iface(iface_index, *actions);
+         remove_all_ipv6_routes_on_iface(iface_index, *actions);
+-        actions->execute(os);
++        if (!actions->execute(os).empty())
++            throw tun_win_util("cannot clear stale routes from VPN interface");
+     }
+ 
+     std::string to_string() const override
+@@ -1226,6 +1242,7 @@ class ActionDeleteAllRoutesOnInterface : public Action
+     static void remove_all_ipv4_routes_on_iface(DWORD index, ActionList &actions)
+     {
+         std::unique_ptr<const MIB_IPFORWARDTABLE> rt(windows_routing_table());
++        if (!rt) throw tun_win_util("cannot enumerate IPv4 routes on VPN interface");
+         if (rt)
+         {
+             for (size_t i = 0; i < rt->dwNumEntries; ++i)
+@@ -1255,6 +1272,7 @@ class ActionDeleteAllRoutesOnInterface : public Action
+         unique_ptr_del<const MIB_IPFORWARD_TABLE2> rt2(windows_routing_table2(AF_INET6),
+                                                        [](const MIB_IPFORWARD_TABLE2 *p)
+                                                        { FreeMibTable((PVOID)p); });
++        if (!rt2) throw tun_win_util("cannot enumerate IPv6 routes on VPN interface");
+         if (rt2)
+         {
+             const IPv6::Addr ll_net = IPv6::Addr::from_string("fe80::");

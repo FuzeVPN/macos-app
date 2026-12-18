@@ -1,0 +1,50 @@
+// Packet tunnel system extension (NEPacketTunnelProvider).
+#include "../../Configs/Common.xcconfig"
+
+PRODUCT_BUNDLE_IDENTIFIER = $(FUZE_TUNNEL_BUNDLE_ID)
+// A system extension bundle must be named after its bundle identifier.
+PRODUCT_NAME = $(FUZE_TUNNEL_BUNDLE_ID)
+PRODUCT_MODULE_NAME = FuzeTunnel
+INFOPLIST_FILE = PacketTunnel/Info.plist
+FUZE_TUNNEL_ENTITLEMENTS_unsigned = PacketTunnel/PacketTunnel-Unsigned.entitlements
+FUZE_TUNNEL_ENTITLEMENTS_development = PacketTunnel/PacketTunnel-Development.entitlements
+FUZE_TUNNEL_ENTITLEMENTS_signed = PacketTunnel/PacketTunnel.entitlements
+CODE_SIGN_ENTITLEMENTS = $(FUZE_TUNNEL_ENTITLEMENTS_$(FUZE_SIGNING))
+PROVISIONING_PROFILE_SPECIFIER = $(FUZE_TUNNEL_PROVISIONING_PROFILE)
+SKIP_INSTALL = YES
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks
+
+SWIFT_OBJC_BRIDGING_HEADER = PacketTunnel/PacketTunnel-Bridging-Header.h
+
+// Native engines built by tools/build-native.sh (Go engine, OpenVPN 3 Core
+// and its dependencies) for the architectures being built.
+FUZE_NATIVE_DIR = $(PROJECT_DIR)/../build/macos-native
+HEADER_SEARCH_PATHS = $(inherited) "$(PROJECT_DIR)/engine/include" "$(FUZE_NATIVE_DIR)/include" "$(PROJECT_DIR)/../third_party/openvpn3-core" "$(PROJECT_DIR)/../third_party/openvpn3-core/client"
+LIBRARY_SEARCH_PATHS = $(inherited) "$(FUZE_NATIVE_DIR)/lib"
+OTHER_LDFLAGS = $(inherited) -lfuzeengine $(FUZE_OPENVPN_LDFLAGS)
+
+// OpenVPN 3 Core is compiled into the extension (OpenVPN/FZOpenVPNCore.cpp,
+// bridged by OpenVPN/FZOpenVPNClient.mm) against the static libraries of
+// tools/build-openvpn-deps.sh. FUZE_OPENVPN = NO in Signing.local.xcconfig
+// (included by Common.xcconfig) builds without it: openvpn.importAndConnect
+// then fails with openvpn_connection_failed (stage not_built).
+FUZE_OPENVPN_ENABLED = $(FUZE_OPENVPN:default=YES)
+FUZE_OPENVPN_LDFLAGS_YES = -lssl -lcrypto -llz4 -lfmt
+FUZE_OPENVPN_LDFLAGS_NO =
+FUZE_OPENVPN_LDFLAGS = $(FUZE_OPENVPN_LDFLAGS_$(FUZE_OPENVPN_ENABLED))
+// OPENVPN_DEBUG_PROTO is set by ovpncli.cpp itself; xxhash is not used
+// (HAVE_XXHASH only serves server-side code); the key is inline PEM, so no
+// external PKI.
+FUZE_OPENVPN_DEFINES_YES = FUZE_WITH_OPENVPN=1 USE_OPENSSL=1 USE_ASIO=1 ASIO_STANDALONE=1 ASIO_NO_DEPRECATED=1 HAVE_LZ4=1 USE_TUN_BUILDER=1 OPENVPN_CORE_API_VISIBILITY_HIDDEN=1 OPENVPN_CORE_GIT_VERSION=\"fuzevpn\"
+FUZE_OPENVPN_DEFINES_NO = FUZE_WITH_OPENVPN=0
+GCC_PREPROCESSOR_DEFINITIONS = $(inherited) $(FUZE_OPENVPN_DEFINES_$(FUZE_OPENVPN_ENABLED))
+FUZE_OPENVPN_SWIFT_CONDITIONS_YES = FUZE_WITH_OPENVPN
+FUZE_OPENVPN_SWIFT_CONDITIONS_NO =
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) $(FUZE_OPENVPN_SWIFT_CONDITIONS_$(FUZE_OPENVPN_ENABLED))
+// The bridging header imports FZOpenVPNClient.h under #if FUZE_WITH_OPENVPN:
+// the macro is also handed to Swift's Clang importer explicitly.
+FUZE_OPENVPN_SWIFT_FLAGS_YES = -Xcc -DFUZE_WITH_OPENVPN=1
+FUZE_OPENVPN_SWIFT_FLAGS_NO =
+OTHER_SWIFT_FLAGS = $(inherited) $(FUZE_OPENVPN_SWIFT_FLAGS_$(FUZE_OPENVPN_ENABLED))
+CLANG_CXX_LANGUAGE_STANDARD = c++20
+CLANG_ENABLE_OBJC_ARC = YES

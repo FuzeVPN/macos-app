@@ -1,0 +1,776 @@
+{
+  "description": "Single source of truth for the Dart/native platform contract (Windows channels below, the macOS half under \"macos\"): MethodChannel names, methods each side handles, native-to-Dart calls, the error codes the runner returns on each channel and how Dart handles them, and the native diagnostic trace vocabulary. test/native_channel_contract_test.dart checks both halves against the Dart bridges (lib/), in each platform mode. The Windows runner sources named under 'native' (windows/runner) live in the Windows application, where the same fixture is checked against them; the Swift sources of the macOS half are checked by the macOS native contract test. Update it in the same change as either side.",
+  "errorSourceGroups": {
+    "privilegedBroker": {
+      "comment": "Codes the GUI-side forwarding to the privileged runtime returns for any forwarded command (CompletePrivilegedCall, ForwardPrivilegedCall, CompleteRuntimeStatusFailure, request validation).",
+      "files": [
+        "windows/runner/privileged_broker.cpp"
+      ],
+      "codes": [
+        "broker_busy",
+        "broker_protocol_error",
+        "broker_response_timeout",
+        "broker_unavailable",
+        "broker_write_failed",
+        "connection_cancelled",
+        "installation_required",
+        "invalid_configuration",
+        "invalid_request",
+        "maintenance_in_progress",
+        "openvpn_connection_failed",
+        "operation_cancelled",
+        "runtime_detection_failed",
+        "runtime_owned_by_another_user",
+        "runtime_status_unavailable",
+        "tunnel_active"
+      ]
+    },
+    "runtimeAbsent": {
+      "comment": "Status reads and the stop answered without a runtime process.",
+      "files": [
+        "windows/runner/runtime_absent_channel.h"
+      ],
+      "codes": [
+        "runtime_owned_by_another_user"
+      ]
+    }
+  },
+  "channels": [
+    {
+      "name": "com.fuzevpn/windows_wireguard",
+      "dart": [
+        "lib/core/wireguard_bridge.dart",
+        "lib/core/window_bridge.dart"
+      ],
+      "native": [
+        "windows/runner/wireguard_tunnel.cpp"
+      ],
+      "methods": [
+        "activeProtocol",
+        "cancelConnect",
+        "connect",
+        "connectAmneziaWg",
+        "connectStealth",
+        "disconnect",
+        "getOrCreateAmneziaWgPublicKey",
+        "getOrCreatePublicKey",
+        "isAmneziaWgAvailable",
+        "isConnected",
+        "isNetworkProtectionActive",
+        "networkProtectionStatus",
+        "prepareAmneziaWgConnection",
+        "prepareConnection",
+        "prepareIdentityForAccount",
+        "reconnect",
+        "recreateIdentityForAccount",
+        "releaseRuntimeAsAdministrator",
+        "resetAmneziaWgIdentity",
+        "resetIdentity",
+        "resolveApiAddresses",
+        "stealthEngineVersion",
+        "suspendForMigration",
+        "trafficStatistics"
+      ],
+      "nativeToDart": [],
+      "errorSourceGroups": [
+        "privilegedBroker",
+        "runtimeAbsent"
+      ],
+      "errorCodes": [
+        "api_bootstrap_unavailable",
+        "connection_cancelled",
+        "endpoint_resolution_failed",
+        "invalid_argument",
+        "invalid_configuration",
+        "key_unavailable",
+        "network_protection_failed",
+        "permission_denied",
+        "runtime_unavailable",
+        "stealth_transport_failed",
+        "storage_failure",
+        "tunnel_active",
+        "tunnel_failure",
+        "tunnel_handshake_timeout",
+        "wireguard_ipv4_unavailable"
+      ],
+      "dartErrorMapping": "wireguard",
+      "handledElsewhere": {
+        "api_bootstrap_unavailable": "lib/core/api_client.dart",
+        "stealth_transport_failed": "lib/controller/stealth_flow.dart"
+      },
+      "notEmittedOnChannel": {
+        "openvpn_connection_failed": "privileged_broker.cpp returns it only for the openvpn scope"
+      },
+      "genericErrorCodes": {
+        "invalid_argument": "an AmneziaWG identity reset carried a malformed account identifier; the caller reports that local identity cleanup failed",
+        "invalid_request": "a request this interface built itself was malformed; only the generic text and the local trace apply",
+        "operation_cancelled": "the application is closing; nothing remains on screen to show it"
+      }
+    },
+    {
+      "name": "com.fuzevpn/windows_openvpn",
+      "dart": [
+        "lib/core/openvpn_bridge.dart"
+      ],
+      "native": [
+        "windows/runner/openvpn_tunnel.cpp"
+      ],
+      "nativeErrorSources": [
+        "windows/runner/openvpn_core_module.cpp",
+        "windows/runner/openvpn_connect_sequence.h"
+      ],
+      "nativeErrorReturnSources": [
+        "windows/runner/openvpn_attempt_failure.h"
+      ],
+      "methods": [
+        "cancelConnect",
+        "deleteProfile",
+        "disconnect",
+        "getOrCreateCsr",
+        "importAndConnect",
+        "isAvailable",
+        "isConnected",
+        "isNetworkProtectionActive",
+        "networkProtectionStatus",
+        "prepareConnection",
+        "reconnect",
+        "renewCsr",
+        "suspendForMigration",
+        "trafficStatistics"
+      ],
+      "nativeToDart": [],
+      "errorSourceGroups": [
+        "privilegedBroker",
+        "runtimeAbsent"
+      ],
+      "errorCodes": [
+        "connection_cancelled",
+        "invalid_configuration",
+        "network_protection_failed",
+        "openvpn_adapter_failed",
+        "openvpn_adapter_opened",
+        "openvpn_certificate_expired",
+        "openvpn_certificate_validation_failed",
+        "openvpn_cleanup_failed",
+        "openvpn_client_certificate_rejected",
+        "openvpn_client_config_failed",
+        "openvpn_connection_failed",
+        "openvpn_core_stalled",
+        "openvpn_dco_peer_failed",
+        "openvpn_dco_profile_incompatible",
+        "openvpn_dns_configuration_failed",
+        "openvpn_driver_restart_required",
+        "openvpn_local_identity_failed",
+        "openvpn_local_identity_mismatch",
+        "openvpn_network_configuration_failed",
+        "openvpn_no_server_response",
+        "openvpn_profile_crypto_failed",
+        "openvpn_profile_rejected",
+        "openvpn_signer_unavailable",
+        "openvpn_stop_timeout",
+        "openvpn_tls_handshake_failed",
+        "openvpn_transport_failed",
+        "openvpn_transport_started",
+        "storage_error"
+      ],
+      "dartErrorMapping": "openvpn",
+      "handledElsewhere": {},
+      "notEmittedOnChannel": {},
+      "genericErrorCodes": {
+        "invalid_request": "a request this interface built itself was malformed; only the generic text and the local trace apply",
+        "operation_cancelled": "the application is closing; nothing remains on screen to show it",
+        "openvpn_adapter_opened": "a progress marker: ClassifyOpenVpnAttemptFailure turns it into openvpn_dco_peer_failed before any reply",
+        "openvpn_transport_started": "a progress marker: ClassifyOpenVpnAttemptFailure turns it into openvpn_no_server_response before any reply"
+      }
+    },
+    {
+      "name": "com.fuzevpn/windows_diagnostics",
+      "dart": [
+        "lib/core/diagnostics_bridge.dart"
+      ],
+      "native": [
+        "windows/runner/diagnostics_snapshot.cpp"
+      ],
+      "methods": [
+        "collectLocalDiagnostics",
+        "collectSnapshot"
+      ],
+      "nativeToDart": [],
+      "errorSourceGroups": [
+        "privilegedBroker"
+      ],
+      "errorCodes": [
+        "invalid_argument"
+      ],
+      "dartErrorHandlers": [
+        "lib/diagnostic_integration.dart"
+      ],
+      "notEmittedOnChannel": {
+        "connection_cancelled": "a passive diagnostic never requests Windows elevation",
+        "tunnel_active": "the broker emits it only for OpenVPN prepare, connect and reconnect while AmneziaWG is running"
+      },
+      "genericErrorCodes": {
+        "broker_busy": "a passive diagnostic read: any failure leaves the check unknown (diagnostic_integration.dart)",
+        "broker_protocol_error": "a passive diagnostic read: any failure leaves the check unknown",
+        "broker_response_timeout": "a passive diagnostic read: any failure leaves the check unknown",
+        "broker_unavailable": "a passive diagnostic read: any failure leaves the check unknown",
+        "broker_write_failed": "a passive diagnostic read: any failure leaves the check unknown",
+        "installation_required": "a passive diagnostic read: any failure leaves the check unknown",
+        "invalid_argument": "a passive diagnostic read: any failure leaves the check unknown",
+        "invalid_configuration": "not emitted for a diagnostic read; generic if ever",
+        "invalid_request": "a passive diagnostic read: any failure leaves the check unknown",
+        "maintenance_in_progress": "a passive diagnostic read: any failure leaves the check unknown",
+        "openvpn_connection_failed": "not emitted for a diagnostic read; generic if ever",
+        "operation_cancelled": "the application is closing",
+        "runtime_detection_failed": "a passive diagnostic read: any failure leaves the check unknown",
+        "runtime_owned_by_another_user": "a passive diagnostic read: any failure leaves the check unknown",
+        "runtime_status_unavailable": "a passive diagnostic read: any failure leaves the check unknown"
+      }
+    },
+    {
+      "name": "com.fuzevpn/windows_secure_store",
+      "dart": [
+        "lib/core/secure_store.dart",
+        "lib/core/session_renewal.dart"
+      ],
+      "native": [
+        "windows/runner/secure_store_channel.cpp"
+      ],
+      "methods": [
+        "delete",
+        "read",
+        "write"
+      ],
+      "nativeToDart": [],
+      "errorSourceGroups": [],
+      "errorCodes": [
+        "invalid_argument",
+        "storage_access_denied",
+        "storage_corrupt",
+        "storage_decryption_failed",
+        "storage_error",
+        "storage_io_error"
+      ],
+      "dartErrorHandlers": [
+        "lib/diagnostic_integration.dart",
+        "lib/diagnostics_panel.dart"
+      ],
+      "genericErrorCodes": {
+        "invalid_argument": "a key this interface built itself was refused; callers treat any store failure as unavailable storage"
+      }
+    },
+    {
+      "name": "com.fuzevpn/windows_tls_trust",
+      "dart": [
+        "lib/core/windows_tls_trust.dart"
+      ],
+      "native": [
+        "windows/runner/tls_trust_channel.cpp"
+      ],
+      "methods": [
+        "verifyApiCertificate"
+      ],
+      "nativeToDart": [],
+      "errorSourceGroups": [],
+      "errorCodes": [
+        "invalid_argument",
+        "tls_trust_busy",
+        "tls_trust_cancelled",
+        "tls_trust_unavailable",
+        "tls_trust_verification_failed"
+      ],
+      "dartErrorHandlers": [],
+      "genericErrorCodes": {
+        "invalid_argument": "any refusal keeps the original TLS failure (api_client.dart windows_trust_failed); no anchor is added",
+        "tls_trust_busy": "any refusal keeps the original TLS failure; no anchor is added",
+        "tls_trust_cancelled": "any refusal keeps the original TLS failure; no anchor is added",
+        "tls_trust_unavailable": "any refusal keeps the original TLS failure; no anchor is added",
+        "tls_trust_verification_failed": "any refusal keeps the original TLS failure; no anchor is added"
+      }
+    },
+    {
+      "name": "fuzevpn/diagnostics_store",
+      "dart": [
+        "lib/core/diagnostics_store.dart"
+      ],
+      "native": [
+        "windows/runner/diagnostics_store.cpp"
+      ],
+      "nativeErrorReturnSources": [
+        "windows/runner/diagnostics_store.cpp"
+      ],
+      "nativeInternalMethods": [
+        "purge"
+      ],
+      "methods": [
+        "bindSession",
+        "clear",
+        "enqueue",
+        "markAttempt",
+        "readState",
+        "remove",
+        "setConsent",
+        "updateReport"
+      ],
+      "nativeToDart": [],
+      "errorSourceGroups": [],
+      "errorCodes": [
+        "diagnostic_consent_required",
+        "diagnostic_expired",
+        "diagnostic_not_found",
+        "diagnostic_not_ready",
+        "diagnostic_queue_full",
+        "diagnostic_rate_limited",
+        "diagnostics_busy",
+        "diagnostics_stale_session",
+        "diagnostics_storage_failed",
+        "invalid_argument",
+        "operation_cancelled",
+        "storage_access_denied",
+        "storage_clock_invalid",
+        "storage_corrupt",
+        "storage_decryption_failed",
+        "storage_encryption_failed",
+        "storage_io_error"
+      ],
+      "dartErrorPattern": {
+        "file": "lib/core/diagnostics_controller.dart",
+        "pattern": "^diagnostics?_[a-z_]{1,64}$"
+      },
+      "dartErrorHandlers": [
+        "lib/diagnostic_integration.dart",
+        "lib/diagnostics_panel.dart"
+      ],
+      "genericErrorCodes": {
+        "invalid_argument": "a request this interface built itself was refused; reported as diagnostics_storage_failed",
+        "operation_cancelled": "a superseded session's job; reported as diagnostics_storage_failed and dropped by the next generation",
+        "storage_clock_invalid": "reported as diagnostics_storage_failed",
+        "storage_encryption_failed": "reported as diagnostics_storage_failed"
+      }
+    },
+    {
+      "name": "fuzevpn/update",
+      "dart": [
+        "lib/core/windows_update_bridge.dart"
+      ],
+      "native": [
+        "windows/runner/update_channel.cpp"
+      ],
+      "nativeErrorSources": [
+        "windows/runner/portable_update.cpp"
+      ],
+      "methods": [
+        "discardUpdate",
+        "getEnvironment",
+        "installUpdate",
+        "prepareUpdate",
+        "waitForPortableExit"
+      ],
+      "nativeToDart": [],
+      "errorSourceGroups": [],
+      "errorCodes": [
+        "invalid_argument",
+        "maintenance_in_progress",
+        "update_application_architecture_mismatch",
+        "update_application_open_failed",
+        "update_application_signature_invalid",
+        "update_archive_extract_failed",
+        "update_archive_invalid",
+        "update_archive_too_large",
+        "update_archive_unsafe",
+        "update_busy",
+        "update_cancelled",
+        "update_download_empty",
+        "update_download_http_error",
+        "update_download_network_error",
+        "update_download_redirect_rejected",
+        "update_download_timeout",
+        "update_download_too_large",
+        "update_download_url_invalid",
+        "update_environment_unavailable",
+        "update_hash_mismatch",
+        "update_install_failed",
+        "update_installation_unprotected",
+        "update_not_prepared",
+        "update_package_architecture_mismatch",
+        "update_package_mode_mismatch",
+        "update_package_version_mismatch",
+        "update_portable_manifest_invalid",
+        "update_portable_manual",
+        "update_portable_replace_failed",
+        "update_portable_target_invalid",
+        "update_prepare_failed",
+        "update_publisher_mismatch",
+        "update_signature_invalid",
+        "update_storage_failed",
+        "update_unsigned_application",
+        "update_unsupported",
+        "update_verification_failed",
+        "update_version_invalid"
+      ],
+      "dartErrorHandlers": [
+        "lib/core/windows_update_controller.dart"
+      ],
+      "genericErrorCodes": {}
+    },
+    {
+      "name": "fuzevpn/window",
+      "dart": [
+        "lib/core/window_bridge.dart"
+      ],
+      "native": [
+        "windows/runner/flutter_window.cpp"
+      ],
+      "methods": [
+        "beginSessionEndCleanup",
+        "endSessionEndCleanup",
+        "getDeviceName",
+        "isLaunchAtStartupEnabled",
+        "physicalNetworkId",
+        "quit",
+        "releaseRuntimeAsAdministrator",
+        "setLaunchAtStartup",
+        "setTrayAvailable",
+        "show",
+        "showNotification"
+      ],
+      "nativeToDart": [
+        "closeRequested",
+        "networkAvailable",
+        "sessionEnding",
+        "systemResumed"
+      ],
+      "errorSourceGroups": [],
+      "errorCodes": [
+        "invalid_argument",
+        "startup_update_failed",
+        "window_unavailable"
+      ],
+      "dartErrorHandlers": [],
+      "genericErrorCodes": {
+        "invalid_argument": "window_bridge.dart catches PlatformException per method; the startup preference shows its own failure",
+        "startup_update_failed": "the Windows startup preference could not be saved; the settings page keeps the previous value and shows its generic failure",
+        "window_unavailable": "window_bridge.dart catches PlatformException: the tray stays usable"
+      }
+    }
+  ],
+  "nativeTrace": {
+    "comment": "Vocabulary of the native local trace (windows/runner/diagnostics_local.cpp Event and ErrorCode, openvpn_diagnostic_state.h SafeOpenVpnFailure) and how the support-report reader (lib/core/diagnostics_support.dart sanitizeNativeEvent) keeps each value.",
+    "eventSource": "windows/runner/diagnostics_local.cpp",
+    "areas": [
+      "broker",
+      "openvpn",
+      "runtime",
+      "wireguard"
+    ],
+    "brokerEvents": [
+      "broker_ready",
+      "client_authenticated",
+      "client_connected",
+      "connection_failed",
+      "openvpn_complete",
+      "openvpn_dispatch",
+      "request_decoded",
+      "request_read",
+      "request_write_failed",
+      "response_ack_failed",
+      "response_acknowledged",
+      "response_unavailable",
+      "service_install_failed",
+      "shutdown_complete",
+      "shutdown_pending",
+      "shutdown_unconfirmed",
+      "wireguard_complete",
+      "wireguard_dispatch"
+    ],
+    "runtimeEvents": [
+      "runtime_detection_failed",
+      "runtime_status_unavailable"
+    ],
+    "engineEvents": [
+      "connection_attempt_snapshot",
+      "native_error"
+    ],
+    "engineAreaEvents": {
+      "openvpn": [
+        "cleanup_snapshot"
+      ],
+      "wireguard": [
+        "config_removal_failed"
+      ]
+    },
+    "engineOperations": [
+      "connect",
+      "disconnect",
+      "importAndConnect",
+      "prepareConnection",
+      "prepareIdentityForAccount",
+      "recreateIdentityForAccount",
+      "resetIdentity",
+      "suspendForMigration"
+    ],
+    "engineOperationSuffixes": [
+      "failed",
+      "started",
+      "succeeded"
+    ],
+    "localOnlyEvents": {
+      "wireguard/config_removal_failed": "stays in the local native trace until the backend's closed vocabulary accepts it (docs/diagnostics.md)"
+    },
+    "codeSource": "windows/runner/diagnostics_local.cpp",
+    "codes": [
+      "api_bootstrap_unavailable",
+      "connection_cancelled",
+      "endpoint_resolution_failed",
+      "invalid_configuration",
+      "key_unavailable",
+      "maintenance_in_progress",
+      "network_protection_release_failed",
+      "openvpn_signer_unavailable",
+      "other",
+      "permission_denied",
+      "runtime_detection_failed",
+      "runtime_owned_by_another_user",
+      "runtime_status_unavailable",
+      "runtime_unavailable",
+      "service_configuration_mismatch",
+      "service_install_failed",
+      "storage_error",
+      "storage_failure",
+      "tunnel_active",
+      "tunnel_failure",
+      "tunnel_handshake_timeout"
+    ],
+    "openVpnFailureSource": "windows/runner/openvpn_diagnostic_state.h",
+    "openVpnFailureCodes": [
+      "certificate_invalid",
+      "network_protection_failed",
+      "none",
+      "openvpn_adapter_failed",
+      "openvpn_adapter_opened",
+      "openvpn_certificate_expired",
+      "openvpn_certificate_validation_failed",
+      "openvpn_cleanup_failed",
+      "openvpn_client_config_failed",
+      "openvpn_connection_failed",
+      "openvpn_dco_profile_incompatible",
+      "openvpn_dns_configuration_failed",
+      "openvpn_local_identity_failed",
+      "openvpn_local_identity_mismatch",
+      "openvpn_network_configuration_failed",
+      "openvpn_profile_crypto_failed",
+      "openvpn_stop_timeout",
+      "openvpn_tls_handshake_failed",
+      "openvpn_transport_failed",
+      "openvpn_transport_started"
+    ],
+    "reportedAs": {
+      "tunnel_active": "login_requires_disconnect"
+    },
+    "localOnlyCodes": {
+      "connection_cancelled": "a connect the user cancelled: no report category in the backend's closed vocabulary; the event stays, its code is dropped"
+    }
+  },
+  "macos": {
+    "description": "The macOS half of the contract (DESIGN.md section 2): the same Dart bridges resolve their channel through PlatformFeatures.nativeChannel, so com.fuzevpn/windows_<area> becomes com.fuzevpn/<area>; fuzevpn/* names are unchanged. 'methods' are what Dart may call in macOS mode and what the Swift handler dispatches; 'windowsOnly' are Windows methods Dart never calls in macOS mode (the Swift side may still answer them as unsupported); 'macOSOnly' are calls Dart never makes in Windows mode. 'native' names the Swift sources (globs allowed) that register and serve each channel; test/native_channel_contract_test.dart checks the Dart side, and the Swift side is checked by the macOS contract test against these paths. 'errorCodes' are the macOS-only codes of a channel, on top of the Windows codes the Swift side keeps.",
+    "windowsOnlyChannels": {
+      "com.fuzevpn/windows_tls_trust": "no TLS trust recovery on macOS: Dart's HttpClient uses the system trust evaluation, and no Swift handler is registered"
+    },
+    "channels": [
+      {
+        "name": "com.fuzevpn/wireguard",
+        "windowsName": "com.fuzevpn/windows_wireguard",
+        "native": [
+          "macos/Runner/VPN/WireGuardChannel.swift"
+        ],
+        "methods": [
+          "activeProtocol",
+          "cancelConnect",
+          "connect",
+          "connectAmneziaWg",
+          "connectStealth",
+          "disconnect",
+          "getOrCreateAmneziaWgPublicKey",
+          "getOrCreatePublicKey",
+          "isAmneziaWgAvailable",
+          "isConnected",
+          "isNetworkProtectionActive",
+          "networkProtectionStatus",
+          "prepareAmneziaWgConnection",
+          "prepareConnection",
+          "prepareIdentityForAccount",
+          "reconnect",
+          "recreateIdentityForAccount",
+          "resetAmneziaWgIdentity",
+          "resetIdentity",
+          "resolveApiAddresses",
+          "stealthEngineVersion",
+          "suspendForMigration",
+          "trafficStatistics"
+        ],
+        "windowsOnly": [
+          "releaseRuntimeAsAdministrator"
+        ],
+        "macOSOnly": [],
+        "nativeToDart": [],
+        "errorCodes": [
+          "application_location_required",
+          "extension_approval_required",
+          "extension_install_failed",
+          "vpn_permission_denied"
+        ],
+        "dartErrorMapping": "wireguard"
+      },
+      {
+        "name": "com.fuzevpn/openvpn",
+        "windowsName": "com.fuzevpn/windows_openvpn",
+        "native": [
+          "macos/Runner/VPN/OpenVpnChannel.swift"
+        ],
+        "methods": [
+          "cancelConnect",
+          "deleteProfile",
+          "disconnect",
+          "getOrCreateCsr",
+          "importAndConnect",
+          "isAvailable",
+          "isConnected",
+          "isNetworkProtectionActive",
+          "networkProtectionStatus",
+          "prepareConnection",
+          "reconnect",
+          "renewCsr",
+          "suspendForMigration",
+          "trafficStatistics"
+        ],
+        "windowsOnly": [],
+        "macOSOnly": [],
+        "nativeToDart": [],
+        "errorCodes": [
+          "application_location_required",
+          "extension_approval_required",
+          "extension_install_failed",
+          "vpn_permission_denied"
+        ],
+        "dartErrorMapping": "openvpn"
+      },
+      {
+        "name": "com.fuzevpn/diagnostics",
+        "windowsName": "com.fuzevpn/windows_diagnostics",
+        "native": [
+          "macos/Runner/Platform/*.swift"
+        ],
+        "methods": [
+          "collectLocalDiagnostics",
+          "collectSnapshot"
+        ],
+        "windowsOnly": [],
+        "macOSOnly": [],
+        "nativeToDart": [],
+        "errorCodes": []
+      },
+      {
+        "name": "com.fuzevpn/secure_store",
+        "windowsName": "com.fuzevpn/windows_secure_store",
+        "native": [
+          "macos/Runner/Platform/*.swift"
+        ],
+        "methods": [
+          "delete",
+          "read",
+          "write"
+        ],
+        "windowsOnly": [],
+        "macOSOnly": [],
+        "nativeToDart": [],
+        "errorCodes": []
+      },
+      {
+        "name": "fuzevpn/diagnostics_store",
+        "windowsName": "fuzevpn/diagnostics_store",
+        "native": [
+          "macos/Runner/Platform/*.swift"
+        ],
+        "methods": [
+          "bindSession",
+          "clear",
+          "enqueue",
+          "markAttempt",
+          "readState",
+          "remove",
+          "setConsent",
+          "updateReport"
+        ],
+        "windowsOnly": [],
+        "macOSOnly": [],
+        "nativeToDart": [],
+        "errorCodes": [],
+        "nativeOnly": {
+          "purge": "internal maintenance job for expired reports, queued by the Swift side itself and never received from Dart"
+        }
+      },
+      {
+        "name": "fuzevpn/update",
+        "windowsName": "fuzevpn/update",
+        "native": [
+          "macos/Runner/Platform/*.swift"
+        ],
+        "methods": [],
+        "windowsOnly": [
+          "discardUpdate",
+          "getEnvironment",
+          "installUpdate",
+          "prepareUpdate",
+          "waitForPortableExit"
+        ],
+        "macOSOnly": [],
+        "nativeToDart": [],
+        "errorCodes": [
+          "update_unsupported"
+        ],
+        "comment": "No in-app updater on macOS: Dart synthesizes the environment (WindowsUpdateBridge.macOSEnvironment) and never calls the channel; the Swift handler answers getEnvironment {supported:false, mode:'installed'} and update_unsupported otherwise.",
+        "nativeOnly": {
+          "getEnvironment": "describes the installation for local diagnostics (supported: false); Dart builds the update environment itself on macOS and never calls it"
+        }
+      },
+      {
+        "name": "fuzevpn/window",
+        "windowsName": "fuzevpn/window",
+        "native": [
+          "macos/Runner/Platform/*.swift"
+        ],
+        "methods": [
+          "getDeviceName",
+          "isLaunchAtStartupEnabled",
+          "physicalNetworkId",
+          "quit",
+          "setLaunchAtStartup",
+          "setTrayAvailable",
+          "show",
+          "showNotification",
+          "uninstallNetworkExtension"
+        ],
+        "windowsOnly": [
+          "beginSessionEndCleanup",
+          "endSessionEndCleanup",
+          "releaseRuntimeAsAdministrator"
+        ],
+        "macOSOnly": [
+          "uninstallNetworkExtension"
+        ],
+        "nativeToDart": [
+          "closeRequested",
+          "networkAvailable",
+          "sessionEnding",
+          "systemResumed"
+        ],
+        "errorCodes": [],
+        "comment": "macOS ends the interface at logout and leaves the VPN to the network extension: no session-end cleanup is registered. uninstallNetworkExtension disables on-demand, removes the VPN configuration and requests the system extension deactivation (any error: failed).",
+        "nativeOnly": {
+          "notificationAuthorization": "reports the notification permission for local diagnostics; Dart does not call it yet",
+          "requestNotificationAuthorization": "asks for the notification permission ahead of the first notification; Dart does not call it yet"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,42 @@
+# Temporary editor files and local logs
+*.log
+*.pyc
+*.swp
+.DS_Store
+*.iml
+*.ipr
+*.iws
+.idea/
+.vscode/
+
+# Local dependencies and reproducible build/package outputs
+/.toolchain/
+.dart_tool/
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+/build/
+/dist/
+/coverage/
+macos/Flutter/ephemeral/
+**/xcuserdata/
+**/DerivedData/
+macos/engine/vendor/
+
+# Private signing material and local settings
+macos/Configs/Signing.local.xcconfig
+*.p12
+*.p8
+*.cer
+*.provisionprofile
+*.mobileprovision
+*.key
+*.ovpn
+*.conf
+.env
+.env.*
+diagnostic.log*
+
+# Symbols and obfuscation maps
+app.*.symbols
+app.*.map.json

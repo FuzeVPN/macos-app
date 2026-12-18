@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Minimal DNS client logic used before a tunnel exists: the API bootstrap
+// host, WireGuard endpoint names and split-tunnel domains. Port of the
+// Windows api_bootstrap_dns.h and direct_dns_lookup.h state machines; the
+// socket exchange lives in DirectResolver. This is intentionally not a
+// general-purpose DNS client or proxy.
+
+import Foundation
+
+enum BootstrapDNS {
+    static let apiHost = "api.fuzevpn.com"
+    static let maximumResponse = 8192
+    static let maximumAddresses = 8
+
+    struct Address: Equatable {
+        var ipv6: Bool
+        var bytes: [UInt8]  // 4 or 16 bytes
+
+        var text: String {
+            var prefix = IpPrefix()
+            prefix.ipv6 = ipv6
+            var padded = bytes
+            if padded.count < 16 { padded += [UInt8](repeating: 0, count: 16 - padded.count) }
+            prefix.bytes = padded
+            prefix.length = IpPrefix.bits(ipv6)
+            return prefix.addressText
+        }
+    }
+
+    enum Response {
+        case invalid
+        case truncated
+        case valid
+    }
+
+    enum LookupFamily {
+        case both
+        case ipv4
+        case ipv6
+    }
+
+    // MARK: Names
+
+    /// Lowercase LDH name without trailing dot (CanonicalHost).
+    static func canonicalHost(_ input: String) -> String? {
+        var bytes = Array(input.utf8)
+        guard !bytes.isEmpty, bytes.count <= 254 else { return nil }
+        if bytes.last == UInt8(ascii: ".") { bytes.removeLast() }
+        guard !bytes.isEmpty, bytes.count <= 253 else { return nil }
+        for index in bytes.indices where bytes[index] >= UInt8(ascii: "A") && bytes[index] <= UInt8(ascii: "Z") {
+            bytes[index] += 32
+        }
+        for label in bytes.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false) {
+            guard !label.isEmpty, label.count <= 63,
+                  label.first != UInt8(ascii: "-"), label.last != UInt8(ascii: "-") else { return nil }
+            for c in label {
+                let allowed = (c >= UInt8(ascii: "a") && c <= UInt8(ascii: "z")) ||
+                    (c >= UInt8(ascii: "0") && c <= UInt8(ascii: "9")) || c == UInt8(ascii: "-")
+                if !allowed { return nil }
+            }
+        }
+        if bytes.last == UInt8(ascii: ".") { return nil }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func put16(_ out: inout [UInt8], _ value: UInt16) {
+        out.append(UInt8(value >> 8))
+        out.append(UInt8(value & 0xff))
+    }
+
+    static func query(id: UInt16, ipv6: Bool, host requested: String) -> [UInt8] {
+        guard let host = canonicalHost(requested) else { return [] }
+        var result: [UInt8] = []
+        for value in [id, UInt16(0x0100), 1, 0, 0, 0] { put16(&result, value) }
+        for label in host.utf8.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false) {
+            result.append(UInt8(label.count))
+            result.append(contentsOf: label)
+        }
+        result.append(0)
+        put16(&result, ipv6 ? 28 : 1)
+        put16(&result, 1)
+        return result
+    }
+
+    private static func read16(_ data: [UInt8], _ offset: inout Int) -> UInt16? {
+        guard offset <= data.count, data.count - offset >= 2 else { return nil }
+        let value = (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+        offset += 2
+        return value
+    }
+
+    /// Reads a name; compression pointers must point backward.
+    static func readName(_ data: [UInt8], _ offset: inout Int) -> String? {
+        var name: [UInt8] = []
+        var cursor = offset
+        var jumped = false
+        for _ in 0..<128 {
+            guard cursor < data.count else { return nil }
+            let length = data[cursor]
+            cursor += 1
+            if length & 0xc0 == 0xc0 {
+                guard cursor < data.count else { return nil }
+                let target = (Int(length & 0x3f) << 8) | Int(data[cursor])
+                cursor += 1
+                // Rejecting forward and self references makes cyclic messages fail.
+                if target >= cursor - 2 { return nil }
+                if !jumped { offset = cursor }
+                jumped = true
+                cursor = target
+                continue
+            }
+            if length & 0xc0 != 0 || length > 63 { return nil }
+            if length == 0 {
+                if !jumped { offset = cursor }
+                return name.isEmpty ? nil : String(decoding: name, as: UTF8.self)
+            }
+            guard cursor <= data.count, Int(length) <= data.count - cursor else { return nil }
+            if !name.isEmpty { name.append(UInt8(ascii: ".")) }
+            for _ in 0..<Int(length) {
+                var c = data[cursor]
+                cursor += 1
+                if c >= UInt8(ascii: "A") && c <= UInt8(ascii: "Z") { c += 32 }
+                let allowed = (c >= UInt8(ascii: "a") && c <= UInt8(ascii: "z")) ||
+                    (c >= UInt8(ascii: "0") && c <= UInt8(ascii: "9")) ||
+                    c == UInt8(ascii: "-") || c == UInt8(ascii: "_")
+                if !allowed { return nil }
+                name.append(c)
+            }
+            if name.count > 253 { return nil }
+        }
+        return nil
+    }
+
+    // MARK: Address policies
+
+    /// API bootstrap: global unicast only.
+    static func isPublicAddress(_ address: Address) -> Bool {
+        let b = address.bytes
+        if address.ipv6 { return (b[0] & 0xe0) == 0x20 }
+        let first: UInt8 = b[0]
+        let second: UInt8 = b[1]
+        switch first {
+        case 0, 10, 127, 224...255:
+            return false
+        case 169:
+            return second != 254
+        case 172:
+            return !(16...31).contains(second)
+        case 192:
+            return second != 168
+        case 100:
+            return !(64...127).contains(second)
+        default:
+            return true
+        }
+    }
+
+    /// VPN endpoints may legitimately use private or ULA addresses.
+    static func isEndpointAddress(_ address: Address) -> Bool {
+        if address.ipv6 {
+            return address.bytes[0] != 0xff && address.bytes.contains { $0 != 0 }
+        }
+        return address.bytes[0] != 0 && address.bytes[0] < 224
+    }
+
+    // MARK: Parsing
+
+    /// ParseForHost. `alias` receives the canonical end of an incomplete
+    /// CNAME chain when the answer carried no address.
+    static func parse(
+        _ data: [UInt8], id: UInt16, ipv6: Bool, host requested: String, publicOnly: Bool,
+        maximumAddresses: Int = BootstrapDNS.maximumAddresses,
+        addresses: inout [Address], alias: inout String
+    ) -> Response {
+        alias = ""
+        guard let host = canonicalHost(requested) else { return .invalid }
+        guard data.count >= 12, data.count <= maximumResponse else { return .invalid }
+        var offset = 0
+        guard let receivedId = read16(data, &offset), let flags = read16(data, &offset),
+              let questions = read16(data, &offset), let answers = read16(data, &offset),
+              read16(data, &offset) != nil, read16(data, &offset) != nil,
+              receivedId == id, flags & 0xf80f == 0x8000, questions == 1, answers <= 128 else {
+            return .invalid
+        }
+        guard let question = readName(data, &offset), question == host,
+              let type = read16(data, &offset), type == (ipv6 ? 28 : 1),
+              let recordClass = read16(data, &offset), recordClass == 1 else {
+            return .invalid
+        }
+        if flags & 0x0200 != 0 { return .truncated }
+
+        struct Record {
+            var owner: String
+            var alias: String = ""
+            var address: Address?
+        }
+        var records: [Record] = []
+        for _ in 0..<Int(answers) {
+            guard let owner = readName(data, &offset),
+                  let recordType = read16(data, &offset),
+                  let recordClassValue = read16(data, &offset),
+                  offset <= data.count, data.count - offset >= 4 else { return .invalid }
+            offset += 4  // TTL is deliberately unused.
+            guard let length = read16(data, &offset), offset <= data.count,
+                  Int(length) <= data.count - offset else { return .invalid }
+            let end = offset + Int(length)
+            var record = Record(owner: owner)
+            if recordClassValue == 1 && recordType == 5 {
+                guard let target = readName(data, &offset), offset == end else { return .invalid }
+                record.alias = target
+            } else if recordClassValue == 1 && recordType == (ipv6 ? 28 : 1) && Int(length) == (ipv6 ? 16 : 4) {
+                let candidate = Address(ipv6: ipv6, bytes: Array(data[offset..<end]))
+                if publicOnly ? isPublicAddress(candidate) : isEndpointAddress(candidate) {
+                    record.address = candidate
+                }
+            }
+            offset = end
+            records.append(record)
+        }
+        var chain = [host]
+        for _ in 0..<8 {
+            var expanded = false
+            for record in records where !record.alias.isEmpty &&
+                chain.contains(record.owner) && !chain.contains(record.alias) {
+                if chain.count >= 9 { return .invalid }
+                chain.append(record.alias)
+                expanded = true
+            }
+            if !expanded { break }
+        }
+        var candidates: [Address] = []
+        for record in records {
+            guard let address = record.address, chain.contains(record.owner), !candidates.contains(address) else {
+                continue
+            }
+            if candidates.count >= maximumAddresses { break }
+            candidates.append(address)
+        }
+        for candidate in candidates {
+            if addresses.count >= maximumAddresses { break }
+            if !addresses.contains(candidate) { addresses.append(candidate) }
+        }
+        if candidates.isEmpty && chain.count > 1 {
+            guard let canonical = canonicalHost(chain[chain.count - 1]) else { return .invalid }
+            alias = canonical
+        }
+        return .valid
+    }
+
+    // MARK: Lookup state machines
+
+    /// One exchange: query bytes, TCP flag, deadline (monotonic ms) -> reply.
+    typealias Exchange = (_ query: [UInt8], _ tcp: Bool, _ deadline: UInt64) -> [UInt8]?
+
+    /// LookupServer: one configured server, both families unless restricted.
+    static func lookupServer(
+        host: String, publicOnly: Bool, deadline: UInt64, family: LookupFamily,
+        maximumAddresses: Int, exchange: Exchange, addresses: inout [Address]
+    ) -> Bool {
+        for ipv6 in [false, true] {
+            if ipv6 ? family == .ipv4 : family == .ipv6 { continue }
+            var name = host
+            var visited: [String] = []
+            var hop = 0
+            while hop < 8 && MonotonicClock.nowMs() < deadline {
+                hop += 1
+                if visited.contains(name) { break }
+                visited.append(name)
+                let id = UInt16.random(in: UInt16.min...UInt16.max)
+                let message = query(id: id, ipv6: ipv6, host: name)
+                if message.isEmpty { return false }
+                guard var response = exchange(message, false,
+                                              min(deadline, MonotonicClock.nowMs() + 1000)) else { break }
+                var alias = ""
+                var parsed = parse(response, id: id, ipv6: ipv6, host: name, publicOnly: publicOnly,
+                                   maximumAddresses: maximumAddresses, addresses: &addresses, alias: &alias)
+                if parsed == .truncated && MonotonicClock.nowMs() < deadline,
+                   let retried = exchange(message, true, min(deadline, MonotonicClock.nowMs() + 1000)) {
+                    response = retried
+                    parsed = parse(response, id: id, ipv6: ipv6, host: name, publicOnly: publicOnly,
+                                   maximumAddresses: maximumAddresses, addresses: &addresses, alias: &alias)
+                }
+                // Only an endpoint lookup follows an incomplete CNAME answer.
+                if parsed != .valid || alias.isEmpty || publicOnly { break }
+                name = alias
+            }
+        }
+        return true
+    }
+
+    /// LookupServers: with IPv4 only, A records are tried across every server
+    /// first; an endpoint lookup then checks AAAA to tell an IPv6-only name
+    /// from a failure.
+    static func lookupServers<Server>(
+        _ servers: [Server], host: String, publicOnly: Bool, ipv4Only: Bool, deadline: UInt64,
+        maximumAddresses: Int = BootstrapDNS.maximumAddresses,
+        exchange: (Server, [UInt8], Bool, UInt64) -> [UInt8]?
+    ) -> [Address]? {
+        var addresses: [Address] = []
+        for family in [ipv4Only ? LookupFamily.ipv4 : LookupFamily.both, LookupFamily.ipv6] {
+            if family == .ipv6 && (!ipv4Only || publicOnly) { break }
+            for server in servers {
+                if MonotonicClock.nowMs() >= deadline { return nil }
+                let completed = lookupServer(
+                    host: host, publicOnly: publicOnly, deadline: deadline, family: family,
+                    maximumAddresses: maximumAddresses,
+                    exchange: { message, tcp, attemptDeadline in exchange(server, message, tcp, attemptDeadline) },
+                    addresses: &addresses)
+                if !completed { return nil }
+                if !addresses.isEmpty { return addresses }
+            }
+        }
+        return nil
+    }
+}
+
+/// Monotonic milliseconds (unaffected by wall clock changes; pauses while
+/// the system sleeps, like the Windows tick counter does not, which only
+/// lengthens waits).
+enum MonotonicClock {
+    static func nowMs() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds / 1_000_000
+    }
+}

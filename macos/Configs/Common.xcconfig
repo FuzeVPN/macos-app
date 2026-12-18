@@ -1,0 +1,31 @@
+// Settings shared by the FuzeVPN application and its packet tunnel system
+// extension. Signing identities are kept out of the repository: copy
+// Signing.local.xcconfig.example to Signing.local.xcconfig and fill it in.
+
+FUZE_BUNDLE_ID = com.fuzevpn.mac
+FUZE_TUNNEL_BUNDLE_ID = $(FUZE_BUNDLE_ID).tunnel
+
+// System extensions and their apps share an application group whose name
+// starts with the team identifier (required for the extension's Mach service).
+FUZE_APP_GROUP = $(DEVELOPMENT_TEAM).$(FUZE_BUNDLE_ID)
+
+MACOSX_DEPLOYMENT_TARGET = 13.0
+ARCHS = $(ARCHS_STANDARD)
+ENABLE_HARDENED_RUNTIME = YES
+CODE_SIGN_STYLE = Manual
+// "unsigned" (default: compiles and launches, but cannot install the
+// system extension), "development" (Apple Development identity and
+// development profiles, for local testing) or "signed" (Developer ID, for
+// releases); the last two are set in Signing.local.xcconfig.
+FUZE_SIGNING = unsigned
+DEVELOPMENT_TEAM =
+CODE_SIGN_IDENTITY = -
+PROVISIONING_PROFILE_SPECIFIER =
+FUZE_TUNNEL_PROVISIONING_PROFILE =
+
+// Swift 6 language checks stay off until the Flutter macOS embedder is
+// annotated; strict concurrency is still reported as warnings.
+SWIFT_VERSION = 5.0
+SWIFT_STRICT_CONCURRENCY = targeted
+
+#include? "Signing.local.xcconfig"

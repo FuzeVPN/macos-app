@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FuzeVPN local changes <fuzevpn-local@invalid>
+Date: Sat, 5 Dec 2026 00:00:00 +0000
+Subject: [PATCH 5/6] dco/win: add diagnostic hooks to the ovpn-dco-win
+ transport
+
+Add FUZEVPN_OPENVPN_DCO_DIAGNOSTIC(event) calls at peer-ready, receive and
+send points of OvpnDcoWinClient. The macro defaults to a no-op; the
+FuzeVPN runtime defines it to record a fixed set of counters. No
+behaviour change.
+
+diff --git a/openvpn/dco/ovpndcowincli.hpp b/openvpn/dco/ovpndcowincli.hpp
+index 21939406..71ef1b4b 100644
+--- a/openvpn/dco/ovpndcowincli.hpp
++++ b/openvpn/dco/ovpndcowincli.hpp
+@@ -11,6 +11,10 @@
+ 
+ #pragma once
+ 
++#ifndef FUZEVPN_OPENVPN_DCO_DIAGNOSTIC
++#define FUZEVPN_OPENVPN_DCO_DIAGNOSTIC(event) do {} while (false)
++#endif
++
+ class OvpnDcoWinClient : public Client,
+                          public KoRekey::Receiver,
+                          public SessionStats::DCOTransportSource
+@@ -304,6 +308,7 @@ class OvpnDcoWinClient : public Client,
+         add_peer_([self = Ptr(this)]()
+                   {
+       if (!self->halt) {
++	FUZEVPN_OPENVPN_DCO_DIAGNOSTIC(peer_ready);
+ 	self->transport_parent->transport_connecting();
+ 	/* above line might set halt to true in case of TCP reconnect */
+ 	if (!self->halt)
+@@ -326,6 +331,7 @@ class OvpnDcoWinClient : public Client,
+                     return;
+                 if (!error)
+                 {
++                    FUZEVPN_OPENVPN_DCO_DIAGNOSTIC(receive_ok);
+                     self->buf_.set_size(bytes_recvd);
+                     self->transport_parent->transport_recv(self->buf_);
+                     if (!self->halt)
+@@ -343,14 +349,17 @@ class OvpnDcoWinClient : public Client,
+     bool send_(const Buffer &buf)
+     {
+         openvpn_io::error_code error;
++        FUZEVPN_OPENVPN_DCO_DIAGNOSTIC(send_attempt);
+         get_handle()->write_some(buf.const_buffer(), error);
+         if (error)
+         {
++            FUZEVPN_OPENVPN_DCO_DIAGNOSTIC(send_failed);
+             transport_parent->transport_error(Error::TRANSPORT_ERROR,
+                                               error.message());
+             stop_();
+             return false;
+         }
++        FUZEVPN_OPENVPN_DCO_DIAGNOSTIC(send_ok);
+         return true;
+     }
+ 

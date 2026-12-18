@@ -1,0 +1,28 @@
+{
+  "repository": "https://github.com/OpenVPN/openvpn3.git",
+  "base_commit": "566cd3a5e9edaa835911468dc1e6c4cae2af143e",
+  "base_description": "OpenVPN 3 master, merge commit 'Merge release/3.11.8 into master' (2026-11-25)",
+  "release_tag": "release/3.11.8",
+  "release_tag_object": "d49512b558c8c2624232ee798056db2852f3210b",
+  "release_commit": "4f3bdef73245d4ee9e8216c5d65baccc9568f6ef",
+  "release_tag_signing_subkey": "9F29547C78504DBD031DD3788876DD803369EF14",
+  "release_tag_signing_primary_key": "690DB606E838182FA8F9018C755A3AB945307622",
+  "previous_base_commit": "28469efe3ae770268b2b5c6aa607ed1489e101f0",
+  "fuzevpn_owned_paths": [
+    "FUZEVPN-PINNED-VERSION.txt",
+    "FUZEVPN-LICENSING-CLARIFICATION.md",
+    "fuzevpn-license-provenance/",
+    "fuzevpn-patches/",
+    "fuzevpn-vcpkg-overlays/",
+    "vcpkg_installed/"
+  ],
+  "patches": [
+    "0001-win-add-FuzeVPN-Windows-network-safety-headers.patch",
+    "0002-common-action-report-the-actions-that-failed-or-were.patch",
+    "0003-win-call-run-network-commands-through-a-bounded-canc.patch",
+    "0004-tun-win-fail-closed-on-Windows-network-setup-and-tea.patch",
+    "0005-dco-win-add-diagnostic-hooks-to-the-ovpn-dco-win-tra.patch",
+    "0006-vcpkg-pin-the-dependency-graph-and-FuzeVPN-overlay-p.patch",
+    "0007-win-exempt-the-domain-resolver-from-the-loopback-dns-block.patch"
+  ]
+}

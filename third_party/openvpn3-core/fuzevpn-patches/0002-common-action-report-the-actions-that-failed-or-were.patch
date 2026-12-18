@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FuzeVPN local changes <fuzevpn-local@invalid>
+Date: Sat, 5 Dec 2026 00:00:00 +0000
+Subject: [PATCH 2/6] common/action: report the actions that failed or were
+ skipped
+
+ActionList::execute() swallowed exceptions and stopped silently when the
+list was halted, so callers could not tell that part of the network
+configuration had not been applied (or removed).
+
+Add execute_failures(), which returns every action that threw or was
+skipped because of a halt, and keep execute() as a wrapper that returns the
+failed marks. Add destruction_enabled() so teardown can retry exactly the
+failed removal actions. Also make the reverse-iteration sentinels explicit
+size_t casts (no behaviour change).
+
+diff --git a/openvpn/common/action.hpp b/openvpn/common/action.hpp
+index 52a6e67e..70e03308 100644
+--- a/openvpn/common/action.hpp
++++ b/openvpn/common/action.hpp
+@@ -98,13 +98,22 @@ class ActionList : public std::vector<Action::Ptr>, public DestructorBase
+     virtual std::unordered_set<std::string> execute(std::ostream &os)
+     {
+         std::unordered_set<std::string> failed_actions;
++        for (const auto& action : execute_failures(os)) failed_actions.insert(action->mark);
++        return failed_actions;
++    }
++
++    std::vector<Action::Ptr> execute_failures(std::ostream &os)
++    {
++        std::vector<Action::Ptr> failed_actions;
+ 
+         Iter i(size(), reverse_);
+         while (i())
+         {
+-            if (is_halt())
+-                return failed_actions;
+             auto &action = this->at(i.index());
++            if (is_halt()) {
++                failed_actions.push_back(action);
++                continue;
++            }
+             try
+             {
+                 action->execute(os);
+@@ -112,7 +121,7 @@ class ActionList : public std::vector<Action::Ptr>, public DestructorBase
+             catch (const std::exception &e)
+             {
+                 os << "action exception: " << e.what() << '\n';
+-                failed_actions.insert(action->mark);
++                failed_actions.push_back(action);
+             }
+         }
+ 
+@@ -142,6 +151,7 @@ class ActionList : public std::vector<Action::Ptr>, public DestructorBase
+     {
+         enable_destroy_ = state;
+     }
++    bool destruction_enabled() const { return enable_destroy_; }
+ 
+     void halt()
+     {
+@@ -193,12 +203,12 @@ class ActionList : public std::vector<Action::Ptr>, public DestructorBase
+             if (reverse)
+             {
+                 idx = size;
+-                end = -1;
+-                delta = -1;
++                end = static_cast<size_t>(-1);
++                delta = static_cast<size_t>(-1);
+             }
+             else
+             {
+-                idx = -1;
++                idx = static_cast<size_t>(-1);
+                 end = size;
+                 delta = 1;
+             }

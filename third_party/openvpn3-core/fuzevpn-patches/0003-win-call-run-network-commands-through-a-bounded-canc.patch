@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FuzeVPN local changes <fuzevpn-local@invalid>
+Date: Sat, 5 Dec 2026 00:00:00 +0000
+Subject: [PATCH 3/6] win/call: run network commands through a bounded,
+ cancellable executor
+
+Win::call() created the child with inheritable pipe handles, read its
+output without a size limit and waited with INFINITE, and ignored the exit
+code, so a hung or failing netsh made setup hang or report success.
+
+Run the command through RunBoundedProcess() with a 10 s deadline and the
+session's cancellation flag, reject commands containing NUL, record a
+classified diagnostic on failure, and throw win_call_exit (carrying the
+exit code) when the tool fails, unless the cleanup target is already gone.
+
+diff --git a/openvpn/win/call.hpp b/openvpn/win/call.hpp
+index 52eac1ee..dfff3e6e 100644
+--- a/openvpn/win/call.hpp
++++ b/openvpn/win/call.hpp
+@@ -23,13 +23,25 @@
+ #include <openvpn/common/uniqueptr.hpp>
+ #include <openvpn/win/scoped_handle.hpp>
+ #include <openvpn/win/unicode.hpp>
++#include <openvpn/win/bounded_process.hpp>
++#include <openvpn/win/command_context.hpp>
++#include <openvpn/win/network_command_cleanup.hpp>
+ 
+ namespace openvpn::Win {
+ 
+ OPENVPN_EXCEPTION(win_call);
+-
+-inline std::string call(const std::string &cmd)
++class win_call_exit : public win_call {
++public:
++    explicit win_call_exit(DWORD code) : win_call("Windows network command failed with exit code " + std::to_string(code)), code_(code) {}
++    DWORD code() const { return code_; }
++private:
++    DWORD code_;
++};
++
++inline std::string call(const std::string &cmd, bool record_failure = true)
+ {
++    if (cmd.find('\0') != std::string::npos)
++        throw win_call("invalid Windows command");
+     // split command name from args
+     std::string name;
+     std::string args;
+@@ -50,79 +62,25 @@ inline std::string call(const std::string &cmd)
+     unique_ptr_del<wchar_t> syspath(syspath_ptr,
+                                     [](wchar_t *p)
+                                     { ::CoTaskMemFree(p); });
+-    // build command line
+-    const size_t wcmdlen = ::wcslen(syspath.get()) + name.length() + args.length() + 64;
+-    std::unique_ptr<wchar_t[]> wcmd(new wchar_t[wcmdlen]);
+-    const char *spc = "";
+-    if (!args.empty())
+-        spc = " ";
+-    ::_snwprintf(wcmd.get(), wcmdlen, L"\"%s\\%S.exe\"%S%S", syspath.get(), name.c_str(), spc, args.c_str());
+-    wcmd.get()[wcmdlen - 1] = 0;
+-    //::wprintf(L"CMD[%d]: %s\n", (int)::wcslen(wcmd.get()), wcmd.get());
+-
+-    // Set the bInheritHandle flag so pipe handles are inherited.
+-    SECURITY_ATTRIBUTES saAttr;
+-    saAttr.nLength = sizeof(SECURITY_ATTRIBUTES);
+-    saAttr.bInheritHandle = TRUE;
+-    saAttr.lpSecurityDescriptor = nullptr;
+-
+-    // Create a pipe for the child process's STDOUT.
+-    ScopedHANDLE cstdout_r; // child write side
+-    ScopedHANDLE cstdout_w; // parent read side
+-    if (!::CreatePipe(cstdout_r.ref(), cstdout_w.ref(), &saAttr, 0))
+-        throw win_call("cannot create pipe for child stdout");
+-
+-    // Ensure the read handle to the pipe for STDOUT is not inherited.
+-    if (!::SetHandleInformation(cstdout_r(), HANDLE_FLAG_INHERIT, 0))
+-        throw win_call("SetHandleInformation failed for child stdout pipe");
+-
+-    // Set up members of the PROCESS_INFORMATION structure.
+-    PROCESS_INFORMATION piProcInfo;
+-    ::ZeroMemory(&piProcInfo, sizeof(PROCESS_INFORMATION));
+-
+-    // Set up members of the STARTUPINFO structure.
+-    // This structure specifies the STDIN and STDOUT handles for redirection.
+-    STARTUPINFOW siStartInfo;
+-    ::ZeroMemory(&siStartInfo, sizeof(STARTUPINFO));
+-    siStartInfo.cb = sizeof(STARTUPINFO);
+-    siStartInfo.hStdError = cstdout_w();
+-    siStartInfo.hStdOutput = cstdout_w();
+-    siStartInfo.hStdInput = nullptr;
+-    siStartInfo.dwFlags |= STARTF_USESTDHANDLES;
+-
+-    // Create the child process.
+-    if (!::CreateProcessW(nullptr,
+-                          wcmd.get(),   // command line
+-                          nullptr,      // process security attributes
+-                          nullptr,      // primary thread security attributes
+-                          TRUE,         // handles are inherited
+-                          0,            // creation flags
+-                          nullptr,      // use parent's environment
+-                          nullptr,      // use parent's current directory
+-                          &siStartInfo, // STARTUPINFO pointer
+-                          &piProcInfo)) // receives PROCESS_INFORMATION
+-        throw win_call("cannot create process");
+-
+-    // wrap handles to child process and its primary thread.
+-    ScopedHANDLE process_hand(piProcInfo.hProcess);
+-    ScopedHANDLE thread_hand(piProcInfo.hThread);
+-
+-    // close child's end of stdout/stderr pipe
+-    cstdout_w.close();
+-
+-    // read child's stdout
+-    const size_t outbuf_size = 512;
+-    std::unique_ptr<char[]> outbuf(new char[outbuf_size]);
+-    std::string out;
+-    while (true)
+-    {
+-        DWORD dwRead;
+-        if (!::ReadFile(cstdout_r(), outbuf.get(), outbuf_size, &dwRead, nullptr))
+-            break;
+-        if (dwRead == 0)
+-            break;
+-        out += std::string(outbuf.get(), 0, dwRead);
++    UTF16 wide_name(Win::utf16(name + ".exe"));
++    UTF16 wide_args(Win::utf16(args));
++    const std::wstring executable = std::wstring(syspath.get()) + L"\\" + wide_name.get();
++    ProcessResult result;
++    const auto deadline = CommandDeadline(GetTickCount64(), 10000);
++    try {
++        result = RunBoundedProcess(executable, wide_args.get(),
++            deadline, CommandCancelled);
++    } catch (...) {
++        const DWORD code = GetTickCount64() >= deadline ? ERROR_TIMEOUT
++            : CommandCancelled() ? ERROR_OPERATION_ABORTED : ERROR_GEN_FAILURE;
++        RecordNetworkCommandFailure(ClassifyNetworkCommand(cmd), code, record_failure);
++        throw;
++    }
++    if (result.exit_code != ERROR_SUCCESS && !NetworkCleanupAlreadyComplete(cmd)) {
++        RecordNetworkCommandFailure(ClassifyNetworkCommand(cmd), result.exit_code, record_failure);
++        throw win_call_exit(result.exit_code);
+     }
++    std::string out = std::move(result.output);
+ 
+     // decode output using console codepage, convert to utf16
+     // console codepage, used to decode output
+@@ -132,10 +90,6 @@ inline std::string call(const std::string &cmd)
+     UTF8 utf8output(Win::utf8(utf16output.get()));
+     out.assign(utf8output.get());
+ 
+-    // wait for child to exit
+-    if (::WaitForSingleObject(process_hand(), INFINITE) == WAIT_FAILED)
+-        throw win_call("WaitForSingleObject failed on child process handle");
+-
+     return out;
+ }
+ } // namespace openvpn::Win

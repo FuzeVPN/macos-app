@@ -1,0 +1,46 @@
+name: fuzevpn_macos
+description: FuzeVPN macOS client
+publish_to: none
+version: 1.4.7+1
+
+environment:
+  sdk: '>=3.13.7 <3.14.0'
+  flutter: '>=3.47.8 <3.48.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  intl: 0.20.3
+  crypto: 3.0.7
+  tray_manager: 0.5.3
+  url_launcher: 6.3.2
+
+# Local fixes for Windows initialization and actual Shell error reporting.
+# This is the same pinned package, with its original license retained.
+dependency_overrides:
+  tray_manager:
+    path: third_party/tray_manager
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: 5.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/branding/fuzevpn-emblem-512.png
+    - assets/fonts/Archivo-OFL.txt
+    # One PNG per two-letter country code and nothing else: every file of this
+    # directory ships in the application (test/country_flag_test.dart).
+    # Provenance and licence: third_party/flags/NOTICE.md.
+    - assets/flags/
+    # macOS menu bar template images, loaded through the asset bundle by the
+    # tray plugin (lib/core/tray_controller.dart).
+    - assets/branding/tray/
+  fonts:
+    - family: Archivo
+      fonts:
+        - asset: assets/fonts/Archivo-Variable.ttf

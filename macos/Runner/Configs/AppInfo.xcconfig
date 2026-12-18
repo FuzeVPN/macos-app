@@ -1,0 +1,24 @@
+// Application-level settings for the Runner target.
+#include "../../Configs/Common.xcconfig"
+
+// The application's name, also the title of the Flutter window.
+PRODUCT_NAME = FuzeVPN
+
+PRODUCT_BUNDLE_IDENTIFIER = $(FUZE_BUNDLE_ID)
+
+PRODUCT_COPYRIGHT = Copyright © 2026 FuzeVPN. All rights reserved.
+
+// Development builds (unsigned or ad hoc) use the entitlements without the
+// restricted Network Extension capabilities so they can at least launch;
+// signed builds use the full set. Apple Development profiles grant the
+// plain packet-tunnel-provider value; only Developer ID profiles grant the
+// -systemextension value, so each signing mode has its own file.
+FUZE_APP_ENTITLEMENTS_unsigned = Runner/Unsigned.entitlements
+FUZE_APP_ENTITLEMENTS_development = Runner/Development.entitlements
+FUZE_APP_ENTITLEMENTS_signed_Debug = Runner/DebugProfile.entitlements
+FUZE_APP_ENTITLEMENTS_signed_Profile = Runner/DebugProfile.entitlements
+FUZE_APP_ENTITLEMENTS_signed_Release = Runner/Release.entitlements
+FUZE_APP_ENTITLEMENTS_signed = $(FUZE_APP_ENTITLEMENTS_signed_$(CONFIGURATION))
+FUZE_APP_ENTITLEMENTS = $(FUZE_APP_ENTITLEMENTS_$(FUZE_SIGNING))
+
+INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.utilities

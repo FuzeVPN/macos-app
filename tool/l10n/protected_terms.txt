@@ -1,0 +1,13 @@
+AmneziaWG
+FuzeVPN
+OpenVPN
+WireGuard
+Windows
+macOS
+Mac
+DNS
+IPv4
+IPv6
+TCP
+UDP
+Wi-Fi
