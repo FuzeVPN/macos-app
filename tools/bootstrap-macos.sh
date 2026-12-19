@@ -333,6 +333,7 @@ class Context(object):
             try:
                 self.extract_group(members, staging)
                 rebuilt = tree_digest(staging)
+                rebuilt_lines = set(tree_lines(staging))
             except (OSError, ValueError, subprocess.CalledProcessError) as error:
                 warn("the listed archives of %s could not be extracted for comparison (%s); "
                      "the tree stays unpinned." % (destination, error))
@@ -343,6 +344,15 @@ class Context(object):
             warn("the listed archives of %s do not reproduce the tree installed by the Flutter tool "
                  "(tree digest %s, archives give %s); it stays unpinned. Correct its entries in "
                  "flutter_artifacts (docs/development.md)." % (destination, current, rebuilt))
+            # The entries ("<sha256 or symlink:target>  <path>") on one side
+            # only, to show what the archive list misses or adds.
+            installed_lines = set(tree_lines(target))
+            for label, lines in (("only in the Flutter tree", installed_lines - rebuilt_lines),
+                                 ("only in the archives", rebuilt_lines - installed_lines)):
+                for line in sorted(lines, key=lambda item: item.split("  ", 1)[-1])[:40]:
+                    warn("  %s %s: %s" % (destination, label, line))
+                if len(lines) > 40:
+                    warn("  %s %s: %d more" % (destination, label, len(lines) - 40))
             return
         self.recorded_trees[destination] = current
 
