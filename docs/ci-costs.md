@@ -1,6 +1,7 @@
 # Cost of continuous integration
 
-While the repository is private, GitHub bills the minutes its workflows use.
+While the repository is private, GitHub bills the minutes its workflows use
+to its owner, the FuzeVPN organization.
 This guide covers:
 
 - the prices;
@@ -22,8 +23,12 @@ pages, as of December 2026:
 | macOS 3- or 4-core (`macos-15`, `macos-15-intel`) | $0.062 |
 
 - Each job is rounded up to the whole minute.
-- For private repositories, a personal account includes $12 of Actions usage
-  per month on GitHub Free and $18 on GitHub Pro. On Free, $12 is about 190
+- GitHub charges the repository owner, not the person who starts a run.
+  Since 19 December 2026 the owner is the FuzeVPN organization, on GitHub
+  Free; before that, the repository belonged to a personal account.
+- For private repositories, GitHub Free includes $12 of Actions usage per
+  month, for an organization as for a personal account. GitHub Team includes
+  $18, as does GitHub Pro for a personal account. On Free, $12 is about 190
   macOS minutes.
 - Dependabot's own update jobs do not count against that allowance. The
   checks that its pull requests trigger do count.
@@ -120,9 +125,10 @@ one, which is still billed for the minutes it used.
 ## The first month
 
 The first evening of CI, 18 and 19 December 2026, used the whole Free
-allowance. The runs come to $12.62 at list price, of which about $12.10 is
-jobs that actually ran and counted. At that time `ci.yml` ran every job on
-every push to any branch.
+allowance of the personal account that owned the repository then. The
+organization's allowance is separate. The runs come to $12.62 at list price,
+of which about $12.10 is jobs that actually ran and counted. At that time
+`ci.yml` ran every job on every push to any branch.
 
 | Cause | Runs | Cost |
 | --- | --- | --- |
@@ -183,17 +189,19 @@ Compared with the first month:
    updates.** Dependabot rebuilds its pull request when `main` changes one of
    them, and each new version runs the macOS checks again.
 3. **Set an Actions budget if you add a payment method.**
-   - Open <https://github.com/settings/billing>, then **Budgets and alerts**
-     and **New budget**.
+   - Open the organization's billing settings
+     (<https://github.com/organizations/FuzeVPN/settings/billing>), then
+     **Budgets and alerts** and **New budget**.
    - Select **Stop usage when budget limit is reached**, so that GitHub stops
      jobs at that amount instead of billing more.
    - The included-usage alerts send an email at 90% and 100% of the allowance
      ([budgets](https://docs.github.com/en/billing/how-tos/set-up-budgets)).
-4. **Make the repository public** to remove the cost of standard runners. That
-   is a decision for the repository owner. Check first that nothing private
-   is in the history; the signing files are excluded by `.gitignore`. Every
-   job, the Intel engine included, then runs on every push to `main`, every
-   pull request and every version tag, at no charge.
+4. **Make the repository public** to remove the cost of standard runners, as the
+   FuzeVPN Windows repository already is. That is a decision for the
+   organization. Check first that nothing private is in the history; the
+   signing files are excluded by `.gitignore`. Every job, the Intel engine
+   included, then runs on every push to `main`, every pull request and every
+   version tag, at no charge.
 
 ## What is cached
 
