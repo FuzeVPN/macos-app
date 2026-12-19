@@ -161,15 +161,19 @@ jobs:
           done
           (cd "$directory" && shasum -a 256 -c SHA256SUMS)
 
-      - name: Keep the release package
+      # Only the notarization logs: anyone signed in to GitHub can download
+      # the artifacts of a public repository, so the DMG goes to the draft
+      # release alone, which stays private until it is published. The logs
+      # are fetched on a best-effort basis (tools/notarize-macos.sh): a missing
+      # one must not hold back the release, and those of a rejected
+      # submission are kept too.
+      - name: Keep the notarization logs
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzevpn-macos-${{ env.FUZE_VERSION }}
-          path: |
-            dist/macos/${{ env.FUZE_VERSION }}/*.dmg
-            dist/macos/${{ env.FUZE_VERSION }}/SHA256SUMS
-            build/notarization/*.json
-          if-no-files-found: error
+          name: notarization-${{ env.FUZE_VERSION }}
+          path: build/notarization/*.json
+          if-no-files-found: warn
           retention-days: 30
 
       - name: Attach to a draft GitHub release

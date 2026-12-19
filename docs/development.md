@@ -237,6 +237,10 @@ The plain `go test` uses the unpatched Xray-core module; the engine that is
 linked, and its Xray contract tests, need the patched copy that
 `tools/build-engine.sh` stages and verifies.
 
+Without a Mac, the Flutter checks above, the `CGO_ENABLED=0` `go vet` loop for
+both darwin architectures and `python3 tools/xcode/generate_project.py --check`
+run on any host; the CI of a pull request runs the rest.
+
 Swift unit tests (`macos/RunnerTests`, hosted in the application; they cover
 the wire format of `macos/Shared/TunnelIPC.swift`):
 
@@ -256,10 +260,9 @@ stapling.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs without any secret. While the repository is
-private, a push to `main` runs only the Linux job. The macOS jobs run on pull
-requests, version tags and manual runs. The Intel engine job (`macos-15-intel`)
-runs only on version tags and on manual runs that ask for it
+`.github/workflows/ci.yml` runs without any secret. Every job, the Intel
+engine included, runs on each push to `main`, each pull request, each version
+tag and each manual run; changes to the documentation alone are skipped
 ([when each job runs](ci-costs.md#when-each-job-runs)):
 
 | Job | Runner | Checks |
@@ -267,11 +270,11 @@ runs only on version tags and on manual runs that ask for it
 | Build scripts, pins and Xcode project | `ubuntu-latest` | `bash -n` of every script, the pins JSON, `generate_project.py --check` |
 | Flutter, analysis and translations | `macos-15` | pinned Flutter, `flutter analyze`, catalog check, reviewed-translation import check (PowerShell 7), Flutter tests |
 | Go engine | `macos-15` (arm64), `macos-15-intel` (amd64) | pinned Go, `go mod verify`, `go vet`, `go test -race`, `go vet` without cgo for both darwin architectures, `tools/build-engine.sh --test-only` (patched Xray-core) |
-| Unsigned universal application and Swift tests | `macos-15` | pinned Xcode, native engines, native dependency lock test, `tools/build-macos.sh --unsigned`, RunnerTests, unsigned DMG artifact |
+| Unsigned universal application and Swift tests | `macos-15` | pinned Xcode, native engines, native dependency lock test, `tools/build-macos.sh --unsigned`, RunnerTests, unsigned DMG artifact (not for pull requests from forks) |
 
-While the repository is private, GitHub bills these minutes. See
-[CI costs](ci-costs.md) for what a run costs and how to run the macOS checks
-by hand.
+Standard GitHub-hosted runners are free for a public repository.
+[CI costs](ci-costs.md) explains how to run the checks by hand and what would
+change if the repository became private again.
 
 `.github/workflows/codeql.yml` analyses the workflows and the first-party C
 code. Every action is pinned to a full commit SHA with its version in a

@@ -42,19 +42,30 @@ Never commit certificates, keys, profiles or `Signing.local.xcconfig`;
 ## Prepare the checkout
 
 Release only from a clean checkout of the commit to publish. Push that commit
-to `main`, then run the full macOS checks on it and wait for them to pass.
-While the repository is private, they do not run on every push, and the
-release workflow does not wait for them
-([CI costs](ci-costs.md#running-the-macos-checks-by-hand)):
+to `main` and wait for its Source checks to pass: the push runs every job, the
+Intel engine included, and the release workflow does not wait for them.
 
 ```sh
 git push origin main
+sleep 5
+run_id="$(gh run list --workflow ci.yml --event push --branch main \
+  --commit "$(git rev-parse HEAD)" --limit 1 --json databaseId --jq '.[0].databaseId')"
+test -n "$run_id" || { echo "No Source checks run for this commit: start one by hand." >&2; false; }
+gh run watch "$run_id" --exit-status
+```
+
+If the push changes only documentation, it starts no run: start one
+by hand on `main` and check that it ran on this commit
+([running the checks by hand](ci-costs.md#running-the-checks-by-hand)). Do the
+same if the repository is private again, where a push to `main` skips the
+macOS jobs, and add `-f intel_engine=true`:
+
+```sh
 gh workflow run ci.yml --ref main -f intel_engine=true
 sleep 5
 run_id="$(gh run list --workflow ci.yml --event workflow_dispatch --branch main \
   --limit 1 --json databaseId --jq '.[0].databaseId')"
 gh run watch "$run_id" --exit-status
-# The manual run checks the tip of main on GitHub: make sure it is this commit.
 test "$(gh run view "$run_id" --json headSha --jq .headSha)" = "$(git rev-parse HEAD)"
 ```
 
@@ -209,9 +220,11 @@ and:
 3. imports the certificate into a temporary keychain, installs both profiles
    and writes `Signing.local.xcconfig`;
 4. runs `tools/build-macos.sh --signed` and `tools/notarize-macos.sh`;
-5. validates the stapled DMG and the checksums, keeps the DMG, `SHA256SUMS`
-   and notarization logs as a workflow artifact, and attaches the DMG and
-   `SHA256SUMS` to a **draft** GitHub release;
+5. validates the stapled DMG and the checksums, keeps the notarization logs
+   as a workflow artifact, and attaches the DMG and `SHA256SUMS` to a
+   **draft** GitHub release. The DMG is not kept as a workflow artifact:
+   anyone signed in to GitHub can download the artifacts of a public
+   repository, and the draft stays private until it is published;
 6. always deletes the keychain, the profiles, the API key and the signing
    configuration.
 

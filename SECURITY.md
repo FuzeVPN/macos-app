@@ -23,6 +23,10 @@ reproduction.
 
 ## Supported versions
 
+No macOS version has been released yet. Until then, report problems found in
+the current `main` branch and give the commit SHA instead of the app version.
+Once the first version is published:
+
 | Version | Supported |
 | --- | --- |
 | 1.4.x (latest 1.4 release) | Yes |

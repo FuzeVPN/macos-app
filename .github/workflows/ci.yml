@@ -7,11 +7,11 @@ name: Source checks
 # activate the system extension, so tunnels are tested on a signed build
 # (docs/releasing.md).
 #
-# Cost (docs/ci-costs.md): while the repository is private, GitHub bills the
-# macOS minutes. A push to main then runs only the Linux job; the macOS jobs
-# run on pull requests, version tags and manual runs, and the Intel engine job
-# only on tags or when a manual run asks for it. In a public repository,
-# where standard runners are free, every job runs on every event.
+# Cost (docs/ci-costs.md): in a public repository, where standard runners
+# are free, every job runs on every event. In a private repository GitHub
+# bills the macOS minutes, so a push to main runs only the Linux job, the
+# macOS jobs run on pull requests, version tags and manual runs, and the Intel
+# engine job only on tags or when a manual run asks for it.
 on:
   push:
     branches: [main]
@@ -41,7 +41,7 @@ permissions:
 
 # A newer run of the same event on the same ref cancels the older one. The
 # event is part of the group so that a push to main, which skips the macOS
-# jobs while the repository is private, never cancels a manual run.
+# jobs in a private repository, never cancels a manual run.
 concurrency:
   group: source-checks-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -279,7 +279,11 @@ jobs:
             -derivedDataPath build/macos/tests -parallel-testing-enabled NO \
             ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO
 
+      # Not for pull requests from forks: anyone signed in to GitHub can
+      # download the artifacts of a public repository, and a DMG built from
+      # an outside branch must not look like one of this repository's builds.
       - name: Keep the unsigned package
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzevpn-macos-unsigned

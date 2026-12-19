@@ -2,6 +2,12 @@
 
 [Français](README.fr.md) · [Releases](https://github.com/FuzeVPN/macos-app/releases) · [Website](https://fuzevpn.com)
 
+> **Not released yet.** No macOS version has been published. The port builds
+> and passes its checks on CI, but it has not yet been tried on a Mac: the
+> interface, the network extension and the tunnels are untested
+> ([porting status](docs/porting-status.md)). The installation steps below
+> apply from the first release.
+
 FuzeVPN is a VPN client for macOS 13 Ventura and later, built as one universal
 application for Apple silicon and Intel Macs. It supports WireGuard,
 AmneziaWG, OpenVPN and Stealth mode, with an interface in 70 languages.
@@ -89,7 +95,7 @@ Extension and System Extension entitlements. See [development](docs/development.
 | [Architecture](docs/architecture.md) | Flutter interface, network extension, engines, storage and channels |
 | [Network protection](docs/network-protection.md) | Kill switch, split tunnelling, limitations and recovery |
 | [Development](docs/development.md) | Prerequisites, bootstrap, builds, tests and CI |
-| [CI costs](docs/ci-costs.md) | Actions prices, cost of a run, the first month and how to spend less |
+| [CI costs](docs/ci-costs.md) | Which CI jobs run when, the limits that apply and the cost of a private repository |
 | [Distribution](docs/distribution.md) | DMG contents, Gatekeeper, extension approval, updates and removal |
 | [Signed releases](docs/releasing.md) | Developer ID signing, notarization, stapling and publication |
 | [Diagnostics](docs/diagnostics.md) | Local traces, exported reports and system logs |

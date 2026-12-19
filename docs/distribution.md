@@ -1,8 +1,9 @@
 # Distribution
 
 FuzeVPN for macOS is distributed as one universal DMG per version on the
-[GitHub releases page](https://github.com/FuzeVPN/macos-app/releases). There
-is no portable copy and no in-app updater in this release line.
+[GitHub releases page](https://github.com/FuzeVPN/macos-app/releases); no
+version has been published there yet. There is no portable copy and no in-app
+updater in this release line.
 
 ## Release contents
 
