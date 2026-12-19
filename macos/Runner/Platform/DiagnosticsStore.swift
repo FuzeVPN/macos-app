@@ -13,14 +13,6 @@ import Darwin
 import Foundation
 import Security
 
-/// flock(2). The bare name also denotes the C `struct flock` of fcntl locks,
-/// whose initializer Swift picks for `flock(fd, operation)`: the function
-/// type of the local reference selects the function.
-private func posixFlock(_ descriptor: Int32, _ operation: Int32) -> Int32 {
-    let call: (Int32, Int32) -> Int32 = Darwin.flock
-    return call(descriptor, operation)
-}
-
 enum DiagnosticsLimits {
     static let maximumReportBytes = 2 * 1024 * 1024
     static let maximumQueueBytes = 20 * 1024 * 1024
@@ -755,25 +747,27 @@ final class DiagnosticsQueueLock {
         case .opened(let value): directoryDescriptor = value
         }
         defer { close(directoryDescriptor) }
-        let file = openat(directoryDescriptor, DiagnosticsFileStore.lockFile,
-                          O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        if file < 0 { return DiagnosticsFileStore.osError(errno) }
+        // O_EXLOCK takes the flock(2) lock of the file as part of open, and
+        // O_NONBLOCK makes open fail with EAGAIN while another process holds
+        // it (the flock function is not visible to Swift beside the C
+        // struct flock). Closing the descriptor releases the lock.
         // 5 s, polled every 50 ms.
         for attempt in 0...100 {
-            if posixFlock(file, LOCK_EX | LOCK_NB) == 0 {
+            let file = openat(directoryDescriptor, DiagnosticsFileStore.lockFile,
+                              O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK, 0o600)
+            if file >= 0 {
                 descriptor = file
                 return nil
             }
-            if errno != EAGAIN && errno != EINTR { break }
+            let error = errno
+            if error != EAGAIN && error != EINTR { return DiagnosticsFileStore.osError(error) }
             if attempt < 100 { usleep(50_000) }
         }
-        close(file)
         return "storage_io_error"
     }
 
     deinit {
         if descriptor >= 0 {
-            _ = posixFlock(descriptor, LOCK_UN)
             close(descriptor)
         }
     }
