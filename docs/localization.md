@@ -17,7 +17,8 @@ flutter test --no-pub test/catalog_integrity_test.dart test/localization_test.da
 The `--check` command is read-only and fails if a catalog is incomplete, has an
 unknown key, an empty translation, invalid Unicode, different placeholders, or
 if the committed generated file is stale. Do not hand-edit
-`lib/l10n/generated_catalogs.dart`. CI runs the check on every push.
+`lib/l10n/generated_catalogs.dart`. The Flutter job of the CI runs the check
+([when it runs](ci-costs.md#when-each-job-runs)).
 
 Preserve tokens such as `{version}` exactly. Use wording appropriate to the
 actual action and state. Check long translations at narrow window sizes and

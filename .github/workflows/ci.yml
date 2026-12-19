@@ -6,16 +6,44 @@ name: Source checks
 # is signed or notarized here and no secret is used: an unsigned build cannot
 # activate the system extension, so tunnels are tested on a signed build
 # (docs/releasing.md).
+#
+# Cost (docs/ci-costs.md): while the repository is private, GitHub bills the
+# macOS minutes. A push to main then runs only the Linux job; the macOS jobs
+# run on pull requests, version tags and manual runs, and the Intel engine job
+# only on tags or when a manual run asks for it. In a public repository,
+# where standard runners are free, every job runs on every event.
 on:
   push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore:
+      - 'docs/**'
+      - README.md
+      - README.fr.md
+      - CONTRIBUTING.md
+      - SECURITY.md
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - README.md
+      - README.fr.md
+      - CONTRIBUTING.md
+      - SECURITY.md
   workflow_dispatch:
+    inputs:
+      intel_engine:
+        description: Also test the Go engine on Intel (macos-15-intel)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# A newer run of the same event on the same ref cancels the older one. The
+# event is part of the group so that a push to main, which skips the macOS
+# jobs while the repository is private, never cancels a manual run.
 concurrency:
-  group: source-checks-${{ github.workflow }}-${{ github.ref }}
+  group: source-checks-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -54,6 +82,7 @@ jobs:
 
   flutter:
     name: Flutter, analysis and translations
+    if: ${{ !github.event.repository.private || github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v') }}
     runs-on: macos-15
     timeout-minutes: 40
     steps:
@@ -109,16 +138,17 @@ jobs:
 
   engine:
     name: Go engine (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
+    if: ${{ !github.event.repository.private || github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ${{ matrix.arch == 'amd64' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-          - arch: amd64
-            runner: macos-15-intel
+        # amd64 (macos-15-intel) mostly repeats what other jobs check: the
+        # application job builds the engine for x86_64 and the arm64 job vets
+        # both architectures. In a private repository it runs for version
+        # tags and manual runs that ask for it.
+        arch: ${{ fromJSON((!github.event.repository.private || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.intel_engine) && '["arm64", "amd64"]' || '["arm64"]') }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -174,6 +204,7 @@ jobs:
 
   application:
     name: Unsigned universal application and Swift tests
+    if: ${{ !github.event.repository.private || github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v') }}
     runs-on: macos-15
     timeout-minutes: 120
     steps:

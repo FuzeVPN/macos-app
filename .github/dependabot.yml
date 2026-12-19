@@ -7,6 +7,9 @@
 # - A cooldown leaves new releases out for a week, so a compromised or
 #   withdrawn release is usually caught upstream before it is proposed here.
 #   Security updates are not delayed by the cooldown.
+# - Action updates are proposed monthly: each version of their pull request
+#   runs the macOS checks, which are billed while the repository is private
+#   (docs/ci-costs.md).
 # - Dart packages are pinned to exact versions that test/dependency_lock_test.dart
 #   checks and tray_manager is a local fork: only security updates are opened
 #   (open-pull-requests-limit: 0 turns routine version updates off), and every
@@ -24,8 +27,7 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
       time: '06:00'
       timezone: Europe/Paris
     cooldown:

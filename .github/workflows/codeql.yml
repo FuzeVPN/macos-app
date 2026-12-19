@@ -4,8 +4,20 @@ name: CodeQL
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - README.md
+      - README.fr.md
+      - CONTRIBUTING.md
+      - SECURITY.md
   pull_request:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - README.md
+      - README.fr.md
+      - CONTRIBUTING.md
+      - SECURITY.md
   schedule:
     - cron: '27 4 * * 1'
   workflow_dispatch:

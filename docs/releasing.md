@@ -41,7 +41,24 @@ Never commit certificates, keys, profiles or `Signing.local.xcconfig`;
 
 ## Prepare the checkout
 
-Release only from a clean checkout of the commit to publish:
+Release only from a clean checkout of the commit to publish. Push that commit
+to `main`, then run the full macOS checks on it and wait for them to pass.
+While the repository is private, they do not run on every push, and the
+release workflow does not wait for them
+([CI costs](ci-costs.md#running-the-macos-checks-by-hand)):
+
+```sh
+git push origin main
+gh workflow run ci.yml --ref main -f intel_engine=true
+sleep 5
+run_id="$(gh run list --workflow ci.yml --event workflow_dispatch --branch main \
+  --limit 1 --json databaseId --jq '.[0].databaseId')"
+gh run watch "$run_id" --exit-status
+# The manual run checks the tip of main on GitHub: make sure it is this commit.
+test "$(gh run view "$run_id" --json headSha --jq .headSha)" = "$(git rev-parse HEAD)"
+```
+
+Then tag it:
 
 ```sh
 git status --porcelain            # must be empty
