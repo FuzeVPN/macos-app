@@ -67,15 +67,12 @@ confirm.
      of the `CN=FuzeVPN macOS` certificate request.
 
    Also confirm the WireGuard MTU (1420 is assumed).
-5. **Release.** First pin the darwin Flutter artifacts
-   ([development guide](development.md#darwin-flutter-artifacts-not-pinned-yet)):
-   the release workflow refuses unpinned archives. On the CI, the archive
-   hashes are recorded, but the `artifacts/engine/darwin-x64*` trees that
-   `flutter precache --macos` installs differ from what their listed archives
-   produce, so those `flutter_artifacts` entries need correcting before their
-   tree digests can be pinned; the Intel values need a run on an Intel Mac.
-   Then sign with Developer ID, notarize, staple, and install from the DMG on
-   a clean Mac.
+5. **Release.** The darwin Flutter artifacts are pinned for both
+   architectures
+   ([development guide](development.md#darwin-flutter-artifacts)). The
+   Intel values have not run on an Intel Mac yet; the first bootstrap there
+   checks them. Then sign with Developer ID, notarize, staple, and install
+   from the DMG on a clean Mac.
 
 ## Decisions that depend on the FuzeVPN API
 

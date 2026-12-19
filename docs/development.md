@@ -48,26 +48,40 @@ Options: `--offline` (reuse `.toolchain/` only), `--flutter-only`,
 `--skip-flutter`, `--no-pub-get`, `--skip-xcode-check`. Every helper script
 sources `tools/lib/common.sh` and reads the pins with `fuze_pin`.
 
-### Darwin Flutter artifacts not pinned yet
+### Darwin Flutter artifacts
 
 The Flutter archives that do not depend on the host (patched SDK, engine
 packages, Material fonts, Gradle wrapper) are pinned with the digests of the
 Windows client. The darwin archives (Dart SDK, `darwin-x64*` engine
-artifacts, font subsetting) and their tree digests are still `null` in
-`tools/dependency-pins.json`: they must be measured on a Mac. Until then the
-bootstrap refuses them unless it runs with `--allow-unpinned-flutter-artifacts`
-(or `FUZE_ALLOW_UNPINNED_FLUTTER_ARTIFACTS=1`). With that option it downloads
-them over HTTPS from the pinned engine revision, as the Flutter tool itself
-would, and writes the measured hashes and tree digests to
-`build/flutter-artifact-pins.darwin-<arch>.json`. A cache tree that
-`flutter precache --macos` installed is never replaced in that mode: the
-listed archives are extracted beside it, and its digest is recorded only when
-they reproduce it exactly. Otherwise the bootstrap warns, keeps the Flutter
-tool's tree and leaves the digest unrecorded; correct the archive entries of
-that destination in `flutter_artifacts` before pinning it.
+artifacts, font subsetting) and the tree digests of their `bin/cache`
+destinations are pinned per host in `tools/dependency-pins.json`:
+`darwin-arm64` for Apple silicon, `darwin-x64` for Intel.
 
-To record them, on a trusted Mac of each architecture (Apple silicon gives
-`darwin-arm64`, Intel `darwin-x64`):
+The bootstrap rebuilds a destination the way the Flutter tool's
+`ArtifactUpdater` does. It extracts the archives in the order of
+`flutter_artifacts`, and before each one it deletes the entry named after the
+last segment of the archive URL, without its extension. That is why the
+`darwin-x64*` trees hold no `gen_snapshot`: `gen_snapshot.zip` removes the
+binary that `artifacts.zip` installed just before it. The files the tool
+deletes after extraction (`remove_basenames`) go as well.
+
+How the current values were obtained:
+
+- `darwin-arm64`: measured on the macOS CI after `flutter precache --macos`,
+  then reproduced from the archives by the bootstrap. A second download on
+  another network gave the same archive hashes.
+- `darwin-x64`: eight archives are the ones Apple silicon uses, with the same
+  hashes. The Intel Dart SDK, `artifacts.zip` and `font-subset.zip` were
+  downloaded over HTTPS from the pinned engine revision, and their trees were
+  computed with the bootstrap's own extraction. No Intel Mac has run the
+  bootstrap with these values yet. The first one checks them: it stops if the
+  archives do not produce the pinned trees.
+
+#### After a Flutter upgrade
+
+A new engine revision changes every darwin archive. Set their hashes and the
+darwin tree digests to `null`, then record them on a trusted Mac of each
+architecture:
 
 ```sh
 rm -rf .toolchain/flutter/bin/cache .toolchain/downloads
@@ -76,10 +90,22 @@ tools/bootstrap-macos.sh --merge-recorded-flutter-pins
 git diff tools/dependency-pins.json
 ```
 
-Compare the archive hashes with a second download made on another network
-before committing them. CI uploads the values it measured as the
-`flutter-artifact-pins-*` artifact, which helps that comparison. The release
-workflow never accepts unpinned archives.
+With `--allow-unpinned-flutter-artifacts` (or
+`FUZE_ALLOW_UNPINNED_FLUTTER_ARTIFACTS=1`), the bootstrap downloads unpinned
+archives over HTTPS from the pinned engine revision, as the Flutter tool
+itself would. It writes the measured hashes and tree digests to
+`build/flutter-artifact-pins.darwin-<arch>.json`.
+
+That mode never replaces a cache tree that `flutter precache --macos`
+installed. The listed archives are extracted beside it, and its digest is
+recorded only when they reproduce it exactly. Otherwise the bootstrap warns,
+lists the entries found on one side only, keeps the Flutter tool's tree and
+leaves the digest unrecorded. Correct the archive entries of that destination
+in `flutter_artifacts` before pinning it.
+
+Before committing the archive hashes, compare them with a second download
+made on another network. The CI and the release workflow run the bootstrap
+without that option, so they refuse unpinned archives.
 
 ## Build
 

@@ -246,6 +246,25 @@ class Context(object):
             self.recorded_hashes[name] = actual
         return path
 
+    @staticmethod
+    def remove_url_stem(artifact, staging):
+        # Before it extracts an archive, the Flutter tool's ArtifactUpdater
+        # deletes <destination>/<last URL segment without its extension>,
+        # whatever that entry is. darwin-x64*/gen_snapshot.zip therefore
+        # removes the gen_snapshot binary that artifacts.zip installed just
+        # before it; the tree would not match the Flutter cache otherwise.
+        segment = artifact["url"].split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+        stem = os.path.splitext(segment)[0]
+        if not valid_relative(stem) or "/" in stem:
+            die("cannot derive the replaced entry from the URL of " + artifact["name"])
+        path = os.path.join(staging, stem)
+        if os.path.islink(path) or os.path.isfile(path):
+            os.remove(path)
+        elif os.path.isdir(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            die("unsupported file type in an artifact tree: " + path)
+
     def extract_group(self, artifacts, staging):
         # Extracts the verified archives of one destination, in the Flutter
         # tool's order, into a new directory, then removes the files the tool
@@ -290,10 +309,12 @@ class Context(object):
                     finally:
                         remove_tree(unpack)
                 else:
+                    self.remove_url_stem(artifact, staging)
                     subprocess.check_call(["/usr/bin/unzip", "-o", "-q", archive, "-d", staging])
             elif kind == "tgz":
                 if prefix:
                     die("a prefix is not supported for the tgz artifact " + artifact["name"])
+                self.remove_url_stem(artifact, staging)
                 subprocess.check_call(["/usr/bin/tar", "-x", "-z", "-f", archive, "-C", staging])
             else:
                 die("unsupported artifact format for %s: %s" % (artifact["name"], kind))

@@ -50,7 +50,7 @@ git tag -a "v$version" -m "FuzeVPN for macOS $version"
 ```
 
 Every darwin Flutter artifact must be pinned in `tools/dependency-pins.json`
-(see [development](development.md#darwin-flutter-artifacts-not-pinned-yet)):
+(see [development](development.md#darwin-flutter-artifacts)):
 the release bootstrap runs without `--allow-unpinned-flutter-artifacts` and
 fails otherwise.
 

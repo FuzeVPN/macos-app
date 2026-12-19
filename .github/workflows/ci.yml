@@ -81,22 +81,11 @@ jobs:
             echo 'Flutter upstream revision does not match the pinned SDK.' >&2
             exit 1
           fi
-          # Verified Dart SDK, precache and pinned cache trees. Darwin
-          # archives without a recorded hash are measured and reported
-          # (docs/development.md); releases never accept them.
-          bash tools/bootstrap-macos.sh --flutter-only --skip-xcode-check --no-pub-get \
-            --allow-unpinned-flutter-artifacts
+          # Verified Dart SDK, precache and pinned cache trees. Unpinned
+          # darwin archives are refused (docs/development.md).
+          bash tools/bootstrap-macos.sh --flutter-only --skip-xcode-check --no-pub-get
           echo "$sdk/bin" >> "$GITHUB_PATH"
           echo "PUB_CACHE=$GITHUB_WORKSPACE/.toolchain/pub-cache" >> "$GITHUB_ENV"
-
-      - name: Keep measured Flutter artifact hashes
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: flutter-artifact-pins-${{ runner.arch }}
-          path: build/flutter-artifact-pins.*.json
-          if-no-files-found: ignore
-          retention-days: 14
 
       - name: Resolve locked dependencies
         run: flutter pub get --enforce-lockfile
@@ -213,7 +202,7 @@ jobs:
           mkdir -p "$(dirname "$sdk")"
           git clone --depth 1 --branch 3.47.9 https://github.com/flutter/flutter.git "$sdk"
           test "$(git -C "$sdk" rev-parse HEAD)" = 'c197ca5199e9ee5661e865596c9c07294dfab51c'
-          bash tools/bootstrap-macos.sh --exact-xcode --allow-unpinned-flutter-artifacts
+          bash tools/bootstrap-macos.sh --exact-xcode
           cat .toolchain/env.sh
           version="$(python3 -I -c 'import json;print(json.load(open("tools/dependency-pins.json"))["go"]["version"])')"
           echo "$sdk/bin" >> "$GITHUB_PATH"
