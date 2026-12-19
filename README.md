@@ -89,6 +89,7 @@ Extension and System Extension entitlements. See [development](docs/development.
 | [Architecture](docs/architecture.md) | Flutter interface, network extension, engines, storage and channels |
 | [Network protection](docs/network-protection.md) | Kill switch, split tunnelling, limitations and recovery |
 | [Development](docs/development.md) | Prerequisites, bootstrap, builds, tests and CI |
+| [CI costs](docs/ci-costs.md) | Actions prices, cost of a run, the first month and how to spend less |
 | [Distribution](docs/distribution.md) | DMG contents, Gatekeeper, extension approval, updates and removal |
 | [Signed releases](docs/releasing.md) | Developer ID signing, notarization, stapling and publication |
 | [Diagnostics](docs/diagnostics.md) | Local traces, exported reports and system logs |

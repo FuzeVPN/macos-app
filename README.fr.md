@@ -97,6 +97,7 @@ Extension. Voir le
 | [Architecture](docs/architecture.md) | Interface Flutter, extension réseau, moteurs, stockage et canaux |
 | [Protection réseau](docs/network-protection.md) | Kill switch, tunnel fractionné, limites et récupération |
 | [Développement](docs/development.md) | Prérequis, bootstrap, compilation, tests et CI |
+| [Coûts de la CI](docs/ci-costs.md) | Prix d’Actions, coût d’une exécution, le premier mois et comment dépenser moins |
 | [Distribution](docs/distribution.md) | Contenu du DMG, Gatekeeper, approbation de l’extension, mises à jour et suppression |
 | [Versions signées](docs/releasing.md) | Signature Developer ID, notarisation, agrafage et publication |
 | [Diagnostics](docs/diagnostics.md) | Traces locales, rapports exportés et journaux système |
