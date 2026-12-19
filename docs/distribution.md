@@ -21,9 +21,11 @@ signed with the same identity.
 
 The `Licenses` folder holds `LICENSE-MPL-2.0.txt`, [LICENSING.md](../LICENSING.md),
 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md), the Flutter template
-licence, the Archivo font licence, the flag notice, the tray_manager licence
-and patch list, the Go engine module notices (`fuzeengine/`), the OpenVPN 3
-Core licence and version record, the OpenSSL, Asio, LZ4, fmt and xxHash
+licence, the GNU GPL version 3 text (`GPL-3.0.txt`), the Archivo font licence,
+the flag notice, the tray_manager licence and patch list, the Go engine module
+notices (`fuzeengine/`, with its own copy of `GPL-3.0.txt`, which the LGPL of
+`github.com/juju/ratelimit` supplements), the OpenVPN 3 Core licence and macOS
+version record (`OpenVPN3-version.txt`), the OpenSSL, Asio, LZ4, fmt and xxHash
 licences, and `OpenVPN3-corresponding-source.zip`, the exact Core source used
 for the build. Flutter's own notices (`NOTICES.Z`) are inside the application,
 in `Contents/Frameworks/App.framework/Resources/flutter_assets/`. A signed

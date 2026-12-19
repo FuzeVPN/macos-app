@@ -20,7 +20,8 @@ Read the [full licence](LICENSE) and the
 | Material | Licence / location |
 | --- | --- |
 | OpenVPN 3 Core | The MPL-2.0 option is selected for FuzeVPN. Keep `third_party/openvpn3-core/LICENSE.md`, `LICENSES/` and source notices. The upstream alternative AGPL option is not the option selected by this distribution. |
-| amneziawg-go and the Go modules linked into the network extension engine | MIT for amneziawg-go; each module keeps its own licence (BSD, MIT, Apache-2.0, MPL-2.0). `macos/engine/go.mod` and `go.sum` identify the modules; the binary distribution supplies their notices in `Licenses/fuzeengine/`. |
+| amneziawg-go and the Go modules linked into the network extension engine | MIT for amneziawg-go; each module keeps its own licence (BSD, MIT, Apache-2.0, MPL-2.0, and LGPL-3.0 with a static-linking exception for `github.com/juju/ratelimit`, linked through REALITY). `macos/engine/go.mod` and `go.sum` identify the modules; the binary distribution supplies their notices in `Licenses/fuzeengine/`, together with the GNU GPL version 3 text (`licenses/GPL-3.0.txt`) that the LGPL supplements. |
+| Code adapted from amneziawg-windows in `macos/engine/tunnel.go` and `macos/engine/stats.go` | MIT, Copyright (C) 2019-2021 WireGuard LLC, for the adapted parts; these files are `MPL-2.0 AND MIT` and carry the MIT notice in their headers |
 | Go runtime and standard library | BSD-3-Clause, linked into `libfuzeengine.a`; notice supplied in `Licenses/fuzeengine/` |
 | Xray-core and the macOS Stealth transport changes | MPL-2.0. The [module pin](macos/engine/go.mod) and [local patch](macos/engine/xray-macos.patch) identify the source linked into the network extension. |
 | OpenSSL | Apache-2.0, statically linked into the network extension; `Licenses/openssl-copyright.txt` in the binary distribution |

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """Generate macos/Runner.xcodeproj/project.pbxproj.
 
 The project keeps every object of the Flutter macOS template under its

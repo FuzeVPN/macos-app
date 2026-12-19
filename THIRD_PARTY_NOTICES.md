@@ -19,6 +19,8 @@ is installed.
 | Xray-core | v26.11.9 (`676eaf66f8f0`) with macOS client changes, linked into `libfuzeengine.a` for Stealth mode | MPL-2.0, with linked module notices in `Licenses/fuzeengine/` |
 | Go runtime and standard library | Go 1.27.4 | BSD-3-Clause, `Licenses/fuzeengine/` |
 | Go modules | exact versions in `macos/engine/go.mod` and `go.sum` (golang.org/x/net, x/sys, x/crypto, utls, REALITY, quic-go, gRPC, protobuf and their dependencies) | Their respective licences, `Licenses/fuzeengine/` |
+| github.com/juju/ratelimit | v1.0.2, linked into `libfuzeengine.a` through REALITY (Stealth mode), unmodified | LGPL-3.0 with a static-linking exception; see "GNU LGPL library" below |
+| Engine tunnel code adapted from amneziawg-windows | `macos/engine/tunnel.go` and `stats.go`, linked into `libfuzeengine.a` | MIT, Copyright (C) 2019-2021 WireGuard LLC; the MIT terms are those of amneziawg-go in `Licenses/fuzeengine/` |
 | OpenVPN 3 Core | 566cd3a5e9edaa835911468dc1e6c4cae2af143e (master merge of the signed release/3.11.8), FuzeVPN changes in `fuzevpn-patches/`, local build source | MPL-2.0 option, `Licenses/OpenVPN3-LICENSE.md` and `Licenses/OpenVPN3-MPL-2.0.txt` |
 | OpenSSL | 3.5.10, static, `no-autoload-config` | Apache-2.0, `Licenses/openssl-copyright.txt` |
 | Asio | 1.36.0 | Boost-1.0, `Licenses/asio-copyright.txt` |
@@ -48,6 +50,18 @@ follow-up web requests, ignores environment overrides for `xray.*` settings
 and scopes the SplitHTTP dialer cache to each outbound, so that the long-lived
 network extension can release it when Stealth stops.
 
+## GNU LGPL library
+
+The network extension's Go engine (`libfuzeengine.a`) uses the library
+`github.com/juju/ratelimit` v1.0.2, Copyright (C) 2015 Canonical Ltd. The
+library and its use are covered by the GNU Lesser General Public License
+version 3, with the static-linking exception stated in the library's licence
+file, which waives sections 4d and 4e of that licence. A copy of the GNU LGPL
+with the exception is in `Licenses/fuzeengine/fuzeengine-NOTICES.txt`, and a
+copy of the GNU General Public License version 3 is in
+`Licenses/fuzeengine/GPL-3.0.txt`. FuzeVPN does not modify the library; its
+source is published at https://github.com/juju/ratelimit/tree/v1.0.2.
+
 ## OpenVPN 3 source availability
 
 This distribution uses the Mozilla Public License 2.0 option for OpenVPN 3.
@@ -60,7 +74,10 @@ distribution does not limit the rights granted by that license.
 The upstream reference is [OpenVPN/openvpn3 at the pinned revision](https://github.com/OpenVPN/openvpn3/tree/566cd3a5e9edaa835911468dc1e6c4cae2af143e).
 The FuzeVPN changes to that revision are the patch series in `fuzevpn-patches/`,
 listed in `fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md`.
-`Licenses/OpenVPN3-version.txt` records the pinned revision. The archive
+`Licenses/OpenVPN3-version.txt` records the pinned revision and how the
+macOS build produced the native dependencies: the vcpkg revision and its
+vcpkg tool built from source, the `arm64-osx-fuzevpn` and `x64-osx-fuzevpn`
+triplets, Xcode 16.4 and the five ports built. The archive
 contains source rather than the compiled dependencies. Their individual
 license texts are included separately above. Components used only by the build
 may be listed conservatively even if their code is not linked into the
