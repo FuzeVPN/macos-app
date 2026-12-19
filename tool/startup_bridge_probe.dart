@@ -1,5 +1,10 @@
-// Manually invoked by windows/tests/startup_bridge_test.cpp. Only passive
-// native methods are called; this entrypoint never initializes the application.
+// SPDX-License-Identifier: MPL-2.0
+//
+// Startup probe inherited from FuzeVPN for Windows, where the native test
+// windows/tests/startup_bridge_test.cpp of that repository invokes it. Nothing
+// in this repository invokes it, and it queries the Windows channel names
+// (com.fuzevpn/windows_*). Only passive native methods are called; this
+// entrypoint never initializes the application.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';

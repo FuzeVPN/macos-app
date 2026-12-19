@@ -175,16 +175,17 @@ collect_notices() {
   cp "$FUZE_ROOT/third_party/tray_manager/LICENSE" "$target/tray_manager-LICENSE.txt"
   cp "$FUZE_ROOT/third_party/tray_manager/FUZEVPN-PATCHES.md" "$target/tray_manager-FUZEVPN-PATCHES.md"
 
-  # Go engine: amneziawg-go, Xray-core, the Go runtime and linked modules
+  # Go engine: amneziawg-go, Xray-core, the Go runtime and linked modules,
+  # and the GNU GPL text that the LGPL of a linked module supplements
   # (collected by tools/build-engine.sh).
   found=""
   for candidate in "$FUZE_ROOT/build/notices/fuzeengine" "$FUZE_NATIVE_DIR/notices/fuzeengine"; do
-    if [[ -d "$candidate" && -n "$(ls -A "$candidate")" ]]; then found="$candidate"; break; fi
+    if [[ -f "$candidate/fuzeengine-NOTICES.txt" && -f "$candidate/GPL-3.0.txt" ]]; then found="$candidate"; break; fi
   done
   if [[ -n "$found" ]]; then
     ditto "$found" "$target/fuzeengine"
   else
-    missing+=("Go engine module notices (build/notices/fuzeengine)")
+    missing+=("Go engine module notices and GNU GPL text (build/notices/fuzeengine, run tools/build-engine.sh)")
   fi
 
   if [[ "$(signing_value FUZE_OPENVPN)" != "NO" ]]; then

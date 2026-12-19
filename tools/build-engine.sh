@@ -7,7 +7,7 @@
 #
 #   build/macos-native/lib/libfuzeengine.a       arm64 + x86_64 (or Xcode's ARCHS)
 #   build/macos-native/include/fuzeengine.h      the C interface (copied as is)
-#   build/notices/fuzeengine/                    Go, module and Xray notices
+#   build/notices/fuzeengine/                    Go, module and Xray notices, GNU GPL text
 #
 # The Xray-core module is never patched in place: its pinned archive is
 # unpacked into a disposable stage, macos/engine/xray-macos.patch is applied,
@@ -113,7 +113,8 @@ inputs="$(
     printf 'go=%s sdk=%s target=%s archs=%s stealth=%s xray=%s\n' "$reported" "$sdk_version" \
       "$deployment_target" "${architectures[*]}" "$stealth_build" "$xray_version"
     "$cc" --version | sed -n 1p
-    for file in "$FUZE_ROOT/tools/build-engine.sh" "$FUZE_ROOT/tools/lib/common.sh" go.mod go.sum include/fuzeengine.h "$patch" *.go; do
+    for file in "$FUZE_ROOT/tools/build-engine.sh" "$FUZE_ROOT/tools/lib/common.sh" "$FUZE_ROOT/licenses/GPL-3.0.txt" \
+                go.mod go.sum include/fuzeengine.h "$patch" *.go; do
       case "$file" in (*_test.go) continue ;; esac
       printf '%s %s\n' "$(fuze_sha256 "$file")" "$(basename "$file")"
     done
@@ -274,34 +275,69 @@ for arch in "${architectures[@]}"; do
 done
 
 # Notices of everything linked: Go, every module, and the Xray changes.
+# license_files <directory>: the licence and notice files of a module.
+license_files() {
+  local file
+  for file in "$1"/*; do
+    case "$(basename "$file")" in
+      LICENSE|LICENSE.*|LICENCE|LICENCE.*|COPYING|COPYING.*|NOTICE|NOTICE.*|PATENTS|COPYRIGHT|COPYRIGHT.*)
+        printf '%s\n' "$file" ;;
+    esac
+  done
+}
+# Linked modules, one "path@version|directory" per line.
+modules=()
+while read -r entry; do modules+=("$entry"); done < <(
+  for arch in "${architectures[@]}"; do
+    GOOS=darwin GOARCH="$(fuze_go_arch "$arch")" CGO_ENABLED=1 "$go" list -deps -tags fuzevpn_xray_patched \
+      -f '{{with .Module}}{{if not .Main}}{{.Path}}@{{.Version}}|{{.Dir}}{{end}}{{end}}' .
+  done | sed '/^$/d' | sort -u
+)
+[[ ${#modules[@]} -gt 0 ]] || fuze_die "go list found no linked module"
+# A module under the GNU LGPL (github.com/juju/ratelimit, through REALITY)
+# needs a prominent notice and copies of the GNU GPL and LGPL: its
+# static-linking exception waives only sections 4d and 4e of LGPL-3.0, not 4a
+# and 4b. Its own licence file carries the LGPL, GPL-3.0.txt the GPL, and
+# LICENSING.md and THIRD_PARTY_NOTICES.md must name it.
+lgpl_modules=()
+for entry in "${modules[@]}"; do
+  files=()
+  while read -r file; do files+=("$file"); done < <(license_files "${entry#*|}")
+  [[ ${#files[@]} -gt 0 ]] || fuze_die "no license file in linked module ${entry%%|*}"
+  if grep -q 'GNU LESSER GENERAL PUBLIC LICENSE' "${files[@]}"; then
+    for document in LICENSING.md THIRD_PARTY_NOTICES.md; do
+      grep -qF "${entry%%@*}" "$FUZE_ROOT/$document" \
+        || fuze_die "linked module ${entry%%|*} is under the GNU LGPL: name it in $document"
+    done
+    lgpl_modules+=("${entry%%|*}")
+  fi
+done
 rm -rf "$notices_dir"
 mkdir -p "$notices_dir"
 {
   printf 'libfuzeengine.a includes amneziawg-go %s, Xray-core %s (%s) and the Go %s runtime.\n' \
     "$amneziawg_version" "$stealth_build" "$xray_version" "$go_version"
-  printf 'FuzeVPN changes to Xray-core: Xray-core-FuzeVPN.patch (macos/engine/xray-macos.patch).\n\n'
-  printf '==== Go %s / LICENSE\n\n' "$go_version"
+  printf 'FuzeVPN changes to Xray-core: Xray-core-FuzeVPN.patch (macos/engine/xray-macos.patch).\n'
+  printf 'Parts of the engine tunnel code (tunnel.go, stats.go) are adapted from amneziawg-windows,\n'
+  printf 'Copyright (C) 2019-2021 WireGuard LLC, under the MIT licence printed with amneziawg-go below.\n'
+  if [[ ${#lgpl_modules[@]} -gt 0 ]]; then
+    printf '\nlibfuzeengine.a uses these libraries, which, together with their use, are covered by\n'
+    printf 'the GNU Lesser General Public License version 3:\n'
+    printf '  %s\n' "${lgpl_modules[@]}"
+    printf 'The licence file of each library, below, carries the GNU LGPL text and any exception to\n'
+    printf 'it. GPL-3.0.txt, beside this file, is the GNU General Public License version 3.\n'
+  fi
+  printf '\n==== Go %s / LICENSE\n\n' "$go_version"
   cat "$goroot/LICENSE"
-  while IFS='|' read -r module directory; do
-    found=0
-    for file in "$directory"/*; do
-      case "$(basename "$file")" in
-        LICENSE|LICENSE.*|LICENCE|LICENCE.*|COPYING|COPYING.*|NOTICE|NOTICE.*|PATENTS|COPYRIGHT|COPYRIGHT.*)
-          printf '\n==== %s / %s\n\n' "$module" "$(basename "$file")"
-          cat "$file"
-          found=1
-          ;;
-      esac
-    done
-    [[ "$found" == "1" ]] || fuze_die "no license file in linked module $module"
-  done < <(
-    for arch in "${architectures[@]}"; do
-      GOOS=darwin GOARCH="$(fuze_go_arch "$arch")" CGO_ENABLED=1 "$go" list -deps -tags fuzevpn_xray_patched \
-        -f '{{with .Module}}{{if not .Main}}{{.Path}}@{{.Version}}|{{.Dir}}{{end}}{{end}}' .
-    done | sed '/^$/d' | sort -u
-  )
+  for entry in "${modules[@]}"; do
+    while read -r file; do
+      printf '\n==== %s / %s\n\n' "${entry%%|*}" "$(basename "$file")"
+      cat "$file"
+    done < <(license_files "${entry#*|}")
+  done
 } > "$notices_dir/fuzeengine-NOTICES.txt"
 cp "$patch" "$notices_dir/Xray-core-FuzeVPN.patch"
+cp "$FUZE_ROOT/licenses/GPL-3.0.txt" "$notices_dir/GPL-3.0.txt"
 
 mkdir -p "$(dirname "$library")" "$(dirname "$header")"
 cp "$work/libfuzeengine.a" "$library.partial"

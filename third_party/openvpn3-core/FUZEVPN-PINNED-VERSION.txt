@@ -16,27 +16,32 @@ header updates were published upstream in e54eb6688d68cd32d0d9f644434db82c789f9f
 (part of this base); the former downstream correction and its evidence are
 kept in fuzevpn-license-provenance/ as history.
 
-The vcpkg-built x64-windows dependencies were produced from:
+macOS build of the native dependencies (FuzeVPN for macOS), made by
+tools/build-openvpn-deps.sh from source with vcpkg:
 https://github.com/microsoft/vcpkg.git
 Commit: 7e43e0768a5af180a9cf75d87d692dce1b9da34f
+The vcpkg tool is built from its source, not taken as a prebuilt binary:
+vcpkg-tool release 2026-07-27, the source archive named by
+scripts/vcpkg-tool-metadata.txt of that commit, checked against its SHA-512.
+Triplets: arm64-osx-fuzevpn and x64-osx-fuzevpn (tools/vcpkg-triplets):
+static release libraries, macOS 13.0 deployment target, hidden symbols. The
+two slices are combined into universal libraries with lipo.
+Compiler: Apple clang of Xcode 16.4 (build 16F6), which release builds
+require (tools/build-macos.sh --exact-xcode).
 
-The exact native dependency graph is locked by vcpkg.json. Direct versions:
-- asio 1.36.0 (pinned overlay port)
+vcpkg.json locks the dependency graph shared with the Windows build. The
+macOS build installs only these five ports:
+- asio 1.36.0 (pinned overlay port, header-only)
 - fmt 12.2.0#1
-- gtest 1.18.0 (host tool)
-- jsoncpp 1.9.6
 - lz4 1.10.0
 - OpenSSL 3.5.10 LTS (pinned overlay port, official release archive, no-autoload-config)
-- tap-windows6 9.21.2-0e30f5c#2
-- xxhash 0.8.3
+- xxhash 0.8.3 (built, with its notice shipped, but not linked: OpenVPN 3
+  Core uses it only in server code)
+The network extension links libssl, libcrypto, liblz4 and libfmt
+statically. The other ports of the manifest (gtest, for tests only,
+jsoncpp and tap-windows6) are not built for macOS.
 
 Flutter dependencies are locked separately by the application pubspec.yaml
-and pubspec.lock, using the bundled Flutter 3.47.9 and Dart 3.13.7.
-The supported Flutter SDK range is >=3.47.8 <3.48.0.
-
-ARM64 dependencies were rebuilt for FuzeVPN 1.0.1 from the same pinned vcpkg
-source commit and overlays listed above. Direct runtime port versions match
-the locked graph. Build mode: isolated classic install, arm64-windows, dynamic
-CRT and libraries. Compiler: MSVC 14.50.35717 Hostx64/arm64; OpenSSL assembly
-compiler: official LLVM 21.1.8. No AMD64 dependency files were replaced.
-Build evidence: build/release-1.0.1/native-dependencies/vcpkg-arm64-build.log.
+and pubspec.lock, using the pinned Flutter 3.47.9 and Dart 3.13.7
+(tools/dependency-pins.json). The supported Flutter SDK range is
+>=3.47.8 <3.48.0.
