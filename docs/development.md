@@ -267,7 +267,7 @@ tag and each manual run; changes to the documentation alone are skipped
 
 | Job | Runner | Checks |
 | --- | --- | --- |
-| Build scripts, pins and Xcode project | `ubuntu-latest` | `bash -n` of every script, the pins JSON, `generate_project.py --check` |
+| Build scripts, pins and Xcode project | `ubuntu-latest` | `bash -n` of every script, the pins JSON and `tools/engine-notices/review.json`, `py_compile` of `tools/engine-notices.py` and a syntax check of it as Python 3.9, `generate_project.py --check` |
 | Flutter, analysis and translations | `macos-15` | pinned Flutter, `flutter analyze`, catalog check, reviewed-translation import check (PowerShell 7), Flutter tests |
 | Go engine | `macos-15` (arm64), `macos-15-intel` (amd64) | pinned Go, `go mod verify`, `go vet`, `go test -race`, `go vet` without cgo for both darwin architectures, `tools/build-engine.sh --test-only` (patched Xray-core) |
 | Unsigned universal application and Swift tests | `macos-15` | pinned Xcode, native engines, native dependency lock test, `tools/build-macos.sh --unsigned`, RunnerTests, unsigned DMG artifact (not for pull requests from forks) |
@@ -294,12 +294,93 @@ explains the update:
 - **Flutter**: `flutter.*` (tag, commit, engine, Dart version), the inline
   clones in `.github/workflows/*.yml`, the pubspec SDK constraints, then
   record the new darwin artifacts as above and refresh the universal ones.
+  Update the Flutter and Dart versions and the Flutter SDK range in
+  `third_party/openvpn3-core/FUZEVPN-PINNED-VERSION.txt`.
 - **Go**: `go.version` and both `go.darwin.*` archives (SHA-256 from
-  <https://go.dev/dl/>), and the `go` directive of `macos/engine/go.mod`.
+  <https://go.dev/dl/>), the `go` directive of `macos/engine/go.mod`, and the
+  Go version in the amneziawg-go and Go runtime rows of
+  `THIRD_PARTY_NOTICES.md` (the engine build checks both rows). The notices
+  of the standard library are checked like those of the modules (`std` in
+  `tools/engine-notices/review.json`).
 - **Xcode**: `xcode.version`, `xcode.build` and `xcode.path` (the image of the
-  `macos-15` runner must provide it).
+  `macos-15` runner must provide it), and the Xcode version in
+  `third_party/openvpn3-core/FUZEVPN-PINNED-VERSION.txt` and
+  `THIRD_PARTY_NOTICES.md`.
 - **Go modules and Xray-core**: `macos/engine/go.mod` and `go.sum`,
-  `go_modules` and `xray` in the pins, and the patched-file digests checked by
-  `tools/build-engine.sh`.
+  `go_modules` and `xray` in the pins, the patched-file digests checked by
+  `tools/build-engine.sh`, the amneziawg-go and Xray-core rows and the
+  Xray-core source link of `THIRD_PARTY_NOTICES.md` (the engine build checks
+  them), and `docs/architecture.md`. The engine build then checks the notices
+  of every linked package (`tools/engine-notices.py`). It stops on a module
+  without a licence file at its root; on a module under the GNU GPL or AGPL;
+  on an LGPL module that is not version 3, that `LICENSING.md` does not name,
+  or that `THIRD_PARTY_NOTICES.md` does not name with its version; on a
+  comment, Go raw string or embedded file that names a GNU licence (an LGPL
+  version 3 module may name the LGPL and the GPL it supplements, and a
+  dual-licensed module its GNU licences together with the licence it is used
+  under, whose file must sit in the directory of its GNU licence texts); on a
+  copyright holder of a linked file that neither the Go licence nor a licence
+  file of its module names (comments, Go raw strings and embedded text files
+  are read as written and as they read in a page: HTML entities decoded, tags
+  and Markdown link targets removed; a template, a bracket of lower-case or
+  placeholder words such as `[yyyy] [name of copyright owner]`, names nobody,
+  but a name after it is read, as in `<year> Name`, and a bracket of year
+  words or years, such as `<year>`, `{{.CurrentYear}}` or `[2019-present]`,
+  reads as a year; a notice with no name after its year or sign, on its line
+  or on the next line that holds more than templates, gives the holder
+  `(no holder after the year)` unless templates follow its year or sign and
+  the year, if any, is a template (with the templates on the next line, no
+  year of its line may be real), and so does a bare `Copyright` or
+  `Copyright:` that starts a line, with nothing on the next line, unless a
+  comment closes on that line); on a comment, raw string or embedded file with
+  a line that says it adapts, ports, copies or is based on code ("From <link>"
+  and a line that ends in "from:" too) and, within three lines of that line in
+  the same comment or text, a link to another project: a URL, a path such as
+  `github.com/owner/repo` whose host is in lower case or a forge's (so that Go
+  selectors such as `io.Reader/io.Writer` are not links), or a git remote. The
+  module's own path is not another project, nor, for a `github.com` module
+  path, its `owner/repo` (a module with a vanity path that links to its own
+  repository needs an entry), nor are the Go project's sites and repositories,
+  whose licence is printed, licence texts and licence files (on a forge, in a
+  file view); a link to `ietf.org` or `rfc-editor.org` counts only when it
+  says that code was copied: RFCs published under the IETF Trust Legal
+  Provisions, from late 2008, license their Code Components under BSD terms.
+  It also stops on an embedded file that is not text, and on third-party C
+  code. Read such a file and check its licence, and for adapted code the
+  licence of the project it comes from at the commit it names. Then record it
+  in `tools/engine-notices/review.json` for that module and file
+  (`source_notices`, with the licence text in that directory when the comment
+  only refers to it; `ported_code`, with the files, the links of the comments
+  in `sources` and the licence of the other project, when that licence must be
+  shipped; `provenance`, with the files, the links and the reason, when it
+  need not, such as a paper, a specification or an algorithm rewritten;
+  `embedded_data` for a data file, with its origin; `gnu_mentions` for a GNU
+  licence that does not apply; `dual_licensed`, with the licence file that
+  grants the other licence; `cgo_packages` once the C files and the files they
+  include are read). Each link the build reports needs an entry whose
+  `sources` lists it, so a second adaptation in a file already recorded stops
+  the build too. A source names one page, whatever its `#fragment`; one that
+  ends in `/*` covers every page under it and must name a project
+  (`owner/repo` on a forge, also after a forge host on pkg.go.dev or
+  godoc.org; otherwise at least two path segments), which suits the project of
+  a `ported_code` entry or a registry such as IANA's, but not a `provenance`
+  entry for a project whose licence asks for a notice. Add `source_notices`
+  and `ported_code` entries to "Notices in Go source files" of
+  `THIRD_PARTY_NOTICES.md`. Code that Go or a module adapts from another
+  project without a link within three lines of the line that says so, in the
+  same comment, goes in `ported_code` or `provenance` too, with its links if
+  any: the build does not find it, so for a new Go version or module read the
+  comments that say "ported from", "translated from", "based on" and the like,
+  and the README and history of a new module. With both architectures the tool
+  warns about review entries, file patterns and sources that no longer match a
+  linked file: remove or update them. The build also stops on linked .syso,
+  Fortran and SWIG files, which the tool does not read: they need a change to
+  `tools/engine-notices.py`, not a review entry.
 - **OpenVPN dependencies**: the vcpkg baseline and the overlays in
-  `third_party/openvpn3-core`, and `openvpn_dependencies` in the pins.
+  `third_party/openvpn3-core`, `openvpn_dependencies` in the pins, and the
+  versions in `third_party/openvpn3-core/FUZEVPN-PINNED-VERSION.txt` and
+  `THIRD_PARTY_NOTICES.md`.
+
+Then `git grep` the old version numbers and update every remaining mention
+(the READMEs, `docs/development.md`, `docs/architecture.md`,
+`docs/porting-status.md`, `tools/bootstrap-macos.sh`).

@@ -21,7 +21,7 @@
 #     their SHA-512 (no prebuilt vcpkg binary). CMake for that build comes
 #     from scripts/vcpkg-tools.json of the same commit, SHA-512 checked.
 #     FUZE_VCPKG_TOOL=prebuilt uses bootstrap-vcpkg.sh instead (the release
-#     binary, SHA-512 checked by the script).
+#     binary, SHA-512 checked by the script); signed builds refuse it.
 #   * the ports of `vcpkg.manifest` that OpenVPN 3 Core uses on macOS (asio,
 #     fmt, lz4, openssl, xxhash) with its baseline and version overrides,
 #     the overlays of `vcpkg.overlays` (OpenSSL 3.5.10 with

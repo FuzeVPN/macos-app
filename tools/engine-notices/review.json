@@ -1,0 +1,841 @@
+{
+  "comment": [
+    "Reviewed notices of the linked Go modules, read by tools/engine-notices.py (docs/development.md,",
+    "Updating pinned toolchains). File patterns are relative to the module root (GOROOT/src for \"std\",",
+    "the Go standard library); * and ? stay within a directory, ** crosses directories.",
+    "source_notices: per module, the copyright holders that its linked files name but that neither the Go",
+    "LICENSE nor any of its licence files does, with the files where each may appear. The comment that",
+    "names one is printed, then the licence given here when the comment only refers to it. A holder that",
+    "is not listed for that module and file stops tools/build-engine.sh.",
+    "ported_code: code and data that Go or a linked module adapts from another project, with the files",
+    "that carry it, the links to that project in their comments (sources) and that project's licence,",
+    "which is printed.",
+    "provenance: files that adapt code from another project when no notice is due (a paper, a",
+    "specification, an algorithm rewritten, a notice printed elsewhere), with the links to it in their",
+    "comments (sources) and the reason. Each link to another project within three lines of a line that",
+    "says it adapts code, in the same comment, raw string or file, needs a ported_code or provenance",
+    "entry that matches the file and lists the link. A source names one page, whatever its #fragment;",
+    "ending in /*, it covers every page under a project (owner/repo on a forge, also after a forge host",
+    "on pkg.go.dev or godoc.org; otherwise at least two path segments), which suits a ported_code project",
+    "or a registry, not a provenance entry for a project whose licence asks for a notice. An adaptation",
+    "found by reading is recorded too, with its links if any.",
+    "embedded_data: embedded files that are not text, with their origin.",
+    "gnu_mentions: files that name a GNU licence without being under it.",
+    "dual_licensed: modules offered under a GNU licence or another one: the licence file that grants the",
+    "one FuzeVPN uses, relative to the module root, and that licence's name as the file gives it. The",
+    "module's GNU licence texts must be in the directory of that file, and a comment that names a GNU",
+    "licence must also name that licence.",
+    "cgo_packages: third-party packages that compile C code, once their C files and includes are read.",
+    "licences: the licence texts of this directory, with where each was copied from."
+  ],
+  "licences": {
+    "Arm-Optimized-Routines-MIT.txt": {
+      "title": "Arm Optimized Routines, MIT (the MIT option of MIT OR Apache-2.0 WITH LLVM-exception)",
+      "source": "the MIT section (lines 5-26) of https://github.com/ARM-software/optimized-routines/blob/master/LICENSE"
+    },
+    "BoringSSL-ISC.txt": {
+      "title": "BoringSSL (Google Inc.), ISC",
+      "source": "https://boringssl.googlesource.com/boringssl/+/5813c2c10c73d800f1b0d890a7d74ff973abbffc/crypto/fipsmodule/bn/gcd_extra.cc.inc, lines 1-13"
+    },
+    "Brotli-MIT.txt": {
+      "title": "Brotli, MIT",
+      "source": "https://github.com/google/brotli/blob/master/LICENSE"
+    },
+    "CC-BY-SA-3.0.txt": {
+      "title": "Creative Commons Attribution-ShareAlike 3.0 Unported",
+      "source": "https://creativecommons.org/licenses/by-sa/3.0/legalcode.txt (sha256 3f941b3b89cf7b8370ceb83cc76d2120d471b58735d8ca60238a751a48d7f72f)"
+    },
+    "Dalek-BSD-3-Clause.txt": {
+      "title": "curve25519-dalek, BSD-3-Clause",
+      "source": "lines 1-28 of https://github.com/dalek-cryptography/curve25519-dalek/blob/f630041af28e9a405255f98a8a93adca18e4315b/LICENSE"
+    },
+    "ecGFp5-MIT.txt": {
+      "title": "ecGFp5 (Thomas Pornin), MIT",
+      "source": "https://github.com/pornin/ecgfp5/blob/82325b965f0c4043815e513954a426ba50de903b/LICENSE"
+    },
+    "fiat-crypto-MIT.txt": {
+      "title": "fiat-crypto (the fiat-crypto authors), MIT",
+      "source": "https://github.com/mit-plv/fiat-crypto/blob/00be3de14ee27a79f2b9f5d2dcb0a9e48491ad7b/LICENSE"
+    },
+    "FSE-BSD-2-Clause.txt": {
+      "title": "Finite State Entropy, BSD-2-Clause",
+      "source": "https://github.com/Cyan4973/FiniteStateEntropy/blob/dev/LICENSE (final newline added)"
+    },
+    "go-proxyproto-armon-MIT.txt": {
+      "title": "go-proxyproto (Armon Dadgar), MIT",
+      "source": "https://github.com/armon/go-proxyproto/blob/3daa90aec0039a806299b9078f4422fee950f33c/LICENSE"
+    },
+    "Hysteria-MIT.txt": {
+      "title": "Hysteria, MIT",
+      "source": "https://github.com/apernet/hysteria/blob/master/LICENSE.md"
+    },
+    "IETF-Code-Components-BSD-3-Clause.txt": {
+      "title": "Code Components of RFC 9000 (IETF Trust), BSD-3-Clause",
+      "source": "IETF Trust Legal Provisions 5.0, section 4.c (https://trustee.ietf.org/documents/trust-legal-provisions/tlp-5/), with the year of RFC 9000"
+    },
+    "MPL-2.0.txt": {
+      "title": "Mozilla Public License 2.0",
+      "source": "https://www.mozilla.org/media/MPL/2.0/index.txt"
+    },
+    "pdqsort-MIT.txt": {
+      "title": "pdqsort (Stjepan Glavina, The Rust Project Developers), MIT",
+      "source": "https://static.crates.io/crates/pdqsort/pdqsort-1.0.3.crate, LICENSE-MIT"
+    },
+    "quic-go-MIT.txt": {
+      "title": "quic-go, MIT",
+      "source": "https://github.com/quic-go/quic-go/blob/master/LICENSE"
+    },
+    "QUICHE-BSD-3-Clause.txt": {
+      "title": "QUICHE and Chromium (The Chromium Authors), BSD-3-Clause",
+      "source": "https://github.com/google/quiche/blob/66dea072431f94095dfc3dd2743cb94ef365f7ef/LICENSE"
+    },
+    "Swiss-Tables-Apache-2.0.txt": {
+      "title": "Apache License 2.0 (cockroachdb/swiss and Abseil)",
+      "source": "https://github.com/cockroachdb/swiss/blob/c161743eb608d46af8535256198948fef3df5545/LICENSE"
+    },
+    "Unicode-3.0.txt": {
+      "title": "Unicode License v3",
+      "source": "https://www.unicode.org/license.txt"
+    },
+    "V2Fly-MIT.txt": {
+      "title": "V2Ray (V2Fly Community), MIT",
+      "source": "https://github.com/v2fly/v2ray-core/blob/9a03cc5c98d04cc28320fcee26dbc236b3291256/LICENSE"
+    },
+    "Zstandard-BSD-3-Clause.txt": {
+      "title": "Zstandard, BSD-3-Clause",
+      "source": "https://github.com/facebook/zstd/blob/dev/LICENSE"
+    }
+  },
+  "source_notices": {
+    "std": {
+      "Lucent Technologies Inc": {
+        "files": [
+          "runtime/memmove_amd64.s"
+        ],
+        "why": "derived from Inferno's libkern, MIT; the comment carries the licence"
+      },
+      "Stephen L. Moshier": {
+        "files": [
+          "math/*.go"
+        ],
+        "why": "from the Cephes Math Library, which may be used freely; the comment is its notice"
+      },
+      "Sun Microsystems, Inc": {
+        "files": [
+          "math/*.go"
+        ],
+        "why": "from FreeBSD's msun and Sun's fdlibm (SunPro, SunSoft), freely granted provided that the notice is preserved"
+      },
+      "The fiat-crypto Authors": {
+        "files": [
+          "crypto/internal/fips140/edwards25519/scalar.go",
+          "crypto/internal/fips140/nistec/p256_ordinv.go"
+        ],
+        "why": "generated by fiat-crypto, BSD-1-Clause; the comment carries the licence"
+      },
+      "Vita Nuova Holdings Limited": {
+        "files": [
+          "runtime/memmove_amd64.s"
+        ],
+        "why": "revisions of Inferno's libkern, MIT; the comment carries the licence"
+      }
+    },
+    "github.com/apernet/quic-go": {
+      "Ross Oreto": {
+        "files": [
+          "internal/utils/tree/tree.go"
+        ],
+        "why": "adapted from ross-oreto/go-tree under MIT; the comment carries the whole licence"
+      }
+    },
+    "github.com/klauspost/compress": {
+      "Yann Collet": {
+        "files": [
+          "fse/*.go",
+          "huff0/bit*.go",
+          "zstd/bitwriter.go"
+        ],
+        "why": "based on Finite State Entropy by Yann Collet, BSD-2-Clause",
+        "licence": "FSE-BSD-2-Clause.txt"
+      }
+    },
+    "github.com/molecule-man/go-brrr": {
+      "Arm Limited": {
+        "files": [
+          "internal/encoder/log2.go"
+        ],
+        "why": "ported from Arm Optimized Routines, MIT OR Apache-2.0 WITH LLVM-exception; used under MIT",
+        "licence": "Arm-Optimized-Routines-MIT.txt"
+      }
+    },
+    "github.com/refraction-networking/utls": {
+      "Google Inc": {
+        "files": [
+          "u_*.go"
+        ],
+        "why": "BSD-3-Clause, the uTLS LICENSE printed with uTLS"
+      },
+      "Psiphon Inc": {
+        "files": [
+          "u_prng.go"
+        ],
+        "why": "released under the uTLS licence (BSD-3-Clause), printed with uTLS"
+      },
+      "The quic-go Authors": {
+        "files": [
+          "internal/quicvarint/*.go",
+          "internal/quicvarint/protocol/*.go"
+        ],
+        "why": "copied from quic-go, MIT, under the licence of the quic-go repository",
+        "licence": "quic-go-MIT.txt"
+      },
+      "The uTLS Authors": {
+        "files": [
+          "u_*.go"
+        ],
+        "why": "BSD-3-Clause, the uTLS LICENSE printed with uTLS"
+      }
+    },
+    "github.com/xtls/xray-core": {
+      "XRAY": {
+        "files": [
+          "transport/internet/browser_dialer/dialer.html"
+        ],
+        "why": "Xray-core's own notice in an embedded page, MPL-2.0, printed with Xray-core"
+      }
+    }
+  },
+  "ported_code": {
+    "std": [
+      {
+        "what": "mFastLog2 in compress/flate/token.go follows the C function mFast_Log2 of a Stack Overflow answer by Louis Geoffroy (https://stackoverflow.com/a/28730362, 2015), contributed under CC BY-SA 3.0, with other coefficients",
+        "files": [
+          "compress/flate/token.go"
+        ],
+        "sources": [
+          "stackoverflow.com/a/28730362"
+        ],
+        "licence": "CC-BY-SA-3.0.txt"
+      },
+      {
+        "what": "crypto/internal/fips140/bigmod/nat.go (extendedGCD) is ported from BoringSSL's bn_mod_inverse_consttime in crypto/fipsmodule/bn/gcd_extra.cc.inc at 5813c2c (Copyright (c) 2018, Google Inc.), whose comments it keeps",
+        "files": [
+          "crypto/internal/fips140/bigmod/nat.go"
+        ],
+        "licence": "BoringSSL-ISC.txt"
+      },
+      {
+        "what": "the numbered derivation in the comments of extendedGCD in crypto/internal/fips140/bigmod/nat.go comes from fiat-crypto pull request 333 (src/Arithmetic/BinaryExtendedGCD.v by David Benjamin, commit b661ce6, later merged as 259dfc7)",
+        "files": [
+          "crypto/internal/fips140/bigmod/nat.go"
+        ],
+        "sources": [
+          "github.com/mit-plv/fiat-crypto/*"
+        ],
+        "licence": "fiat-crypto-MIT.txt"
+      },
+      {
+        "what": "crypto/internal/fips140/edwards25519/scalar.go (nonAdjacentForm) is adapted from curve25519-dalek (src/scalar.rs at f630041), whose comments it keeps",
+        "files": [
+          "crypto/internal/fips140/edwards25519/scalar.go"
+        ],
+        "sources": [
+          "github.com/dalek-cryptography/curve25519-dalek/*"
+        ],
+        "licence": "Dalek-BSD-3-Clause.txt"
+      },
+      {
+        "what": "crypto/internal/fips140/nistec/p224_sqrt.go (p224SqrtCandidate) is adapted from Thomas Pornin's ecGFp5 (rust/src/field.rs at 82325b9), whose pseudocode comments it keeps",
+        "files": [
+          "crypto/internal/fips140/nistec/p224_sqrt.go"
+        ],
+        "sources": [
+          "github.com/pornin/ecgfp5/*"
+        ],
+        "licence": "ecGFp5-MIT.txt"
+      },
+      {
+        "what": "internal/runtime/maps is adapted from github.com/cockroachdb/swiss (c161743, Copyright 2024 The Cockroach Authors), some of whose comments come from Abseil's absl/container/internal/raw_hash_set.h (Copyright 2018 The Abseil Authors); both are under the Apache License 2.0 and have no NOTICE file",
+        "files": [
+          "internal/runtime/maps/*.go"
+        ],
+        "sources": [
+          "abseil.io/about/design/swisstables"
+        ],
+        "licence": "Swiss-Tables-Apache-2.0.txt"
+      },
+      {
+        "what": "sort/zsortfunc.go, sort/zsortinterface.go, slices/zsortanyfunc.go and slices/zsortordered.go (pdqsort) translate Stjepan Glavina's Rust pdqsort (pdqsort crate 1.0.3, the sort of Rust's core::slice), with its constants and comments; it is offered under MIT or Apache-2.0, and MIT applies here",
+        "files": [
+          "sort/zsort*.go",
+          "slices/zsort*.go"
+        ],
+        "sources": [
+          "docs.rs/pdqsort/latest/pdqsort"
+        ],
+        "licence": "pdqsort-MIT.txt"
+      },
+      {
+        "what": "vendor/golang.org/x/text/unicode/bidi is a port of the Unicode Bidi reference implementation (BidiReferenceJava: (C) Copyright IBM Corp. 1999, Google Inc. 2013, ASMUS, Inc. 2013, Deepak Jois 2016, distributed under the Unicode terms of use); the tables of unicode, vendor/golang.org/x/text/unicode and vendor/golang.org/x/net/idna are generated from the Unicode Character Database",
+        "files": [
+          "vendor/golang.org/x/text/unicode/bidi/*.go",
+          "vendor/golang.org/x/text/unicode/norm/tables*.go",
+          "vendor/golang.org/x/net/idna/tables*.go",
+          "unicode/tables.go"
+        ],
+        "sources": [
+          "unicode.org/Public/PROGRAMS/BidiReferenceJava/*"
+        ],
+        "licence": "Unicode-3.0.txt"
+      }
+    ],
+    "github.com/apernet/quic-go": [
+      {
+        "what": "internal/congestion is based on the congestion control of Chromium's QUIC implementation (net/quic/congestion_control)",
+        "files": [
+          "internal/congestion/*.go"
+        ],
+        "licence": "QUICHE-BSD-3-Clause.txt"
+      },
+      {
+        "what": "DecodePacketNumber in internal/protocol/packet_number.go is taken from the pseudocode of RFC 9000, Appendix A.3, whose pseudocode segments the RFC licenses as Code Components",
+        "files": [
+          "internal/protocol/packet_number.go"
+        ],
+        "sources": [
+          "rfc-editor.org/rfc/rfc9000.html"
+        ],
+        "licence": "IETF-Code-Components-BSD-3-Clause.txt"
+      }
+    ],
+    "github.com/klauspost/compress": [
+      {
+        "what": "zstd/ is based on work by Yann Collet on Zstandard and follows its reference implementation",
+        "files": [
+          "zstd/*.go"
+        ],
+        "sources": [
+          "github.com/facebook/zstd/*"
+        ],
+        "licence": "Zstandard-BSD-3-Clause.txt"
+      }
+    ],
+    "github.com/molecule-man/go-brrr": [
+      {
+        "what": "a port of the Brotli reference implementation by the Brotli Authors, with its static dictionary",
+        "files": [
+          "**"
+        ],
+        "licence": "Brotli-MIT.txt"
+      }
+    ],
+    "github.com/pires/go-proxyproto": [
+      {
+        "what": "the Listener and Conn of protocol.go come from armon/go-proxyproto (3daa90a), whose comments they keep",
+        "files": [
+          "protocol.go"
+        ],
+        "licence": "go-proxyproto-armon-MIT.txt"
+      }
+    ],
+    "github.com/xtls/xray-core": [
+      {
+        "what": "a fork of V2Ray (v2fly/v2ray-core 9a03cc5), whose code it keeps",
+        "files": [
+          "**"
+        ],
+        "licence": "V2Fly-MIT.txt"
+      },
+      {
+        "what": "transport/internet/hysteria/congestion, proxy/hysteria/protocol.go and the padding of transport/internet/hysteria/config.go are copied from Hysteria (apernet/hysteria core/internal congestion, protocol and frag)",
+        "files": [
+          "transport/internet/hysteria/congestion/**",
+          "proxy/hysteria/protocol.go",
+          "transport/internet/hysteria/config.go"
+        ],
+        "licence": "Hysteria-MIT.txt"
+      },
+      {
+        "what": "transport/internet/hysteria/congestion/bbr is Hysteria's Go port of the BBR sender, bandwidth sampler, windowed filter and packet-number-indexed queue of Google's QUICHE (quic/core), whose comments it keeps",
+        "files": [
+          "transport/internet/hysteria/congestion/bbr/*.go"
+        ],
+        "licence": "QUICHE-BSD-3-Clause.txt"
+      },
+      {
+        "what": "transport/internet/hysteria/congestion/bbr/{bandwidth,clock,ringbuffer}.go and congestion/common/pacer.go come, through Hysteria, from quic-go (internal/congestion and internal/utils/ringbuffer)",
+        "files": [
+          "transport/internet/hysteria/congestion/bbr/bandwidth.go",
+          "transport/internet/hysteria/congestion/bbr/clock.go",
+          "transport/internet/hysteria/congestion/bbr/ringbuffer.go",
+          "transport/internet/hysteria/congestion/common/pacer.go"
+        ],
+        "licence": "quic-go-MIT.txt"
+      }
+    ],
+    "golang.org/x/crypto/x509roots/fallback": [
+      {
+        "what": "bundle/bundle.der holds the root certificates of Mozilla's NSS trust store, which x509roots/gen_fallback_bundle.go of golang.org/x/crypto read from mozilla-central's security/nss/lib/ckfw/builtins/certdata.txt (MPL-2.0) when this module version was made. The data as shipped is bundle/bundle.der in the source of this module version, https://proxy.golang.org/golang.org/x/crypto/x509roots/fallback/@v/<version>.zip with the version above; certdata.txt and its history are at https://hg.mozilla.org/mozilla-central/log/tip/security/nss/lib/ckfw/builtins/certdata.txt",
+        "files": [
+          "bundle/bundle.der"
+        ],
+        "licence": "MPL-2.0.txt"
+      }
+    ],
+    "golang.org/x/net": [
+      {
+        "what": "the tables of idna are generated from the Unicode Character Database (UTS #46 data)",
+        "files": [
+          "idna/tables*.go"
+        ],
+        "licence": "Unicode-3.0.txt"
+      }
+    ],
+    "golang.org/x/text": [
+      {
+        "what": "unicode/bidi is a port of the Unicode Bidi reference implementation (BidiReferenceJava: (C) Copyright IBM Corp. 1999, Google Inc. 2013, ASMUS, Inc. 2013, Deepak Jois 2016, distributed under the Unicode terms of use); the tables of unicode/bidi and unicode/norm are generated from the Unicode Character Database",
+        "files": [
+          "unicode/bidi/*.go",
+          "unicode/norm/tables*.go"
+        ],
+        "sources": [
+          "unicode.org/Public/PROGRAMS/BidiReferenceJava/*"
+        ],
+        "licence": "Unicode-3.0.txt"
+      }
+    ]
+  },
+  "provenance": {
+    "std": [
+      {
+        "files": [
+          "crypto/internal/fips140/edwards25519/doc.go"
+        ],
+        "sources": [
+          "filippo.io/edwards25519",
+          "github.com/gtank/ristretto255"
+        ],
+        "why": "Points to filippo.io/edwards25519 and ristretto255. Go's package was imported from filippo.io/edwards25519 (Go commit b0c49ae, Go 1.17), which grew out of gtank/ristretto255; that code carries the Go licence and The Go Authors notice, and it was submitted under the Google CLA on behalf of its authors, so the printed Go LICENSE covers it."
+      },
+      {
+        "files": [
+          "crypto/internal/fips140/mldsa/cast.go"
+        ],
+        "sources": [
+          "pages.nist.gov/ACVP/draft-celi-acvp-ml-dsa.html"
+        ],
+        "why": "The seed and the signature hash are those of the first ML-DSA-44 row of table 1 of NIST's ACVP specification for ML-DSA; the message representative is computed from that row's seed and M', and the key hash is Go's own: a seed and digest outputs, numbers rather than code or text, so no notice is due."
+      },
+      {
+        "files": [
+          "crypto/internal/fips140/mldsa/field.go"
+        ],
+        "why": "highBits32 is based on the ML-DSA reference implementation (pq-crystals dilithium, ref/rounding.c), which its authors offer under CC0 1.0 or Apache-2.0, and on BoringSSL; it is two lines of arithmetic, rewritten in Go."
+      },
+      {
+        "files": [
+          "crypto/internal/fips140/nistec/fiat/p*_invert.go",
+          "crypto/internal/fips140/nistec/p224_sqrt.go",
+          "crypto/internal/fips140/nistec/p256_asm.go",
+          "crypto/internal/fips140/nistec/p384.go",
+          "crypto/internal/fips140/nistec/p521.go"
+        ],
+        "sources": [
+          "github.com/mmcloughlin/addchain"
+        ],
+        "why": "Addition chains that the addchain tool (Michael McLoughlin, BSD-3-Clause) generated: sequences of squarings and multiplications that a program computed, written out as Go code; none of the tool's code is in them."
+      },
+      {
+        "files": [
+          "crypto/internal/fips140/nistec/p256_ordinv.go"
+        ],
+        "sources": [
+          "briansmith.org/ecc-inversion-addition-chains-01"
+        ],
+        "why": "Brian Smith's published addition chain for P-256 scalar inversion: a sequence of squarings and multiplications, written in Go's own code; the fiat-crypto notice of the file is in source_notices."
+      },
+      {
+        "files": [
+          "crypto/internal/fips140/sha3/keccakf.go"
+        ],
+        "why": "keccakF1600 is translated from the Keccak team's Keccak-inplace.c, which they released under CC0 1.0; no notice is due."
+      },
+      {
+        "files": [
+          "crypto/internal/fips140/sha512/sha512block_arm64.s"
+        ],
+        "sources": [
+          "git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=fb87127bcefc17efab757606e1b1e333fd614dd0"
+        ],
+        "why": "Translates Linaro's arch/arm64/crypto/sha512-ce-core.S of Linux; Go commit 4381c61 (CL 180257) records that it was contributed under the Go licence with Linaro's permission, so the Go LICENSE covers it."
+      },
+      {
+        "files": [
+          "crypto/x509/internal/macos/security.go"
+        ],
+        "sources": [
+          "opensource.apple.com/source/Security/Security-59306.41.2/base/Security.h"
+        ],
+        "why": "Takes from Apple's Security.h only OSStatus values and the names of the public Security.framework functions it calls: interface facts, no Apple code or text."
+      },
+      {
+        "files": [
+          "encoding/json/v2/arshal_time.go"
+        ],
+        "sources": [
+          "tc39.es/proposal-temporal"
+        ],
+        "why": "Cites the TC39 Temporal Duration grammar as the format that Go's own parser accepts; no ECMA code or text."
+      },
+      {
+        "files": [
+          "encoding/json/v2/doc.go"
+        ],
+        "sources": [
+          "youtube.com/watch?v=avilmochkhe&t=1057s"
+        ],
+        "why": "Links to a talk from the package documentation; nothing is copied."
+      },
+      {
+        "files": [
+          "go/token/tree.go"
+        ],
+        "sources": [
+          "github.com/rsc/omap"
+        ],
+        "why": "Simplified from Russ Cox's rsc/omap, whose LICENSE is Go's BSD-3-Clause licence under \"Copyright (c) 2009 The Go Authors\", the notice printed with Go."
+      },
+      {
+        "files": [
+          "hash/crc32/crc32_amd64.s"
+        ],
+        "sources": [
+          "intel.com/content/dam/www/public/us/en/documents/white-papers/fast-crc-computation-generic-polynomials-pclmulqdq-paper.pdf"
+        ],
+        "why": "Go's own CRC-32 folding code for amd64 (ieeeCLMUL, CL 14080, 2015), under the Go licence. Its comment says that its constants are lifted from the Linux kernel, which avoids the PSHUFB byte reversal of the Intel paper's main algorithm; they are the bit-reflected constants k1' to k5', P' and mu' that the paper itself lists for gzip's CRC-32, values that the polynomial determines. Its PCLMULQDQ sequence and constant names (r2r1, r4r3, r5, rupoly) resemble arch/x86/crypto/crc32-pclmul_asm.S of Linux (GPL-2.0-only). A notice cannot change how Go licenses the file: the Go project owns this question, and FuzeVPN ships the file as Go distributes it."
+      },
+      {
+        "files": [
+          "internal/runtime/maps/runtime_hash64.go"
+        ],
+        "sources": [
+          "github.com/wangyi-fudan/wyhash"
+        ],
+        "why": "The hash is inspired by wyhash, which its author released under the Unlicense, a public domain dedication; no notice is due."
+      },
+      {
+        "files": [
+          "math/atan.go",
+          "math/gamma.go",
+          "math/sin.go",
+          "math/tan.go",
+          "math/tanh.go"
+        ],
+        "sources": [
+          "netlib.org/cephes/cmath.tgz",
+          "netlib.sandia.gov/cephes/cmath/atan.c",
+          "netlib.sandia.gov/cephes/cmath/sin.c",
+          "netlib.sandia.gov/cephes/cprob/gamma.c"
+        ],
+        "why": "Go versions of Stephen L. Moshier's Cephes functions. Each file keeps Moshier's copyright line and the Cephes readme's permission to use the code freely, and source_notices prints them."
+      },
+      {
+        "files": [
+          "math/cbrt.go"
+        ],
+        "sources": [
+          "netlib.org/fdlibm/s_cbrt.c"
+        ],
+        "why": "A Go version of fdlibm's s_cbrt.c. The file keeps Sun Microsystems' notice and permission, and source_notices prints them."
+      },
+      {
+        "files": [
+          "math/erfinv.go"
+        ],
+        "sources": [
+          "jstor.org/stable/2347330"
+        ],
+        "why": "The published coefficients of Wichura's AS 241 rational approximation, evaluated in Go's own code."
+      },
+      {
+        "files": [
+          "math/exp_amd64.s"
+        ],
+        "sources": [
+          "freshmeat.net/projects/sleef",
+          "link.springer.com/article/10.1007/s00450-010-0108-2"
+        ],
+        "why": "Code and constants simplified from Naoki Shibata's SLEEF, whose README, quoted in the file, puts it in the public domain; the paper is cited for the method."
+      },
+      {
+        "files": [
+          "net/dnsclient_unix.go"
+        ],
+        "sources": [
+          "dnsflagday.net/2020"
+        ],
+        "why": "A value, the 1232-byte EDNS buffer size of DNS Flag Day 2020."
+      },
+      {
+        "files": [
+          "net/http/internal/http2/ciphers.go"
+        ],
+        "sources": [
+          "iana.org/assignments/tls-parameters/tls-parameters.txt"
+        ],
+        "why": "The cipher suite names and values of the IANA TLS registry and the blocklist of RFC 7540, Appendix A."
+      },
+      {
+        "files": [
+          "net/http/internal/http2/server.go"
+        ],
+        "sources": [
+          "httpwg.org/specs/rfc7540.html"
+        ],
+        "why": "The connection-specific header names that RFC 7540, section 8.1.2.2, forbids in HTTP/2: protocol facts."
+      },
+      {
+        "files": [
+          "runtime/asm_amd64.s"
+        ],
+        "sources": [
+          "github.com/apple/darwin-xnu/blob/xnu-4570.1.46/osfmk/i386/cpu_capabilities.h"
+        ],
+        "why": "The commpage address and AVX-512 capability bits of macOS as Apple's cpu_capabilities.h defines them: values of an interface with the kernel, not code."
+      },
+      {
+        "files": [
+          "runtime/malloc.go"
+        ],
+        "sources": [
+          "goog-perftools.sourceforge.net/doc/tcmalloc.html"
+        ],
+        "why": "Says that the allocator design was first modelled on TCMalloc's design document; no TCMalloc code."
+      },
+      {
+        "files": [
+          "runtime/memmove_amd64.s"
+        ],
+        "sources": [
+          "bitbucket.org/inferno-os/inferno-os/src/master/libkern/memmove-386.s"
+        ],
+        "why": "Derived from Inferno's libkern/memmove-386.s; the file keeps the Lucent and Vita Nuova notice and its licence, which source_notices prints."
+      },
+      {
+        "files": [
+          "runtime/mgcscavenge.go"
+        ],
+        "sources": [
+          "graphics.stanford.edu/~seander/bithacks.html"
+        ],
+        "why": "The ZeroInWord expression of Sean Anderson's Bit Twiddling Hacks, whose snippets are in the public domain."
+      },
+      {
+        "files": [
+          "runtime/rand.go"
+        ],
+        "why": "Implements wyrand, the generator of wyhash, which its author released under the Unlicense; no notice is due."
+      },
+      {
+        "files": [
+          "sort/zsort*.go",
+          "slices/zsort*.go"
+        ],
+        "sources": [
+          "arxiv.org/pdf/2106.05123.pdf",
+          "github.com/orlp/pdqsort"
+        ],
+        "why": "The pdqsort paper and Orson Peters's C++ pdqsort, cited beside the Rust crate that the code translates (ported_code prints its notice). The C++ pdqsort is under the zlib licence, which asks for its notice in source distributions only."
+      }
+    ],
+    "github.com/amnezia-vpn/amneziawg-go/v3": [
+      {
+        "files": [
+          "device/timers.go"
+        ],
+        "why": "Says that it is based heavily on timers.c of WireGuard's Linux implementation (GPL-2.0, Jason A. Donenfeld). The same author wrote both and released this Go version under MIT as part of wireguard-go, whose LICENSE the module keeps and which is printed."
+      }
+    ],
+    "github.com/apernet/quic-go": [
+      {
+        "files": [
+          "internal/utils/tree/tree.go"
+        ],
+        "sources": [
+          "github.com/ross-oreto/go-tree/blob/master/btree.go"
+        ],
+        "why": "The file keeps go-tree's notice (Copyright (c) 2017 Ross Oreto) and its MIT licence, which source_notices prints."
+      }
+    ],
+    "github.com/klauspost/compress": [
+      {
+        "files": [
+          "zstd/internal/xxhash/xxhash.go"
+        ],
+        "sources": [
+          "cyan4973.github.io/xxHash",
+          "github.com/cespare/xxhash"
+        ],
+        "why": "A vendored copy of cespare/xxhash; its LICENSE.txt (MIT, Caleb Spare) is in the same directory and is printed. xxHash itself is Yann Collet's algorithm, which the package implements in its own code."
+      }
+    ],
+    "github.com/klauspost/cpuid/v2": [
+      {
+        "files": [
+          "cpuid.go"
+        ],
+        "sources": [
+          "amd.com/content/dam/amd/en/documents/resources/bulletin/technical-guidance-for-mitigating-transient-scheduler-attacks.pdf"
+        ],
+        "why": "Which AMD CPU families Transient Scheduler Attacks do not affect, after AMD's guidance (revision 3.0 of November 2026 also counts Family 1Ah models 00h-4Fh and 60h-7Fh as affected, which cpuid.go does not): facts, which need no notice."
+      },
+      {
+        "files": [
+          "cpuid_amd64.s"
+        ],
+        "sources": [
+          "github.com/apple/darwin-xnu/blob/xnu-4570.1.46/osfmk/i386/cpu_capabilities.h"
+        ],
+        "why": "The commpage address and AVX-512 capability bit of macOS as Apple's cpu_capabilities.h defines them: values of an interface with the kernel, not code."
+      }
+    ],
+    "github.com/refraction-networking/utls": [
+      {
+        "files": [
+          "dicttls/*.go"
+        ],
+        "sources": [
+          "iana.org/assignments/comp-meth-ids/*",
+          "iana.org/assignments/hpke/*",
+          "iana.org/assignments/quic/*",
+          "iana.org/assignments/tls-extensiontype-values/*",
+          "iana.org/assignments/tls-parameters/*"
+        ],
+        "why": "Names and values of the IANA TLS, QUIC and HPKE registries, which IANA publishes for everyone to use: protocol facts."
+      },
+      {
+        "files": [
+          "u_chrome155.go"
+        ],
+        "sources": [
+          "chromium.googlesource.com/chromium/src/+/refs/tags/155.0.8059.40/net/data/ssl/chrome_root_store/root_store.textproto"
+        ],
+        "why": "The Chrome Root Store trust anchor IDs that Chrome 155 sends, listed from Chromium's root_store.textproto: identifiers that uTLS sends to look like Chrome, not Chromium code."
+      },
+      {
+        "files": [
+          "u_ech.go",
+          "u_hpke.go",
+          "common.go"
+        ],
+        "why": "u_ech.go uses the 32-byte dummy X25519 public key (random bytes, in u_hpke.go) and one error message of cloudflare/go's echGenerateGreaseExt (Copyright 2020 Cloudflare, Inc., under Go's BSD-3-Clause licence), with its own logic on crypto/hpke, and common.go has one field ported from a Go Authors file of cloudflare/go. Random data and one message are judged too small to carry Cloudflare's notice."
+      },
+      {
+        "files": [
+          "u_prng.go"
+        ],
+        "sources": [
+          "github.com/Psiphon-Labs/psiphon-tunnel-core/blob/158caea562287284cc3fa5fcd1b3c97b1addf659/psiphon/common/prng/prng.go"
+        ],
+        "why": "A pared down version of Psiphon's prng.go that Psiphon Inc. released under the uTLS licence, as its header says; source_notices prints that header."
+      },
+      {
+        "files": [
+          "u_tls_extensions.go"
+        ],
+        "sources": [
+          "boringssl.googlesource.com/boringssl/%2B/chromium-stable/ssl/extensions.cc"
+        ],
+        "why": "The marked part writes the TLS cookie extension in the layout that RFC 8446, section 4.2.2, fixes, without BoringSSL's code. getBoringGREASEValue repeats the last two lines of BoringSSL's ssl_get_grease_value with their comment, and BoringPaddingStyle BoringSSL's ClientHello padding rule, so that uTLS sends the same bytes as Chrome: a few lines each, judged too small to carry BoringSSL's notice."
+      }
+    ],
+    "github.com/xtls/reality": [
+      {
+        "files": [
+          "tls.go"
+        ],
+        "sources": [
+          "github.com/XTLS/Xray-core/blob/main/transport/internet/reality/reality.go"
+        ],
+        "why": "Calls REALITY a fork of Go's crypto/tls, whose licence is printed, and sends readers to Xray-core for the client side; nothing comes from the link."
+      }
+    ],
+    "github.com/xtls/xray-core": [
+      {
+        "files": [
+          "common/protocol/http/headers.go"
+        ],
+        "sources": [
+          "mnot.net/blog/2011/07/11/what_proxies_must_do",
+          "w3.org/Protocols/rfc2616/rfc2616-sec13.html"
+        ],
+        "why": "A list of the hop-by-hop header names of RFC 2616, section 13.5.1, as Mark Nottingham's post sets them out: protocol facts, in V2Ray's code (ported_code)."
+      }
+    ],
+    "github.com/yuin/gopher-lua": [
+      {
+        "files": [
+          "pm/pm.go"
+        ],
+        "sources": [
+          "swtch.com/~rsc/regexp/regexp2.html"
+        ],
+        "why": "recursiveVM follows the short recursiveloop example of Russ Cox's article (the Char, Match, Jmp, Split and Save cases of a standard backtracking matcher), extended for Lua patterns; a few lines of a textbook algorithm, in the module's own Go code, that need no notice."
+      }
+    ],
+    "golang.org/x/crypto": [
+      {
+        "files": [
+          "ocsp/ocsp.go"
+        ],
+        "sources": [
+          "msdn.microsoft.com/en-us/library/ff635603.aspx"
+        ],
+        "why": "The object identifiers of hash algorithms, as Microsoft's protocol documentation lists them: identifiers, not code."
+      },
+      {
+        "files": [
+          "sha3/legacy_keccakf.go"
+        ],
+        "why": "keccakF1600 is translated from the Keccak team's Keccak-inplace.c, which they released under CC0 1.0; no notice is due."
+      }
+    ],
+    "golang.org/x/net": [
+      {
+        "files": [
+          "http2/ciphers.go"
+        ],
+        "sources": [
+          "iana.org/assignments/tls-parameters/tls-parameters.txt"
+        ],
+        "why": "The cipher suite names and values of the IANA TLS registry and the blocklist of RFC 7540, Appendix A."
+      }
+    ]
+  },
+  "embedded_data": {
+    "github.com/molecule-man/go-brrr": [
+      {
+        "files": [
+          "internal/core/dictionary.bin"
+        ],
+        "why": "Brotli's static dictionary (RFC 7932, Appendix A; 122784 bytes), which the Brotli reference implementation also ships; the Brotli MIT notice is printed from ported_code."
+      }
+    ],
+    "golang.org/x/crypto/x509roots/fallback": [
+      {
+        "files": [
+          "bundle/bundle.der"
+        ],
+        "why": "The DER certificates of Mozilla's NSS root store, written with bundle/bundle.go by x509roots/gen_fallback_bundle.go of golang.org/x/crypto from NSS's certdata.txt; its MPL-2.0 notice is in ported_code."
+      }
+    ],
+    "google.golang.org/protobuf": [
+      {
+        "files": [
+          "internal/editiondefaults/editions_defaults.binpb"
+        ],
+        "why": "A 191-byte serialized FeatureSetDefaults message (edition numbers and feature enum values) that internal/cmd/generate-protos writes with protoc --edition_defaults_out from protobuf's google/protobuf/descriptor.proto and this module's go_features.proto; it carries no text or notice."
+      }
+    ]
+  }
+}

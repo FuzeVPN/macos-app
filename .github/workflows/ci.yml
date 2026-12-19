@@ -75,7 +75,13 @@ jobs:
           done
 
       - name: Check dependency pins
-        run: python3 -I -m json.tool tools/dependency-pins.json > /dev/null
+        run: |
+          set -euo pipefail
+          python3 -I -m json.tool tools/dependency-pins.json > /dev/null
+          python3 -I -m json.tool tools/engine-notices/review.json > /dev/null
+          python3 -I -m py_compile tools/engine-notices.py
+          # macOS runs it with its system python3, 3.9.
+          python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), feature_version=(3, 9))' tools/engine-notices.py
 
       - name: Check the generated Xcode project
         run: python3 tools/xcode/generate_project.py --check

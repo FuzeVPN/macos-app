@@ -467,7 +467,7 @@
       "x64-osx-fuzevpn"
     ],
     "overlay_triplets": "tools/vcpkg-triplets",
-    "comment": "The vcpkg tool is built from source by bootstrap-vcpkg.sh at this commit; no prebuilt vcpkg binary is used on macOS."
+    "comment": "The vcpkg tool is built from the vcpkg-tool sources named by scripts/vcpkg-tool-metadata.txt of this commit (SHA-512 checked); FUZE_VCPKG_TOOL=prebuilt uses bootstrap-vcpkg.sh instead, which signed builds refuse."
   },
   "openvpn3": {
     "repository": "https://github.com/OpenVPN/openvpn3.git",

@@ -294,6 +294,10 @@ while IFS= read -r variable; do
   unset "$variable"
 done < <(env | sed -n 's/^\(FLUTTER_XCODE_[A-Za-z0-9_]*\)=.*$/\1/p')
 if [[ "$signed" == "1" ]]; then
+  # Licenses/OpenVPN3-version.txt states that the vcpkg tool of the OpenVPN
+  # dependencies is built from source.
+  [[ "${FUZE_VCPKG_TOOL:-source}" == "source" ]] \
+    || fuze_die "signed builds build the vcpkg tool from source: unset FUZE_VCPKG_TOOL"
   # Ordinary (non-archive) builds would otherwise carry get-task-allow,
   # which notarization refuses.
   export FLUTTER_XCODE_CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO

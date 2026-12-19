@@ -20,14 +20,15 @@ macOS build of the native dependencies (FuzeVPN for macOS), made by
 tools/build-openvpn-deps.sh from source with vcpkg:
 https://github.com/microsoft/vcpkg.git
 Commit: 7e43e0768a5af180a9cf75d87d692dce1b9da34f
-The vcpkg tool is built from its source, not taken as a prebuilt binary:
+The vcpkg tool is built from its source by default, and always for signed
+builds (tools/build-macos.sh --signed refuses FUZE_VCPKG_TOOL=prebuilt):
 vcpkg-tool release 2026-07-27, the source archive named by
 scripts/vcpkg-tool-metadata.txt of that commit, checked against its SHA-512.
 Triplets: arm64-osx-fuzevpn and x64-osx-fuzevpn (tools/vcpkg-triplets):
 static release libraries, macOS 13.0 deployment target, hidden symbols. The
 two slices are combined into universal libraries with lipo.
-Compiler: Apple clang of Xcode 16.4 (build 16F6), which release builds
-require (tools/build-macos.sh --exact-xcode).
+Compiler for releases: Apple clang of Xcode 16.4 (build 16F6), which the
+release workflow requires (tools/build-macos.sh --exact-xcode).
 
 vcpkg.json locks the dependency graph shared with the Windows build. The
 macOS build installs only these five ports:

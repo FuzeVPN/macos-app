@@ -113,7 +113,10 @@ inputs="$(
     printf 'go=%s sdk=%s target=%s archs=%s stealth=%s xray=%s\n' "$reported" "$sdk_version" \
       "$deployment_target" "${architectures[*]}" "$stealth_build" "$xray_version"
     "$cc" --version | sed -n 1p
+    # The notices depend on the tool, its review, and the two guides it checks.
     for file in "$FUZE_ROOT/tools/build-engine.sh" "$FUZE_ROOT/tools/lib/common.sh" "$FUZE_ROOT/licenses/GPL-3.0.txt" \
+                "$FUZE_ROOT/tools/engine-notices.py" "$FUZE_ROOT"/tools/engine-notices/* \
+                "$FUZE_ROOT/LICENSING.md" "$FUZE_ROOT/THIRD_PARTY_NOTICES.md" \
                 go.mod go.sum include/fuzeengine.h "$patch" *.go; do
       case "$file" in (*_test.go) continue ;; esac
       printf '%s %s\n' "$(fuze_sha256 "$file")" "$(basename "$file")"
@@ -145,6 +148,17 @@ PY
 [[ "$("$go" list -m -f '{{.Version}}' "$xray_module")" == "$xray_version" ]] \
   || fuze_die "go.mod does not pin $xray_module $xray_version"
 amneziawg_version="$("$go" list -m -f '{{.Version}}' github.com/amnezia-vpn/amneziawg-go/v3)"
+# THIRD_PARTY_NOTICES.md ships in the DMG: each of its engine rows must name
+# the versions built.
+xray_commit="${xray_version##*-}"
+for mention in \
+  "| amneziawg-go | \`github.com/amnezia-vpn/amneziawg-go/v3\` \`$amneziawg_version\`, built with Go $go_version for " \
+  "| Xray-core | v$stealth_build (\`$xray_commit\`) " \
+  "| Go runtime and standard library | Go $go_version | " \
+  "(https://github.com/XTLS/Xray-core/tree/$xray_commit)"; do
+  grep -qF -- "$mention" "$FUZE_ROOT/THIRD_PARTY_NOTICES.md" \
+    || fuze_die "THIRD_PARTY_NOTICES.md does not have \"$mention\" (docs/development.md, Updating pinned toolchains)"
+done
 if [[ "$initialize" == "1" ]]; then
   for arch in arm64 amd64; do
     GOOS=darwin GOARCH=$arch CGO_ENABLED=1 "$go" list -test -deps -tags fuzevpn_xray_patched ./... >/dev/null
@@ -217,6 +231,9 @@ if [[ "$run_tests" == "1" ]]; then
   [[ "$build" == "1" ]] || exit 0
 fi
 
+# A build that stops half-way must not leave a stamp that matches its inputs.
+rm -f "$stamp_file"
+
 # One c-archive per architecture, then one universal library.
 work="$stage/out"
 mkdir -p "$work"
@@ -275,69 +292,45 @@ for arch in "${architectures[@]}"; do
 done
 
 # Notices of everything linked: Go, every module, and the Xray changes.
-# license_files <directory>: the licence and notice files of a module.
-license_files() {
-  local file
-  for file in "$1"/*; do
-    case "$(basename "$file")" in
-      LICENSE|LICENSE.*|LICENCE|LICENCE.*|COPYING|COPYING.*|NOTICE|NOTICE.*|PATENTS|COPYRIGHT|COPYRIGHT.*)
-        printf '%s\n' "$file" ;;
-    esac
-  done
-}
-# Linked modules, one "path@version|directory" per line.
-modules=()
-while read -r entry; do modules+=("$entry"); done < <(
-  for arch in "${architectures[@]}"; do
-    GOOS=darwin GOARCH="$(fuze_go_arch "$arch")" CGO_ENABLED=1 "$go" list -deps -tags fuzevpn_xray_patched \
-      -f '{{with .Module}}{{if not .Main}}{{.Path}}@{{.Version}}|{{.Dir}}{{end}}{{end}}' .
-  done | sed '/^$/d' | sort -u
-)
-[[ ${#modules[@]} -gt 0 ]] || fuze_die "go list found no linked module"
-# A module under the GNU LGPL (github.com/juju/ratelimit, through REALITY)
-# needs a prominent notice and copies of the GNU GPL and LGPL: its
-# static-linking exception waives only sections 4d and 4e of LGPL-3.0, not 4a
-# and 4b. Its own licence file carries the LGPL, GPL-3.0.txt the GPL, and
-# LICENSING.md and THIRD_PARTY_NOTICES.md must name it.
-lgpl_modules=()
-for entry in "${modules[@]}"; do
-  files=()
-  while read -r file; do files+=("$file"); done < <(license_files "${entry#*|}")
-  [[ ${#files[@]} -gt 0 ]] || fuze_die "no license file in linked module ${entry%%|*}"
-  if grep -q 'GNU LESSER GENERAL PUBLIC LICENSE' "${files[@]}"; then
-    for document in LICENSING.md THIRD_PARTY_NOTICES.md; do
-      grep -qF "${entry%%@*}" "$FUZE_ROOT/$document" \
-        || fuze_die "linked module ${entry%%|*} is under the GNU LGPL: name it in $document"
-    done
-    lgpl_modules+=("${entry%%|*}")
-  fi
+# tools/engine-notices.py collects the licence files of every linked package
+# (up to its module root), stops on a GPL, AGPL or unlisted LGPL module, and
+# prints the copyright notices of linked files, standard library included,
+# that neither the Go LICENSE nor a licence file of their module names, and
+# the licences of code adapted from other projects, as
+# tools/engine-notices/review.json lists them. It also stops on a comment,
+# raw string or embedded file with a line that says it adapts code and,
+# within three lines of it in the same comment or text, a link to another
+# project, and on an embedded file that is not text, until the review
+# records them. A module under the GNU LGPL (github.com/juju/ratelimit,
+# through REALITY) needs a prominent notice and copies of the GNU GPL and
+# LGPL: its static-linking exception waives only sections 4d and 4e of
+# LGPL-3.0, not 4a and 4b.
+for arch in "${architectures[@]}"; do
+  GOOS=darwin GOARCH="$(fuze_go_arch "$arch")" CGO_ENABLED=1 "$go" list -deps -tags fuzevpn_xray_patched \
+    -json=ImportPath,Dir,Module,Standard,GoFiles,CgoFiles,SFiles,HFiles,CFiles,CXXFiles,MFiles,FFiles,SysoFiles,SwigFiles,SwigCXXFiles,EmbedFiles \
+    . > "$work/deps-$arch.json" || fuze_die "go list failed for the $arch engine"
 done
-rm -rf "$notices_dir"
-mkdir -p "$notices_dir"
 {
   printf 'libfuzeengine.a includes amneziawg-go %s, Xray-core %s (%s) and the Go %s runtime.\n' \
     "$amneziawg_version" "$stealth_build" "$xray_version" "$go_version"
   printf 'FuzeVPN changes to Xray-core: Xray-core-FuzeVPN.patch (macos/engine/xray-macos.patch).\n'
   printf 'Parts of the engine tunnel code (tunnel.go, stats.go) are adapted from amneziawg-windows,\n'
   printf 'Copyright (C) 2019-2021 WireGuard LLC, under the MIT licence printed with amneziawg-go below.\n'
-  if [[ ${#lgpl_modules[@]} -gt 0 ]]; then
-    printf '\nlibfuzeengine.a uses these libraries, which, together with their use, are covered by\n'
-    printf 'the GNU Lesser General Public License version 3:\n'
-    printf '  %s\n' "${lgpl_modules[@]}"
-    printf 'The licence file of each library, below, carries the GNU LGPL text and any exception to\n'
-    printf 'it. GPL-3.0.txt, beside this file, is the GNU General Public License version 3.\n'
-  fi
-  printf '\n==== Go %s / LICENSE\n\n' "$go_version"
-  cat "$goroot/LICENSE"
-  for entry in "${modules[@]}"; do
-    while read -r file; do
-      printf '\n==== %s / %s\n\n' "${entry%%|*}" "$(basename "$file")"
-      cat "$file"
-    done < <(license_files "${entry#*|}")
-  done
-} > "$notices_dir/fuzeengine-NOTICES.txt"
-cp "$patch" "$notices_dir/Xray-core-FuzeVPN.patch"
-cp "$FUZE_ROOT/licenses/GPL-3.0.txt" "$notices_dir/GPL-3.0.txt"
+} > "$work/notices-intro.txt"
+deps=()
+for arch in "${architectures[@]}"; do deps+=("$work/deps-$arch.json"); done
+mkdir -p "$work/notices"
+/usr/bin/python3 -I -B "$FUZE_ROOT/tools/engine-notices.py" --root "$FUZE_ROOT" \
+  --review "$FUZE_ROOT/tools/engine-notices/review.json" --go-license "$goroot/LICENSE" \
+  --go-version "$go_version" --intro "$work/notices-intro.txt" \
+  --output "$work/notices/fuzeengine-NOTICES.txt" "${deps[@]}" \
+  || fuze_die "the notices of the Go engine are incomplete (see above)"
+cp "$patch" "$work/notices/Xray-core-FuzeVPN.patch"
+cp "$FUZE_ROOT/licenses/GPL-3.0.txt" "$work/notices/GPL-3.0.txt"
+# Replaced only once complete: a failed check keeps the previous notices.
+rm -rf "$notices_dir"
+mkdir -p "$(dirname "$notices_dir")"
+mv "$work/notices" "$notices_dir"
 
 mkdir -p "$(dirname "$library")" "$(dirname "$header")"
 cp "$work/libfuzeengine.a" "$library.partial"
