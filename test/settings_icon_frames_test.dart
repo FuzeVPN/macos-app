@@ -38,7 +38,7 @@ Finder _category(String name) =>
 
 // Sample the final painted frame, including the chip's parent-drawn selection
 // overlay. Looking only at Icon/RichText properties would miss that overlay.
-Future<Set<int>> _paintedGlyph(
+Future<_Glyph> _paintedGlyph(
   WidgetTester tester,
   GlobalKey boundaryKey,
   String category,
@@ -92,7 +92,79 @@ Future<Set<int>> _paintedGlyph(
     greaterThan(8),
     reason: 'The real Material icon must be visible, not a missing font.',
   );
-  return mask;
+  return _Glyph(mask, iconRect.width.ceil());
+}
+
+/// The opaque foreground pixels of one painted icon, row-major in its box.
+class _Glyph {
+  const _Glyph(this.pixels, this.width);
+  final Set<int> pixels;
+  final int width;
+
+  /// The pixels of [area] and their eight neighbours.
+  Set<int> around(Iterable<int> area) {
+    final result = <int>{};
+    for (final pixel in area) {
+      final x = pixel % width;
+      for (final dy in const [-1, 0, 1]) {
+        for (final dx in const [-1, 0, 1]) {
+          if (x + dx < 0 || x + dx >= width) continue;
+          result.add(pixel + dy * width + dx);
+        }
+      }
+    }
+    return result;
+  }
+}
+
+/// The emblem stays painted as in [reference]: most of its pixels keep the
+/// foreground colour (a selection overlay drawn over the icon removes them),
+/// and the frames differ only on the rim of the glyph they share. The rim is
+/// anti-aliased: its colour blends with the animated chip surface, and the
+/// font rasteriser of the host (CoreText on macOS, DirectWrite on Windows)
+/// shades it differently, so whether a rim pixel is within the colour
+/// tolerance is not stable across frames.
+Matcher _keepsGlyph(_Glyph reference) => _KeepsGlyph(reference);
+
+class _KeepsGlyph extends Matcher {
+  const _KeepsGlyph(this.reference);
+  final _Glyph reference;
+
+  String? _problem(Object? item) {
+    if (item is! _Glyph || item.width != reference.width) {
+      return 'is not a glyph of the same box';
+    }
+    final common = reference.pixels.intersection(item.pixels);
+    if (common.length * 10 < reference.pixels.length * 7) {
+      return 'keeps ${common.length} of the ${reference.pixels.length} '
+          'reference glyph pixels';
+    }
+    final rim = item.around(common);
+    final changed = reference.pixels.union(item.pixels).difference(common);
+    final outside = changed.where((pixel) => !rim.contains(pixel)).length;
+    if (outside > 0) {
+      return 'differs at $outside pixels away from the rim of the shared glyph';
+    }
+    return null;
+  }
+
+  @override
+  bool matches(Object? item, Map<dynamic, dynamic> matchState) =>
+      _problem(item) == null;
+
+  @override
+  Description describe(Description description) => description.add(
+    'the reference glyph, up to its anti-aliased rim '
+    '(${reference.pixels.length} pixels)',
+  );
+
+  @override
+  Description describeMismatch(
+    Object? item,
+    Description mismatchDescription,
+    Map<dynamic, dynamic> matchState,
+    bool verbose,
+  ) => mismatchDescription.add(_problem(item) ?? '');
 }
 
 void main() {
@@ -158,7 +230,7 @@ void main() {
               );
               expect(
                 frame,
-                baseline,
+                _keepsGlyph(baseline),
                 reason:
                     '${category.name}: glyph changed during selection frame $milliseconds',
               );
@@ -174,7 +246,7 @@ void main() {
                   category.name,
                   category.icon,
                 ),
-                baseline,
+                _keepsGlyph(baseline),
                 reason:
                     '${category.name}: glyph changed during hover/observation',
               );
@@ -190,7 +262,7 @@ void main() {
                   category.name,
                   category.icon,
                 ),
-                baseline,
+                _keepsGlyph(baseline),
                 reason: '${category.name}: glyph changed during deselection',
               );
             }

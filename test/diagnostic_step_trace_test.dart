@@ -384,7 +384,11 @@ void main() {
       expect(error.osError?.errorCode, -1);
       expect(
         DiagnosticLog.tlsFailureReason(error),
-        anyOf('certificate_self_signed', 'certificate_issuer_missing'),
+        // dart:io on macOS evaluates trust with the Security framework, which
+        // reports any rejection as an application verification failure.
+        Platform.isMacOS
+            ? 'certificate_verify_failed'
+            : anyOf('certificate_self_signed', 'certificate_issuer_missing'),
       );
     }
     final lines = _since(position).join('\n');

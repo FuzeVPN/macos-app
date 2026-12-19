@@ -56,6 +56,22 @@ List<String> _since(int position) =>
     DiagnosticLog.recentLines.skip(position).toList();
 
 void main() {
+  // These tests drive the Windows trust-store recovery
+  // (PlatformFeatures.nativeTlsTrustRecovery, Windows only) from the TLS
+  // failure that BoringSSL classifies, such as an issuer it cannot locate. On a
+  // macOS host, dart:io evaluates server trust with the Security framework,
+  // which reports every rejection as one application verification failure:
+  // the recovery has nothing to classify there, and the application never
+  // enables it. They run on Windows and Linux hosts.
+  if (Platform.isMacOS) {
+    test(
+      'Windows TLS trust recovery',
+      () {},
+      skip: 'Windows only: dart:io on macOS verifies with the Security framework',
+    );
+    return;
+  }
+
   test(
     'an issuer callback recovers a complete server chain with strict TLS',
     () async {
