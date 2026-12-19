@@ -13,6 +13,14 @@ import Darwin
 import Foundation
 import Security
 
+/// flock(2). The bare name also denotes the C `struct flock` of fcntl locks,
+/// whose initializer Swift picks for `flock(fd, operation)`: the function
+/// type of the local reference selects the function.
+private func posixFlock(_ descriptor: Int32, _ operation: Int32) -> Int32 {
+    let call: (Int32, Int32) -> Int32 = Darwin.flock
+    return call(descriptor, operation)
+}
+
 enum DiagnosticsLimits {
     static let maximumReportBytes = 2 * 1024 * 1024
     static let maximumQueueBytes = 20 * 1024 * 1024
@@ -752,7 +760,7 @@ final class DiagnosticsQueueLock {
         if file < 0 { return DiagnosticsFileStore.osError(errno) }
         // 5 s, polled every 50 ms.
         for attempt in 0...100 {
-            if Darwin.flock(file, LOCK_EX | LOCK_NB) == 0 {
+            if posixFlock(file, LOCK_EX | LOCK_NB) == 0 {
                 descriptor = file
                 return nil
             }
@@ -765,7 +773,7 @@ final class DiagnosticsQueueLock {
 
     deinit {
         if descriptor >= 0 {
-            _ = Darwin.flock(descriptor, LOCK_UN)
+            _ = posixFlock(descriptor, LOCK_UN)
             close(descriptor)
         }
     }

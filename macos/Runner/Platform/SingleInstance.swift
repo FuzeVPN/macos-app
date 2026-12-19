@@ -14,6 +14,14 @@ import AppKit
 import Darwin
 import Foundation
 
+/// flock(2). The bare name also denotes the C `struct flock` of fcntl locks,
+/// whose initializer Swift picks for `flock(fd, operation)`: the function
+/// type of the local reference selects the function.
+private func posixFlock(_ descriptor: Int32, _ operation: Int32) -> Int32 {
+    let call: (Int32, Int32) -> Int32 = Darwin.flock
+    return call(descriptor, operation)
+}
+
 final class SingleInstance {
     static let shared = SingleInstance()
 
@@ -53,7 +61,7 @@ final class SingleInstance {
             state = .failed
             return state
         }
-        if Darwin.flock(file, LOCK_EX | LOCK_NB) == 0 {
+        if posixFlock(file, LOCK_EX | LOCK_NB) == 0 {
             // Kept open (and locked) until the process exits.
             descriptor = file
             state = .acquired
