@@ -21,12 +21,14 @@ a first release, and the decisions that depend on the FuzeVPN API.
 | Check | Result |
 | --- | --- |
 | `flutter analyze` | No issues. |
-| `flutter test` | The whole suite passes, including the macOS mode tests and the Dart/Swift channel contract test (`test/macos_native_contract_test.dart`), which reads the Swift sources. |
+| `flutter test` | The whole suite passes on Windows and on a macOS host (CI: 2069 passed, 3 skipped), including the macOS mode tests and the Dart/Swift channel contract test (`test/macos_native_contract_test.dart`), which reads the Swift sources. On macOS the Windows trust-store recovery tests are skipped: dart:io verifies there with the Security framework. |
 | Localization generator `--check` | Passes; protected terms are enforced. |
 | Go engine | `gofmt`, `go vet` for the host and for darwin arm64 and amd64, and the tests, including the Stealth relay round trip against the patched Xray. |
 | Xcode project | `generate_project.py --check` passes and the order of its entries no longer depends on the host. |
 | Shell scripts | `bash -n` on every script, plus a review for the bash 3.2 that macOS ships. |
-| Swift, Objective-C++, C++ and C | **Not compiled yet.** They have been reviewed statically, file by file, against the macOS 15 SDK, FlutterMacOS, the OpenVPN 3 Core headers and the engine header. The first build on a Mac is the real test. |
+| Native build (CI, macos-15, Xcode 16.4) | `tools/build-native.sh` builds the universal Go engine and the OpenVPN 3 Core dependencies (vcpkg); `tools/build-macos.sh --unsigned` compiles and links the application and the network extension, verifies the bundle layout, both architectures (arm64, x86_64) and the macOS 13.0 deployment target, and produces the unsigned DMG. |
+| Swift unit tests | The `RunnerTests` XCTest target passes (9 tests) on the CI. |
+| Running on a Mac | **Not done yet.** Nothing has been launched: the system extension, the tunnels and the user interface on macOS are untested. |
 
 ## To validate on a Mac
 
@@ -34,9 +36,9 @@ Start with a build, then the network behaviour that only a real system can
 confirm.
 
 1. **Build.** Run `tools/bootstrap-macos.sh`, then `tools/build-macos.sh
-   --unsigned` (Xcode 16), then the `RunnerTests` XCTest target. This
-   compiles the native code for the first time, so expect to fix a few
-   compile errors.
+   --unsigned` (Xcode 16), then the `RunnerTests` XCTest target. The CI
+   already does this; a local build checks the developer setup. Then launch
+   the unsigned application to check the interface and the menu bar extra.
 2. **Development signing.** With `FUZE_SIGNING = development`
    ([development guide](development.md#running-the-network-extension)), check
    these steps:
@@ -65,8 +67,15 @@ confirm.
      of the `CN=FuzeVPN macOS` certificate request.
 
    Also confirm the WireGuard MTU (1420 is assumed).
-5. **Release.** Sign with Developer ID, notarize, staple, then install from
-   the DMG on a clean Mac.
+5. **Release.** First pin the darwin Flutter artifacts
+   ([development guide](development.md#darwin-flutter-artifacts-not-pinned-yet)):
+   the release workflow refuses unpinned archives. On the CI, the archive
+   hashes are recorded, but the `artifacts/engine/darwin-x64*` trees that
+   `flutter precache --macos` installs differ from what their listed archives
+   produce, so those `flutter_artifacts` entries need correcting before their
+   tree digests can be pinned; the Intel values need a run on an Intel Mac.
+   Then sign with Developer ID, notarize, staple, and install from the DMG on
+   a clean Mac.
 
 ## Decisions that depend on the FuzeVPN API
 
