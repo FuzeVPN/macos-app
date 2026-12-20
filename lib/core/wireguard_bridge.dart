@@ -123,6 +123,14 @@ class WireGuardBridge {
     return addresses;
   }
 
+  /// macOS: the next prepare and connect calls are an automatic resume of
+  /// the interface (`automaticResume`), not a request of the user. While
+  /// FuzeVPN stays turned off outside the application, the runner refuses
+  /// them with `connection_cancelled` and starts nothing. Set by the
+  /// controller at the start of every connection command; never sent while
+  /// false, so never on Windows.
+  bool automaticResume = false;
+
   /// Arms a fail-closed Windows network policy before the native tunnel
   /// service starts. The policy is promoted to the real WireGuard interface by
   /// [connect] once Windows exposes that interface.
@@ -137,6 +145,7 @@ class WireGuardBridge {
         'webRtcProtection': _webRtcProtection,
         'ipv4Only': _ipv4Only,
         ..._splitTunnel,
+        if (automaticResume) 'automaticResume': true,
       });
 
   Future<void> prepareAmneziaWgConnection() =>
@@ -145,6 +154,7 @@ class WireGuardBridge {
         'dnsProtection': _dnsProtection,
         'webRtcProtection': _webRtcProtection,
         'ipv4Only': _ipv4Only,
+        if (automaticResume) 'automaticResume': true,
       });
 
   /// Reuses the last native configuration without a control-plane request.
@@ -172,6 +182,7 @@ class WireGuardBridge {
     'ipv4Only': _ipv4Only,
     ..._splitTunnel,
     ...?configuration.serverAuthorization?.channelArguments,
+    if (automaticResume) 'automaticResume': true,
   };
 
   Future<void> connect(DeviceConfiguration configuration) async {
@@ -209,6 +220,7 @@ class WireGuardBridge {
     'dnsProtection': _dnsProtection,
     'webRtcProtection': _webRtcProtection,
     'ipv4Only': _ipv4Only,
+    if (automaticResume) 'automaticResume': true,
   });
 
   Future<void> disconnect() => _channel.invokeMethod('disconnect');

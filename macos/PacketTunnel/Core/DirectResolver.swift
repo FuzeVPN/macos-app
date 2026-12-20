@@ -2,12 +2,15 @@
 //
 // Direct DNS client bound to the physical network. The system resolver is
 // pointed at the VPN resolvers or at the standby black hole, so endpoint
-// names, the API bootstrap host and split-tunnel domains are resolved here:
-// UDP (TCP on truncation), 1 s per exchange, 6 s per lookup, against the
-// resolvers of the physical service read from SCDynamicStore, every socket
-// bound to the physical interface (IP_BOUND_IF / IPV6_BOUND_IF). Public
-// resolvers are used only when the physical ones cannot be read
-// (network-protection spec 5.10).
+// names and the API bootstrap host are resolved here: UDP (TCP on
+// truncation), 1 s per exchange, 6 s per lookup, against the resolvers of
+// the physical service read from SCDynamicStore, every socket bound to the
+// physical interface (IP_BOUND_IF / IPV6_BOUND_IF). Public resolvers are
+// used only when the physical ones cannot be read (network-protection spec
+// 5.10). Split-tunnel domains are asked through the tunnel instead
+// (SplitDomainRoutes); this client resolves them only for OpenVPN in
+// include mode when its DNS may leave the tunnel, and those answers only
+// add inclusions.
 
 import Darwin
 import Foundation
@@ -49,7 +52,9 @@ final class DirectResolver {
                 connectionDeadline: connectionDeadline, maximumAddresses: BootstrapDNS.maximumAddresses)
     }
 
-    /// Split-tunnel domain: at most `maximumAddresses` endpoint-class addresses.
+    /// Split-tunnel domain on the physical network (OpenVPN include mode
+    /// only, additional inclusions): at most `maximumAddresses`
+    /// endpoint-class addresses.
     func resolveDomain(_ name: String, ipv4Only: Bool, deadline: UInt64, maximumAddresses: Int) -> [String] {
         resolve(host: name, publicOnly: false, ipv4Only: ipv4Only, connectionDeadline: deadline,
                 maximumAddresses: maximumAddresses) ?? []

@@ -222,8 +222,15 @@ final class WireGuardChannel {
     // MARK: 3/5. connect, connectStealth
 
     private func connect(_ arguments: ChannelArguments?, stealth: Bool, reply: OnceResult) {
-        guard let object = arguments?.object,
-              let activation = WireGuardActivation.decode(object) else {
+        guard var received = arguments?.object else {
+            reply.failure(WireGuardChannel.failure("invalid_configuration"))
+            return
+        }
+        // An automatic resume of Dart (absent or not a bool: the user's).
+        // Stays in the application.
+        let automaticResume = received.removeValue(forKey: "automaticResume")?.boolValue ?? false
+        let object = received
+        guard let activation = WireGuardActivation.decode(object) else {
             reply.failure(WireGuardChannel.failure("invalid_configuration"))
             return
         }
@@ -263,15 +270,24 @@ final class WireGuardChannel {
                 arguments: .object(object),
                 secret: .object(identity.secret)
             )
-            self.controller.connect(request, attempt: attempt, completion: finish)
+            self.controller.connect(
+                request, automaticResume: automaticResume, attempt: attempt, completion: finish
+            )
         }
     }
 
     // MARK: 4. connectAmneziaWg
 
     private func connectAmneziaWg(_ arguments: ChannelArguments?, reply: OnceResult) {
-        guard let object = arguments?.object,
-              let configuration = AmneziaWgConfiguration.decode(object) else {
+        guard var received = arguments?.object else {
+            reply.failure(WireGuardChannel.failure("invalid_configuration"))
+            return
+        }
+        // An automatic resume of Dart (absent or not a bool: the user's).
+        // Stays in the application, out of the saved profile too.
+        let automaticResume = received.removeValue(forKey: "automaticResume")?.boolValue ?? false
+        let object = received
+        guard let configuration = AmneziaWgConfiguration.decode(object) else {
             reply.failure(WireGuardChannel.failure("invalid_configuration"))
             return
         }
@@ -300,7 +316,7 @@ final class WireGuardChannel {
                 arguments: .object(object),
                 secret: secret
             )
-            self.controller.connect(request, attempt: attempt) { result in
+            self.controller.connect(request, automaticResume: automaticResume, attempt: attempt) { result in
                 guard case .success(let value) = result else {
                     finish(result)
                     return
@@ -471,7 +487,7 @@ final class WireGuardChannel {
     // MARK: 13/14. prepareAmneziaWgConnection, prepareConnection
 
     private func prepare(_ arguments: ChannelArguments?, amneziaWg: Bool, reply: OnceResult) {
-        guard let object = arguments?.object,
+        guard var object = arguments?.object,
               let protection = ProtectionOptions.decode(object),
               !(amneziaWg && protection.split.isActive) else {
             reply.failure(WireGuardChannel.failure("invalid_configuration"))
@@ -479,24 +495,33 @@ final class WireGuardChannel {
         }
         // `stealth` is ignored for AmneziaWG; absent or not a bool is false.
         let stealth = !amneziaWg && (object["stealth"]?.boolValue ?? false)
+        // An automatic resume of Dart (absent or not a bool: the user's).
+        // Stays in the application.
+        let automaticResume = object.removeValue(forKey: "automaticResume")?.boolValue ?? false
         let owner: TunnelOwner = amneziaWg ? .amneziawg : (stealth ? .stealth : .wireguard)
         let request = TunnelRequest(
             method: TunnelMethod.wireguard(amneziaWg ? "prepareAmneziaWgConnection" : "prepareConnection"),
             args: .object(object)
         )
         attemptSerialized(reply) { attempt, finish in
-            // Nothing to block without kill switch nor IPv4-only (Dart only
-            // prepares for those): no session is started for it.
-            guard protection.retainsProtectionAfterFailure || self.controller.isSessionRunning else {
-                finish(.success(.null))
-                return
+            self.controller.admitRequest(automaticResume: automaticResume) { refusal in
+                if let refusal = refusal {
+                    finish(.failure(refusal))
+                    return
+                }
+                // Nothing to block without kill switch nor IPv4-only (Dart
+                // only prepares for those): no session is started for it.
+                guard protection.retainsProtectionAfterFailure || self.controller.isSessionRunning else {
+                    finish(.success(.null))
+                    return
+                }
+                self.controller.prepare(
+                    plan: SessionPlan(owner: owner, protection: protection),
+                    request: request,
+                    attempt: attempt,
+                    completion: finish
+                )
             }
-            self.controller.prepare(
-                plan: SessionPlan(owner: owner, protection: protection),
-                request: request,
-                attempt: attempt,
-                completion: finish
-            )
         }
     }
 
@@ -648,7 +673,8 @@ final class WireGuardChannel {
     private func resolveApiAddresses(_ reply: OnceResult) {
         controller.currentStatus { status in
             // No session, or no kill switch: the system DNS works. With the
-            // kill switch the standby blocks everything, include mode too.
+            // kill switch the standby blocks everything but the split
+            // exclusions, whatever the split mode.
             guard TunnelController.isRunning(status), self.controller.savedKillSwitch else {
                 reply.success([String]())
                 return

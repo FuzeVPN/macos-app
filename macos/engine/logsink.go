@@ -27,8 +27,8 @@ const (
 	logWGInvalidConfig  = "wg_invalid_config"
 	logTunOpenFailed    = "tun_open_failed"
 	logProbePassed      = "probe_passed"
-	logProbeHTTPFailed  = "probe_http_failed"
 	logProbeDNSFailed   = "probe_dns_failed"
+	logTapWakeFailed    = "tap_wake_failed"
 
 	// Stealth relay.
 	logXrayError           = "xray_error"
@@ -42,8 +42,8 @@ const (
 // allLogCodes lists every code the engine can emit (tests check the shape).
 var allLogCodes = []string{
 	logWGTunIO, logWGConfig, logWGStart, logWGBind, logWGSend, logWGHandshake, logWGEngineError,
-	logAWGInvalidConfig, logWGInvalidConfig, logTunOpenFailed, logProbePassed, logProbeHTTPFailed,
-	logProbeDNSFailed, logXrayError, logXrayWarning, logXrayDialRefused, logXrayBindFailed,
+	logAWGInvalidConfig, logWGInvalidConfig, logTunOpenFailed, logProbePassed, logProbeDNSFailed,
+	logTapWakeFailed, logXrayError, logXrayWarning, logXrayDialRefused, logXrayBindFailed,
 	logXrayStopTimeout, logXrayVersionMismatch,
 }
 

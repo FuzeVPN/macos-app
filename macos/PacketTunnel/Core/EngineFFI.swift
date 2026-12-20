@@ -197,7 +197,34 @@ enum FuzeEngine {
         _ = fuze_tunnel_solicit(handle)
     }
 
-    /// Rebinds the engine sockets after a network change or a wake.
+    /// Longest wait of one DNS exchange (`fuze_tunnel_dns_exchange`).
+    static let maximumDnsExchangeMs: UInt64 = 5000
+
+    /// One DNS question to a profile resolver through the tunnel itself
+    /// (the provider's own sockets cannot enter it). Blocks until the reply
+    /// or `deadline` (monotonic ms, at most 5 s away): never on the main
+    /// queue. nil without a reply.
+    static func dnsExchange(_ handle: Int32, resolver: String, query: [UInt8], deadline: UInt64) -> [UInt8]? {
+        let now = MonotonicClock.nowMs()
+        guard deadline > now, query.count >= 12, query.count <= 512 else { return nil }
+        let timeout = UInt32(min(deadline - now, maximumDnsExchangeMs))
+        var reply = [UInt8](repeating: 0, count: BootstrapDNS.maximumResponse)
+        let length = resolver.withCString { resolverText -> Int32 in
+            query.withUnsafeBufferPointer { message -> Int32 in
+                reply.withUnsafeMutableBufferPointer { buffer -> Int32 in
+                    guard let messageBase = message.baseAddress, let replyBase = buffer.baseAddress else {
+                        return FuzeCode.invalidConfig
+                    }
+                    return fuze_tunnel_dns_exchange(handle, resolverText, messageBase, message.count,
+                                                    replyBase, buffer.count, timeout)
+                }
+            }
+        }
+        guard length > 0, Int(length) <= reply.count else { return nil }
+        return Array(reply[0..<Int(length)])
+    }
+
+    /// Rebinds the tunnel's sockets after a network change or a wake.
     static func pathChanged(_ handle: Int32) {
         _ = fuze_tunnel_path_changed(handle)
     }
@@ -208,7 +235,8 @@ enum FuzeEngine {
     }
 
     /// Starts the Stealth relay. Returns the handle (>= 0) and the loopback
-    /// UDP port, or a FuzeCode and 0.
+    /// UDP port, or a FuzeCode and 0. `boundInterface` pins the entry
+    /// connections (0: not pinned) until stealthPathChanged replaces it.
     static func startStealth(profile: inout [UInt8], boundInterface: UInt32) -> (code: Int32, port: UInt16) {
         var port: UInt16 = 0
         let code = withProfile(&profile) { base, count in
@@ -217,9 +245,12 @@ enum FuzeEngine {
         return (code, code >= 0 ? port : 0)
     }
 
-    /// 1 alive, 0 stopped, or FuzeCode.unknownHandle.
-    static func stealthAlive(_ handle: Int32) -> Int32 {
-        fuze_stealth_alive(handle)
+    /// After a path change or a wake: pins the relay's next entry connections
+    /// to `boundInterface` (0: not pinned) and closes the open ones, so that
+    /// the relay redials its entry over the new path. The relay never stops
+    /// by itself: its failures show as missing tunnel traffic.
+    static func stealthPathChanged(_ handle: Int32, boundInterface: UInt32) {
+        _ = fuze_stealth_path_changed(handle, boundInterface)
     }
 
     /// Stops the Stealth relay (idempotent).

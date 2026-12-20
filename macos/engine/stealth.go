@@ -252,9 +252,21 @@ func runStealth(cfg *stealthConfig, target *stealthTarget) (*stealthInstance, in
 	return &stealthInstance{port: port, cancel: cancel, xray: instance, guard: guard, target: target}, codeOK
 }
 
-// alive is true until the relay is stopped or Xray stops running.
+// alive is true until the relay is stopped or Xray stops running. Only
+// stop closes Xray: a registered relay is always alive, and its failures
+// show as missing WireGuard traffic (peer health), as for plain WireGuard.
 func (s *stealthInstance) alive() bool {
 	return !s.stopped.Load() && s.xray.IsRunning()
+}
+
+// repath moves the entry connections to the extension's new physical
+// interface (stealthTarget.repath). The loopback port, the XHTTP pool and
+// the WireGuard session behind the relay are kept. No-op once stopped.
+func (s *stealthInstance) repath(boundIf uint32) {
+	if s.stopped.Load() {
+		return
+	}
+	s.target.repath(boundIf)
 }
 
 // stop refuses new dials, cancels the sessions, closes their connections

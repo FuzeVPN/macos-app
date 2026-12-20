@@ -83,6 +83,8 @@ enum RoutePlanner {
     /// Standby ("prepared") settings. With the kill switch, everything is
     /// routed into the utun and dropped there, DNS included, except the
     /// exclusions Windows permits in this phase (exclusion ranges and LAN).
+    /// Those exclusions hold because a session with a split policy runs with
+    /// enforceRoutes, never includeAllNetworks (TunnelRoutingMode).
     static func standbyPlan(_ protection: SessionProtection, learned: [IpPrefix]) -> RoutePlan {
         if protection.killSwitch {
             let dnsHost = [IpPrefix.make(standbyDnsServer)]

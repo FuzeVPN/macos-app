@@ -9,6 +9,10 @@ mixin NativeProtectionStatusFixture {
 
   bool appliedKillSwitch = true;
   bool ownedByAnotherUser = false;
+
+  /// macOS: FuzeVPN was turned off outside the application. Reported only
+  /// while no protection runs, as the runner does.
+  bool stoppedOutsideApp = false;
   Future<bool> isNetworkProtectionActive();
 
   Future<NetworkProtectionStatus> networkProtectionStatus() async {
@@ -18,6 +22,7 @@ mixin NativeProtectionStatusFixture {
       killSwitch: appliedKillSwitch,
       phase: active ? 'tunnel' : 'inactive',
       ownedByAnotherUser: ownedByAnotherUser,
+      stoppedOutsideApp: stoppedOutsideApp && !active,
     );
   }
 }

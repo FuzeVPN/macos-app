@@ -820,6 +820,51 @@ void main() {
     });
   });
 
+  group('NetworkProtectionStatus.stoppedOutsideApp', () {
+    test('est absent par défaut et lu seulement comme booléen', () {
+      final ordinary = NetworkProtectionStatus.fromMap(const {
+        'active': false,
+        'killSwitch': true,
+        'phase': 'inactive',
+      });
+      expect(ordinary.stoppedOutsideApp, isFalse);
+      final stopped = NetworkProtectionStatus.fromMap(const {
+        'active': false,
+        'killSwitch': true,
+        'phase': 'inactive',
+        'ownedByAnotherUser': false,
+        'runtimeAbsent': false,
+        'stoppedOutsideApp': true,
+      });
+      expect(stopped.stoppedOutsideApp, isTrue);
+      expect(stopped.blocksTraffic, isFalse);
+      expect(
+        () => NetworkProtectionStatus.fromMap(const {
+          'active': false,
+          'killSwitch': true,
+          'phase': 'inactive',
+          'stoppedOutsideApp': 'true',
+        }),
+        throwsFormatException,
+      );
+    });
+
+    test('n’accompagne jamais une session en cours', () {
+      for (final phase in ['prepared', 'tunnel']) {
+        expect(
+          () => NetworkProtectionStatus.fromMap({
+            'active': true,
+            'killSwitch': true,
+            'phase': phase,
+            'stoppedOutsideApp': true,
+          }),
+          throwsFormatException,
+          reason: phase,
+        );
+      }
+    });
+  });
+
   for (final killSwitch in [true, false]) {
     final mode = _label(killSwitch);
 

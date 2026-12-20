@@ -4,29 +4,28 @@ package main
 
 import (
 	"context"
-	"net"
+	"errors"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-func probeResolver(t *testing.T) (*net.UDPConn, uint32) {
-	t.Helper()
-	index := loopbackIndex(t)
-	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { server.Close() })
-	if err := server.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	return server, index
+// fakeExchanger answers through a function of the question.
+type fakeExchanger func(ctx context.Context, source, resolver netip.Addr, query []byte) ([]byte, error)
+
+func (f fakeExchanger) exchange(ctx context.Context, source, resolver netip.Addr, query []byte) ([]byte, error) {
+	return f(ctx, source, resolver, query)
 }
 
-func TestProbeDNSLoopback(t *testing.T) {
+var (
+	probeLocal    = netip.MustParseAddr("10.66.0.2")
+	probeResolver = netip.MustParseAddr("10.64.0.1")
+)
+
+func TestProbeDNSThroughTheTap(t *testing.T) {
 	question := probeQuestion
 	for _, tc := range []struct {
 		name string
@@ -51,29 +50,23 @@ func TestProbeDNSLoopback(t *testing.T) {
 		{"server failure", false, func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeServerFailure }},
 		{"malformed", false, nil},
 		{"oversized", false, nil},
-		{"canceled while reading", false, nil},
+		{"canceled while waiting", false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server, index := probeResolver(t)
-			resolver := server.LocalAddr().(*net.UDPAddr).AddrPort()
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			done := make(chan bool, 1)
-			go func() { done <- probeDNS(ctx, index, resolver.Addr(), resolver) }()
-
-			var packet [1024]byte
-			n, client, err := server.ReadFromUDPAddrPort(packet[:])
-			if err != nil {
-				t.Fatal(err)
-			}
-			var message dnsmessage.Message
-			if client.Addr() != resolver.Addr() || message.Unpack(packet[:n]) != nil || message.Response ||
-				len(message.Questions) != 1 || message.Questions[0] != question {
-				t.Fatal("expected a single fuzevpn.com. IN A query from the bound loopback address")
-			}
-			if tc.name == "canceled while reading" {
-				cancel()
-			} else {
+			tap := fakeExchanger(func(waiting context.Context, source, server netip.Addr, query []byte) ([]byte, error) {
+				var message dnsmessage.Message
+				if source != probeLocal || server != probeResolver || message.Unpack(query) != nil || message.Response ||
+					!message.RecursionDesired || len(message.Questions) != 1 || message.Questions[0] != question {
+					t.Error("expected a single fuzevpn.com. IN A query from the tunnel address")
+					return nil, errors.New("unexpected question")
+				}
+				if tc.name == "canceled while waiting" {
+					cancel()
+					<-waiting.Done()
+					return nil, waiting.Err()
+				}
 				message.Response = true
 				message.Answers = []dnsmessage.Resource{{
 					Header: dnsmessage.ResourceHeader{Name: question.Name, Class: question.Class, TTL: 60},
@@ -84,7 +77,7 @@ func TestProbeDNSLoopback(t *testing.T) {
 				}
 				wire, err := message.Pack()
 				if err != nil {
-					t.Fatal(err)
+					return nil, err
 				}
 				switch tc.name {
 				case "malformed":
@@ -92,10 +85,10 @@ func TestProbeDNSLoopback(t *testing.T) {
 				case "oversized":
 					wire = append(wire, make([]byte, 513-len(wire))...)
 				}
-				if _, err := server.WriteToUDPAddrPort(wire, client); err != nil {
-					t.Fatal(err)
-				}
-			}
+				return wire, nil
+			})
+			done := make(chan bool, 1)
+			go func() { done <- probeDNS(ctx, tap, probeLocal, probeResolver) }()
 			select {
 			case got := <-done:
 				if got != tc.want {
@@ -108,17 +101,83 @@ func TestProbeDNSLoopback(t *testing.T) {
 	}
 }
 
-func TestProbeDNSRejectsUnboundOrWrongFamily(t *testing.T) {
-	server, index := probeResolver(t)
-	resolver := server.LocalAddr().(*net.UDPAddr).AddrPort()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	ip := resolver.Addr()
-	v6 := netip.AddrPortFrom(netip.IPv6Loopback(), resolver.Port())
-	if probeDNS(ctx, 0, ip, resolver) || probeDNS(ctx, index, netip.IPv6Loopback(), resolver) ||
-		probeDNS(ctx, index, ip, v6) || probeDNS(ctx, index, netip.IPv4Unspecified(), resolver) ||
-		probeDNS(ctx, index, ip, netip.AddrPortFrom(resolver.Addr(), 0)) || ctx.Err() != nil {
-		t.Fatal("expected invalid bindings to be rejected before the DNS exchange")
+// Each question is bounded (2 s); invalid questions never reach the tap.
+func TestProbeDNSGivesUpWithoutReply(t *testing.T) {
+	silent := fakeExchanger(func(ctx context.Context, _, _ netip.Addr, _ []byte) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	started := time.Now()
+	if probeDNS(t.Context(), silent, probeLocal, probeResolver) {
+		t.Fatal("a question without reply passed")
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("the question was not bounded: %v", elapsed)
+	}
+	stopped := fakeExchanger(func(context.Context, netip.Addr, netip.Addr, []byte) ([]byte, error) {
+		return nil, errTapClosed
+	})
+	if probeDNS(t.Context(), stopped, probeLocal, probeResolver) {
+		t.Fatal("a stopped tunnel passed")
+	}
+	asked := false
+	recorder := fakeExchanger(func(context.Context, netip.Addr, netip.Addr, []byte) ([]byte, error) {
+		asked = true
+		return nil, errors.New("unexpected question")
+	})
+	v6 := netip.MustParseAddr("fd66::2")
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if probeDNS(t.Context(), nil, probeLocal, probeResolver) ||
+		probeDNS(t.Context(), recorder, v6, probeResolver) || probeDNS(t.Context(), recorder, probeLocal, v6) ||
+		probeDNS(t.Context(), recorder, netip.IPv4Unspecified(), probeResolver) ||
+		probeDNS(t.Context(), recorder, probeLocal, netip.IPv4Unspecified()) ||
+		probeDNS(canceled, recorder, probeLocal, probeResolver) || asked {
+		t.Fatal("expected invalid questions to be rejected before the exchange")
+	}
+}
+
+// The check rotates over the resolvers, one question at a time with a
+// pause, until one answers or the check is cancelled.
+func TestProbeTunnelRotatesOverTheResolvers(t *testing.T) {
+	second := netip.MustParseAddr("10.64.0.2")
+	var mu sync.Mutex
+	var asked []netip.Addr
+	tap := fakeExchanger(func(_ context.Context, source, resolver netip.Addr, query []byte) ([]byte, error) {
+		mu.Lock()
+		asked = append(asked, resolver)
+		mu.Unlock()
+		if source != probeLocal || resolver != second {
+			return nil, errors.New("no reply")
+		}
+		var message dnsmessage.Message
+		if message.Unpack(query) != nil {
+			return nil, errors.New("bad question")
+		}
+		message.Response, message.RCode = true, dnsmessage.RCodeNameError
+		return message.Pack()
+	})
+	servers := []netip.Addr{probeResolver, second}
+	if probeTunnel(t.Context(), nil, []netip.Addr{probeLocal}, servers) ||
+		probeTunnel(t.Context(), tap, nil, servers) || probeTunnel(t.Context(), tap, []netip.Addr{probeLocal}, nil) {
+		t.Fatal("a check without tap, address or resolver passed")
+	}
+	if !probeTunnel(t.Context(), tap, []netip.Addr{probeLocal}, servers) {
+		t.Fatal("the second resolver's answer did not pass the check")
+	}
+	mu.Lock()
+	order := append([]netip.Addr(nil), asked...)
+	mu.Unlock()
+	if len(order) != 2 || order[0] != probeResolver || order[1] != second {
+		t.Fatalf("unexpected resolver order %v", order)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	silent := fakeExchanger(func(context.Context, netip.Addr, netip.Addr, []byte) ([]byte, error) {
+		cancel()
+		return nil, errors.New("no reply")
+	})
+	if probeTunnel(ctx, silent, []netip.Addr{probeLocal}, servers) {
+		t.Fatal("a cancelled check passed")
 	}
 }
 

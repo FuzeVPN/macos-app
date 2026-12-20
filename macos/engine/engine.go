@@ -5,8 +5,10 @@ package main
 import (
 	"encoding/json/v2"
 	"math"
+	"net/netip"
 	"runtime"
 	"sync"
+	"time"
 )
 
 // Process-wide engine state behind the C API (api_darwin.go). Handles are
@@ -145,6 +147,24 @@ func tunnelSolicit(handle int32) int32 {
 	return codeOK
 }
 
+// Longest wait of fuze_tunnel_dns_exchange.
+const maxDNSExchangeTimeout = 5 * time.Second
+
+// tunnelDNSExchange is fuze_tunnel_dns_exchange: the reply, or a code. The
+// engine lock is not held while the question waits.
+func tunnelDNSExchange(handle int32, resolverText string, query []byte, timeout time.Duration) ([]byte, int32) {
+	resolver, err := netip.ParseAddr(resolverText)
+	if err != nil || resolver.Zone() != "" || resolver.Is4In6() || len(query) < 12 || len(query) > tapMaxQuery ||
+		timeout <= 0 || timeout > maxDNSExchangeTimeout {
+		return nil, codeInvalidConfig
+	}
+	t := lookupTunnel(handle)
+	if t == nil {
+		return nil, codeUnknownHandle
+	}
+	return t.dnsExchange(resolver, query, timeout)
+}
+
 func tunnelPathChanged(handle int32) int32 {
 	t := lookupTunnel(handle)
 	if t == nil {
@@ -206,17 +226,26 @@ func stealthStart(data []byte, boundIf uint32) (int32, uint16) {
 	return handle, instance.port
 }
 
-// stealthAlive: 1 while the relay runs, 0 once Xray stopped by itself.
-func stealthAlive(handle int32) int32 {
+func lookupStealth(handle int32) *stealthInstance {
 	engine.Lock()
 	defer engine.Unlock()
-	if engine.stealth == nil || engine.stealthHandle != handle {
+	if engine.stealth != nil && engine.stealthHandle == handle {
+		return engine.stealth
+	}
+	return nil
+}
+
+// stealthPathChanged pins the relay's next entry connections to boundIf
+// (0: not pinned) and closes the open ones, after a path change or a wake.
+// It runs outside the engine lock: a concurrent stop is caught by the
+// relay's stopped flag and the target's lock.
+func stealthPathChanged(handle int32, boundIf uint32) int32 {
+	relay := lookupStealth(handle)
+	if relay == nil {
 		return codeUnknownHandle
 	}
-	if engine.stealth.alive() {
-		return 1
-	}
-	return 0
+	relay.repath(boundIf)
+	return codeOK
 }
 
 func stealthStop(handle int32) {

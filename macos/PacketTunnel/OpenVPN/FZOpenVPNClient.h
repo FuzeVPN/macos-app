@@ -8,7 +8,8 @@
 // Network Extension settings with the shared RoutePlanner.
 //
 // Nothing here carries a key, a profile or an address back to Swift except
-// the tunnel addresses of FZOpenVPNTunnelPlan.
+// the tunnel addresses of FZOpenVPNTunnelPlan and the DNS replies of
+// exchangeTunnelDns.
 
 #import <Foundation/Foundation.h>
 #import <NetworkExtension/NetworkExtension.h>
@@ -144,6 +145,20 @@ typedef uint32_t (^FZOpenVPNInterfaceIndexProvider)(void);
 /// Re-applies the settings of the established tunnel through the settings
 /// handler (split-tunnel domains learned new addresses).
 - (void)reapplyTunnelSettings;
+
+/// Sends one DNS message (`query`, 12 to 512 bytes) from the tunnel address
+/// `source` to port 53 of `resolver` (numeric, same family) into the tunnel,
+/// as if the system had sent it, and returns the reply from that resolver
+/// to the same source port with the same ID; that reply never reaches the
+/// packet flow. One exchange at a time; blocks for at most `timeoutMs`
+/// (5000 at most), waiting for a previous exchange included: never call it
+/// on the main queue. nil without a reply, or when no tunnel carries the
+/// family.
+- (nullable NSData *)exchangeTunnelDns:(NSData *)query
+                                source:(NSString *)source
+                              resolver:(NSString *)resolver
+                             timeoutMs:(uint32_t)timeoutMs
+    NS_SWIFT_NAME(exchangeTunnelDns(_:source:resolver:timeoutMs:));
 
 /// Fixed-vocabulary diagnostics: stage, last_event, first_error,
 /// last_error, tun_failure (strings), reconnects (number), connected,

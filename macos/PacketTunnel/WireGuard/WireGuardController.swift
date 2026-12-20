@@ -10,7 +10,10 @@
 // reconnect, disconnect, suspend, identity notifications) or on its
 // concurrent status queue (trafficStatistics). Engine handles and runtime
 // state are guarded by `lock`; a generation counter makes every runtime
-// observation that raced with a stop harmless.
+// observation that raced with a stop harmless. Path changes arrive on the
+// path observer's queue and wakes on the system's wake thread, at the same
+// time as requests; `relayPathLock` serializes the Stealth relay's path
+// updates and is taken before `lock`, never inside it.
 
 import Foundation
 import os
@@ -80,6 +83,9 @@ final class WireGuardController: EngineController {
 
     let lock = NSLock()
     let runtimeQueue = DispatchQueue(label: "com.fuzevpn.mac.tunnel.wireguard.runtime", qos: .utility)
+    /// Serializes the relay's path updates: each reads the interface while
+    /// holding it, so that the last update applies the latest path.
+    private let relayPathLock = NSLock()
 
     // Guarded by `lock`.
     var tunnelHandle: Int32 = -1
@@ -185,10 +191,28 @@ final class WireGuardController: EngineController {
     }
 
     func defaultPathDidChange() {
+        // The relay first, so that the keepalives of the tunnel rebind below
+        // reach its entry over the new path.
+        repinRelay(logged: true)
         lock.lock()
         let handle = tunnelHandle
         lock.unlock()
         if handle >= 0 { FuzeEngine.pathChanged(handle) }
+    }
+
+    /// Pins the Stealth relay's next entry connections to the current
+    /// physical interface (0 when none is known: not pinned) and closes the
+    /// open ones. Called after a path change or a wake (`logged`), and once
+    /// after the relay starts for a change that found no relay to update.
+    func repinRelay(logged: Bool) {
+        relayPathLock.lock()
+        defer { relayPathLock.unlock() }
+        lock.lock()
+        let relay = stealthHandle
+        lock.unlock()
+        guard relay >= 0 else { return }
+        if logged { TunnelLog.wireguard.info("stealth path_changed") }
+        FuzeEngine.stealthPathChanged(relay, boundInterface: host.physicalInterfaceIndex())
     }
 
     func diagnosticSnapshot() -> [String: JSONValue] {
@@ -294,18 +318,16 @@ final class WireGuardController: EngineController {
     }
 
     /// One status sample: peer health, or the detection of an engine that
-    /// stopped by itself.
+    /// stopped by itself. The Stealth relay never stops by itself: an
+    /// unreachable entry shows as missing traffic (peer health).
     private func runtimeTick() {
         lock.lock()
         let handle = tunnelHandle
-        let relay = stealthHandle
         let expected = generation
         let kind = activeKind
         lock.unlock()
         guard handle >= 0 else { return }
-        let status = FuzeEngine.status(handle)
-        let relayAlive = relay < 0 || FuzeEngine.stealthAlive(relay) == 1
-        if case .success(let sample) = status, sample.stoppedCode == FuzeCode.ok, relayAlive {
+        if case .success(let sample) = FuzeEngine.status(handle), sample.stoppedCode == FuzeCode.ok {
             lock.lock()
             guard generation == expected else {
                 lock.unlock()
@@ -320,13 +342,12 @@ final class WireGuardController: EngineController {
             host.updatePeerHealth(healthy)
             return
         }
-        // The engine (or the Stealth relay) stopped without being asked to.
+        // The engine stopped without being asked to.
         guard stopEngines(ifGeneration: expected) else { return }
         TunnelLog.wireguard.error("wireguard engine_stopped")
         services.domainRoutes.clear()
         host.updatePeerHealth(nil)
-        let failure: WireGuardFailure = kind == .stealth && !relayAlive ? .stealthTransportFailure : .serviceFailure
-        host.engineDidStopUnexpectedly(owner: kind, error: failure.error())
+        host.engineDidStopUnexpectedly(owner: kind, error: WireGuardFailure.serviceFailure.error())
     }
 
     /// One peer health observation for `session.status` (nil = unknown).

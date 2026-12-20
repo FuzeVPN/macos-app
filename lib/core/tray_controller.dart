@@ -188,11 +188,14 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
     final hasProfile = _controller.profile != null;
     final profileLost = _hadProfile && !hasProfile;
     _hadProfile = hasProfile;
+    // So is a stop made outside the application (macOS: System Settings,
+    // the VPN menu, scutil), which the controller settles as a Disconnect.
     final stoppingOnPurpose =
         _controller.isStoppingVpn ||
         _controller.isSigningOut ||
         _controller.isInstallingUpdate ||
         _controller.isRevokingCurrentDevice ||
+        _controller.stoppedOutsideApp ||
         profileLost;
     if (stoppingOnPurpose) _intentionalStop = true;
     final intentional = _intentionalStop;

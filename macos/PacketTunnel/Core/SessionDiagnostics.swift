@@ -55,6 +55,15 @@ extension PacketTunnelProvider {
         stateLock.unlock()
         let protection = options.current
         let includeAllNetworks = protocolConfiguration.includeAllNetworks
+        let enforceRoutes = protocolConfiguration.enforceRoutes
+        // The kill switch holds when the session runs with the routing mode
+        // its protection requires: includeAllNetworks without a split policy,
+        // enforceRoutes and the blocking standby with one (TunnelRoutingMode).
+        let killSwitchHeld = TunnelRoutingMode.holdsKillSwitch(
+            killSwitch: protection.killSwitch,
+            splitActive: protection.split.isActive,
+            includeAllNetworks: includeAllNetworks,
+            enforceRoutes: enforceRoutes)
         let controller: EngineController? = currentOwner == .openvpn ? openVpn :
             currentOwner == .none ? nil : wireGuard
         let fragment = controller?.diagnosticSnapshot() ?? [:]
@@ -80,8 +89,12 @@ extension PacketTunnelProvider {
         var snapshot: [String: JSONValue] = [
             "owned_by_another_user": .bool(false),
             "kill_switch_requested": .bool(protection.killSwitch),
-            "kill_switch_verified": .bool(includeAllNetworks),
-            "traffic_blocked": .bool(!tunnel && includeAllNetworks),
+            "kill_switch_verified": .bool(killSwitchHeld),
+            "traffic_blocked": .bool(TunnelRoutingMode.blocksTraffic(
+                tunnelled: tunnel,
+                killSwitch: protection.killSwitch,
+                includeAllNetworks: includeAllNetworks,
+                enforceRoutes: enforceRoutes)),
         ]
         if let stage = fragment["phase"]?.stringValue, PacketTunnelProvider.reportStages.contains(stage) {
             snapshot["phase"] = .string(stage)
@@ -128,7 +141,7 @@ extension PacketTunnelProvider {
         checks.append(("service_availability", CheckResult.passed))
         let killSwitch: CheckResult
         if protection.killSwitch {
-            killSwitch = includeAllNetworks ? .passed : .failed
+            killSwitch = killSwitchHeld ? .passed : .failed
         } else {
             killSwitch = .skipped
         }

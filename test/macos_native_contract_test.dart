@@ -9,7 +9,11 @@
 //   `switch call.method`, and that switch dispatches nothing the contract
 //   does not list;
 // - every native-to-Dart call the Swift side sends is one Dart handles;
-// - every macOS-only error code is produced somewhere in the app.
+// - every macOS-only error code is produced somewhere in the app;
+// - the networkProtectionStatus reply carries the contract keys, and the
+//   prepare and connect methods that take `automaticResume` read it;
+// - the packet tunnel keeps the restore record of a restart and refuses a
+//   start without the application after a stop made outside it.
 //
 // Swift cannot be compiled on every development host, so these are textual
 // checks of the sources, kept deliberately strict about where they look.
@@ -211,6 +215,20 @@ Set<String> _sentToDart(String text) => {
     match[1]!,
 };
 
+/// The body of the function whose declaration starts with [signature] in
+/// [path] (comments removed).
+String _functionBody(String path, String signature) {
+  final text = _source(File(path));
+  final start = text.indexOf(signature);
+  expect(start, isNonNegative, reason: '$signature in $path');
+  final open = text.indexOf('{', start + signature.length);
+  return text.substring(open, _blockEnd(text, open));
+}
+
+const _provider = 'macos/PacketTunnel/Core/PacketTunnelProvider.swift';
+const _providerMessages =
+    'macos/PacketTunnel/Core/PacketTunnelProvider+Messages.swift';
+
 void main() {
   test('the macOS contract names Swift sources for every channel', () {
     expect(_channels, isNotEmpty);
@@ -308,5 +326,108 @@ void main() {
     }
     expect(registered.difference(names), isEmpty);
     expect(names.difference(registered), isEmpty);
+  });
+
+  group('networkProtectionStatus', () {
+    final contract = _macOS['networkProtectionStatus']! as Map<String, Object?>;
+    final keys = _strings(contract['keys']);
+    final macOSOnly = _strings(contract['macOSOnlyKeys']);
+    late final String body = _functionBody(
+      contract['native']! as String,
+      'func networkProtectionStatus(',
+    );
+
+    test('the Swift reply carries exactly the contract keys', () {
+      const declaration = 'let inactive: [String: JSONValue] = [';
+      final open = body.indexOf(declaration);
+      expect(open, isNonNegative);
+      final literal = body.substring(
+        open,
+        body.indexOf(']', open + declaration.length),
+      );
+      final replied = {
+        for (final match in RegExp(r'"(\w+)":\s*\.').allMatches(literal))
+          match[1]!,
+      };
+      expect(replied, keys);
+      final assigned = {
+        for (final match in RegExp(r'reply\["(\w+)"\]\s*=').allMatches(body))
+          match[1]!,
+      };
+      expect(assigned.difference(keys), isEmpty);
+    });
+
+    test('macOS-only keys are reply keys', () {
+      expect(keys.containsAll(macOSOnly), isTrue);
+    });
+
+    test('Dart reads every reply key', () {
+      final dart = File(contract['dart']! as String).readAsStringSync();
+      for (final key in keys) {
+        expect(dart, contains("value['$key']"), reason: key);
+      }
+      // Windows never sends the macOS-only keys: they default to false.
+      for (final key in macOSOnly) {
+        expect(dart, contains("value['$key'] ?? false"), reason: key);
+      }
+    });
+  });
+
+  test('the methods taking automaticResume read it', () {
+    final contract = _macOS['automaticResume']! as Map<String, Object?>;
+    final methods = (contract['methods']! as Map).cast<String, Object?>();
+    expect(methods, isNotEmpty);
+    for (final entry in methods.entries) {
+      final name = entry.key;
+      final channel = _channels.singleWhere((c) => c['name'] == name);
+      expect(
+        _strings(channel['methods']).containsAll(_strings(entry.value)),
+        isTrue,
+        reason: name,
+      );
+      final sources = [
+        for (final path in _strings(channel['native'])) ..._resolve(path),
+      ];
+      expect(
+        sources.any(
+          (file) => _literals(_source(file)).contains('automaticResume'),
+        ),
+        isTrue,
+        reason: '$name does not read automaticResume',
+      );
+    }
+  });
+
+  group('restore policy of the packet tunnel', () {
+    test('a stop seals, cancels and keeps the record of a restart', () {
+      final body = _functionBody(_provider, 'override func stopTunnel(');
+      expect(body, contains('restoreRecord.seal()'));
+      expect(body, contains('ledger.seal('));
+      expect(body, contains('cancellation.shutdown()'));
+      expect(body, contains('RestorePolicy.releasesAtStop'));
+      // A restart stops with a user or session reason too: no reason
+      // deletes the record by itself, only the policy's release does.
+      expect(body, isNot(contains('switch reason')));
+      expect(body, isNot(contains(RegExp(r'case\s+\.user'))));
+      expect(body, isNot(contains(RegExp(r'reason\s*[!=]='))));
+    });
+
+    test('a start without a request is decided before anything runs', () {
+      final body = _functionBody(_provider, 'override func startTunnel(');
+      final decided = body.indexOf('RestorePolicy.onDemandStart(');
+      expect(decided, isNonNegative);
+      for (final step in [
+        'FuzeEngine.installLogger()',
+        'localTrace.stage("broker_ready")',
+        'pathObserver.start',
+      ]) {
+        expect(body.indexOf(step), greaterThan(decided), reason: step);
+      }
+    });
+
+    test('nothing starts once the session stops', () {
+      final body = _functionBody(_providerMessages, 'func processSerial(');
+      expect(body.substring(1).trimLeft(), startsWith('if isStopping'));
+    });
   });
 }

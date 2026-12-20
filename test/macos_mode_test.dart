@@ -98,6 +98,8 @@ void main() {
       expect(PlatformFeatures.routeBasedLeakProtection, isTrue);
       expect(PlatformFeatures.commandShortcuts, isTrue);
       expect(PlatformFeatures.nativeApiResolver, isTrue);
+      expect(PlatformFeatures.systemVpnControls, isTrue);
+      expect(PlatformFeatures.apiUnderKillSwitch, isTrue);
     });
 
     test('Windows keeps every Windows feature', () {
@@ -114,6 +116,8 @@ void main() {
       expect(PlatformFeatures.trayVisibilitySetting, isFalse);
       expect(PlatformFeatures.routeBasedLeakProtection, isFalse);
       expect(PlatformFeatures.commandShortcuts, isFalse);
+      expect(PlatformFeatures.systemVpnControls, isFalse);
+      expect(PlatformFeatures.apiUnderKillSwitch, isFalse);
     });
   });
 

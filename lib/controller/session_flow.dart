@@ -193,7 +193,7 @@ extension AccountSessionFlow on AppController {
         _session.recoveryInProgress ||
         _runtimeVerificationPending ||
         isConnectionBusy ||
-        (requiresExplicitDisconnect && vpnStatus != VpnStatus.connected) ||
+        _savedSessionHeldByProtection ||
         runtimeOwnedByAnotherUser) {
       return;
     }
@@ -228,7 +228,7 @@ extension AccountSessionFlow on AppController {
         _session.signInInProgress ||
         isConnectionBusy ||
         _runtimeVerificationPending ||
-        (requiresExplicitDisconnect && vpnStatus != VpnStatus.connected) ||
+        _savedSessionHeldByProtection ||
         runtimeOwnedByAnotherUser) {
       return;
     }

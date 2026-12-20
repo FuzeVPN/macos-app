@@ -53,6 +53,16 @@ extension PacketTunnelProvider {
         "wireguard.resetAmneziaWgIdentity", "openvpn.deleteProfile",
     ]
 
+    /// The application's explicit Disconnect: a release (RestorePolicy).
+    static let releasingMethods: Set<String> = ["wireguard.disconnect", "openvpn.disconnect"]
+
+    /// Requests after which the application drives the recovery, or no
+    /// record remains: a pending replay of the restore record stops.
+    static func takesOverRecovery(_ method: String) -> Bool {
+        prepareMethods.contains(method) || cancellableMethods.contains(method) ||
+            recordClearingMethods.contains(method)
+    }
+
     /// Refused while AmneziaWG runs (PB Dispatch).
     static let amneziaWgExclusiveMethods: Set<String> = [
         "openvpn.importAndConnect", "openvpn.reconnect", "openvpn.prepareConnection",
@@ -122,6 +132,7 @@ extension PacketTunnelProvider {
         stateLock.lock()
         let accepted = pendingSerial < PacketTunnelProvider.maximumQueuedRequests
         if accepted { pendingSerial += 1 }
+        if accepted && PacketTunnelProvider.takesOverRecovery(request.method) { replayPending = false }
         stateLock.unlock()
         guard accepted else {
             DispatchQueue.global(qos: .userInitiated).async {
@@ -147,6 +158,20 @@ extension PacketTunnelProvider {
     /// start request and the restore record). Returns once it is complete,
     /// so the queue serializes engine operations like Windows' tunnel_mutex.
     func processSerial(_ request: TunnelRequest, completion: (TunnelReply) -> Void) {
+        if isStopping {
+            // Nothing starts once the session stops; a Disconnect still
+            // releases.
+            if PacketTunnelProvider.recordClearingMethods.contains(request.method) {
+                restoreRecord.delete()
+                if PacketTunnelProvider.releasingMethods.contains(request.method) { ledger.markReleased() }
+                completion(.success(request.id))
+            } else {
+                let code = PacketTunnelProvider.cancellableMethods.contains(request.method)
+                    ? "connection_cancelled" : "broker_unavailable"
+                completion(.failure(request.id, TunnelError(code)))
+            }
+            return
+        }
         let method = request.method
         let quiet = PacketTunnelProvider.isQuiet(method)
         if !quiet { localTrace.stage("request_decoded") }
@@ -219,7 +244,61 @@ extension PacketTunnelProvider {
             cancellation.end()
         }
         updateRestoreRecord(after: request, reply: reply, ownerBefore: ownerBefore)
+        if method.hasSuffix(".reconnect"), reply.ok, reply.result?.boolValue == false, !isStopping,
+           let replay = restoreFallback(for: request) {
+            // A session restarted without the application has no reconnect
+            // cache: the restore record of the same identity resumes it. A
+            // failed replay answers false, so the application runs its full
+            // connect; a cancellation or a stop of the session is answered
+            // as such, never as nothing to resume.
+            TunnelLog.provider.info("provider reconnect_from_record")
+            let replayed = route(replay)
+            if replayed.ok { return .success(request.id, .bool(true)) }
+            TunnelLog.provider.error(
+                "provider reconnect_from_record_failed \(replayed.error?.code ?? "unknown", privacy: .public)")
+            if let error = replayed.error, error.code == "connection_cancelled" {
+                return .failure(request.id, error)
+            }
+            if isStopping { return .failure(request.id, TunnelError("connection_cancelled")) }
+            return .success(request.id, .bool(false))
+        }
         return reply
+    }
+
+    /// The restore record, when a reconnect behind the kill switch names the
+    /// identity it was saved for. Only WireGuard and OpenVPN: Stealth
+    /// resumes through the application's full connect, AmneziaWG from its
+    /// saved profile. The reconnect's IPv4-only choice applies.
+    private func restoreFallback(for request: TunnelRequest) -> TunnelRequest? {
+        guard options.current.killSwitch, var record = restoreRecord.load() else { return nil }
+        var sameIdentity = false
+        switch (request.method, record.method) {
+        case ("wireguard.reconnect", "wireguard.connect"):
+            var asked = SecretKey.wireGuard(request.secret)
+            var kept = SecretKey.wireGuard(record.secret)
+            if let askedBinding = asked?.binding, let keptBinding = kept?.binding {
+                sameIdentity = keptBinding.matches(askedBinding)
+            }
+            asked?.wipe()
+            kept?.wipe()
+        case ("openvpn.reconnect", "openvpn.importAndConnect"):
+            var asked = OpenVpnSecret(request.secret)
+            var kept = OpenVpnSecret(record.secret)
+            if let askedBinding = asked?.binding, let keptBinding = kept?.binding {
+                sameIdentity = keptBinding.matches(askedBinding)
+            }
+            asked?.wipe()
+            kept?.wipe()
+        default:
+            break
+        }
+        guard sameIdentity else { return nil }
+        if let ipv4Only = ArgumentMap(request.args)?.values["ipv4Only"]?.boolValue,
+           var arguments = record.args?.objectValue {
+            arguments["ipv4Only"] = .bool(ipv4Only)
+            record.args = .object(arguments)
+        }
+        return record
     }
 
     /// Session-level part of a request before its controller sees it. A
@@ -346,12 +425,23 @@ extension PacketTunnelProvider {
         let method = request.method
         if PacketTunnelProvider.recordClearingMethods.contains(method) {
             restoreRecord.delete()
+            if PacketTunnelProvider.releasingMethods.contains(method) { ledger.markReleased() }
             return
+        }
+        // A request that ends after the stop began leaves the record to the
+        // stop. The seal refuses a save that races it, which is no reason to
+        // delete the record of a restart.
+        if isStopping { return }
+        if reply.ok && (PacketTunnelProvider.prepareMethods.contains(method) ||
+                        PacketTunnelProvider.cancellableMethods.contains(method)) {
+            // The application uses the session: an earlier Disconnect that
+            // did not stop it no longer releases it.
+            ledger.markRunning()
         }
         if reply.ok && PacketTunnelProvider.restorableMethods.contains(method) {
             // Only behind the kill switch may the provider reconnect by
             // itself; otherwise no key is kept at rest.
-            if !(options.current.killSwitch && restoreRecord.save(request)) {
+            if !options.current.killSwitch || (!restoreRecord.save(request) && !isStopping) {
                 restoreRecord.delete()
             }
             return
@@ -363,7 +453,7 @@ extension PacketTunnelProvider {
                arguments["ipv4Only"]?.boolValue != ipv4Only {
                 arguments["ipv4Only"] = .bool(ipv4Only)
                 record.args = .object(arguments)
-                if !restoreRecord.save(record) { restoreRecord.delete() }
+                if !restoreRecord.save(record) && !isStopping { restoreRecord.delete() }
             }
             return
         }

@@ -34,8 +34,7 @@ func eventually(t *testing.T, what string, condition func() bool) {
 }
 
 func TestTunnelLifecycleAndHandles(t *testing.T) {
-	index := loopbackIndex(t)
-	opened := useTestDevices(t, index, func(context.Context) bool { return true })
+	opened := useTestDevices(t, func(context.Context) bool { return true })
 	logs := recordLogs(t)
 
 	profile := []byte(awgFixture)
@@ -90,7 +89,7 @@ func TestTunnelLifecycleAndHandles(t *testing.T) {
 }
 
 func TestTunnelStartFailures(t *testing.T) {
-	opened := useTestDevices(t, loopbackIndex(t), func(context.Context) bool { return false })
+	opened := useTestDevices(t, func(context.Context) bool { return false })
 	logs := recordLogs(t)
 	for _, tc := range []struct {
 		kind    tunnelKind
@@ -130,7 +129,7 @@ func TestTunnelStartFailures(t *testing.T) {
 // The utun fails under a running device: the device closes itself and the
 // status reports engine_stopped with the last counters.
 func TestTunnelReportsSelfStop(t *testing.T) {
-	opened := useTestDevices(t, loopbackIndex(t), func(ctx context.Context) bool {
+	opened := useTestDevices(t, func(ctx context.Context) bool {
 		<-ctx.Done()
 		return false
 	})
@@ -162,10 +161,10 @@ func TestTunnelReportsSelfStop(t *testing.T) {
 // fuze_stop_all overtakes a start in progress: the start stops what it
 // opened and reports engine_stopped. A concurrent start is busy meanwhile.
 func TestStopAllOvertakesAStart(t *testing.T) {
-	opened := useTestDevices(t, loopbackIndex(t), func(context.Context) bool { return false })
+	opened := useTestDevices(t, func(context.Context) bool { return false })
 	inner := openTunnelDevice
 	entered, release := make(chan struct{}), make(chan struct{})
-	openTunnelDevice = func(fd int32) (tun.Device, uint32, error) {
+	openTunnelDevice = func(fd int32) (tun.Device, error) {
 		close(entered)
 		<-release
 		return inner(fd)
@@ -194,8 +193,169 @@ func TestStopAllOvertakesAStart(t *testing.T) {
 	}
 }
 
+// fuze_tunnel_dns_exchange: arguments, profile resolvers, the reply taken
+// out of the tunnel, no reply in time, and a stop while a question waits.
+func TestTunnelDNSExchangeCodes(t *testing.T) {
+	opened := useTestDevices(t, func(context.Context) bool { return false })
+	logs := recordLogs(t)
+	handle := tunnelStart(kindWireGuard, 7, []byte(wgFixture))
+	if handle < 0 {
+		t.Fatal(handle)
+	}
+	<-opened
+	query := []byte{0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x01, 0x00, 0x01}
+	for _, tc := range []struct {
+		name, resolver string
+		query          []byte
+		timeout        time.Duration
+	}{
+		{"unknown resolver", "10.66.0.9", query, time.Second},
+		{"not an address", "resolver", query, time.Second},
+		{"zone", "fd66::1%lo0", query, time.Second},
+		{"mapped", "::ffff:10.66.0.1", query, time.Second},
+		{"short query", "10.66.0.1", query[:11], time.Second},
+		{"long query", "10.66.0.1", make([]byte, tapMaxQuery+1), time.Second},
+		{"no timeout", "10.66.0.1", query, 0},
+		{"long timeout", "10.66.0.1", query, 6 * time.Second},
+	} {
+		if _, code := tunnelDNSExchange(handle, tc.resolver, tc.query, tc.timeout); code != codeInvalidConfig {
+			t.Fatalf("%s: %d", tc.name, code)
+		}
+	}
+	if _, code := tunnelDNSExchange(handle+1, "10.66.0.1", query, time.Second); code != codeUnknownHandle {
+		t.Fatalf("unknown handle: %d", code)
+	}
+	started := time.Now()
+	if _, code := tunnelDNSExchange(handle, "10.66.0.1", query, 100*time.Millisecond); code != codeNetwork {
+		t.Fatalf("no reply: %d", code)
+	}
+	if time.Since(started) > 2*time.Second {
+		t.Fatal("the timeout was not kept")
+	}
+
+	// The documentation endpoint never answers: hand the reply to the tap
+	// as the device's write path would.
+	live := lookupTunnel(handle)
+	for _, resolver := range []string{"10.66.0.1", "fd66::1"} {
+		type result struct {
+			reply []byte
+			code  int32
+		}
+		done := make(chan result, 1)
+		go func() {
+			reply, code := tunnelDNSExchange(handle, resolver, query, 5*time.Second)
+			done <- result{reply, code}
+		}()
+		var key tapKey
+		eventually(t, "a pending question", func() bool {
+			live.tap.mu.Lock()
+			defer live.tap.mu.Unlock()
+			for pending := range live.tap.waiters {
+				key = pending
+				return true
+			}
+			return false
+		})
+		want := netip.MustParseAddr(map[string]string{"10.66.0.1": "10.66.0.2", "fd66::1": "fd66::2"}[resolver])
+		if key.local.Addr() != want || key.resolver.String() != resolver || key.id != 0x1234 {
+			t.Fatalf("unexpected question %+v", key)
+		}
+		answer := append([]byte(nil), query...)
+		answer[2] |= 0x80
+		packet, _ := buildUDPPacket(netip.AddrPortFrom(key.resolver, dnsPort), key.local, answer)
+		if !live.tap.offer(packet) {
+			t.Fatal("the reply was not taken")
+		}
+		select {
+		case got := <-done:
+			if got.code != codeOK || string(got.reply) != string(answer) {
+				t.Fatalf("unexpected result %+v", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("the reply was not returned")
+		}
+	}
+
+	// A stop releases a waiting question at once.
+	done := make(chan int32, 1)
+	go func() {
+		_, code := tunnelDNSExchange(handle, "10.66.0.1", query, 5*time.Second)
+		done <- code
+	}()
+	eventually(t, "a pending question", func() bool { return live.tap.pending.Load() == 1 })
+	tunnelStop(handle)
+	select {
+	case code := <-done:
+		if code != codeEngineStopped {
+			t.Fatalf("a stop gave %d", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the stop did not release the question")
+	}
+	if _, code := tunnelDNSExchange(handle, "10.66.0.1", query, time.Second); code != codeUnknownHandle {
+		t.Fatalf("a stopped handle answered %d", code)
+	}
+	if _, code := live.dnsExchange(netip.MustParseAddr("10.66.0.1"), query, time.Second); code != codeEngineStopped ||
+		live.tap.pending.Load() != 0 {
+		t.Fatal("a stopped tunnel queued a question")
+	}
+	for _, code := range logs.all() {
+		if code == logProbeDNSFailed || code == logTapWakeFailed {
+			t.Fatalf("an exchange logged %s", code)
+		}
+	}
+}
+
+// A device that closed itself fails its questions with engine_stopped.
+func TestTunnelDNSExchangeAfterSelfStop(t *testing.T) {
+	opened := useTestDevices(t, func(context.Context) bool { return false })
+	handle := tunnelStart(kindWireGuard, 7, []byte(wgFixture))
+	if handle < 0 {
+		t.Fatal(handle)
+	}
+	(<-opened).breakDevice()
+	eventually(t, "engine_stopped", func() bool {
+		status, code := tunnelStatusGet(handle)
+		return code == codeOK && status.stoppedCode == codeEngineStopped
+	})
+	query := []byte{0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x01, 0x00, 0x01}
+	if _, code := tunnelDNSExchange(handle, "10.66.0.1", query, time.Second); code != codeEngineStopped {
+		t.Fatalf("a self-stopped tunnel answered %d", code)
+	}
+	tunnelStop(handle)
+}
+
+// A resolver of a family the tunnel has no address of is refused at once,
+// without queueing the question.
+func TestTunnelDNSExchangeNeedsAnAddressOfTheResolverFamily(t *testing.T) {
+	opened := useTestDevices(t, func(context.Context) bool { return false })
+	ipv4Only := strings.Replace(wgFixture, `"addresses":["10.66.0.2/32","fd66::2/128"]`,
+		`"addresses":["10.66.0.2/32"]`, 1)
+	if ipv4Only == wgFixture {
+		t.Fatal("the fixture kept its IPv6 address")
+	}
+	handle := tunnelStart(kindWireGuard, 7, []byte(ipv4Only))
+	if handle < 0 {
+		t.Fatal(handle)
+	}
+	<-opened
+	live := lookupTunnel(handle)
+	query := []byte{0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x01, 0x00, 0x01}
+	started := time.Now()
+	if _, code := tunnelDNSExchange(handle, "fd66::1", query, 5*time.Second); code != codeInvalidConfig {
+		t.Fatalf("an IPv6 resolver without an IPv6 address gave %d", code)
+	}
+	if time.Since(started) > time.Second || live.tap.pending.Load() != 0 {
+		t.Fatal("the question was queued")
+	}
+	if _, code := tunnelDNSExchange(handle, "10.66.0.1", query, 100*time.Millisecond); code != codeNetwork {
+		t.Fatalf("the IPv4 resolver gave %d", code)
+	}
+	tunnelStop(handle)
+}
+
 func TestHandleCounterExhaustion(t *testing.T) {
-	useTestDevices(t, loopbackIndex(t), func(context.Context) bool { return false })
+	useTestDevices(t, func(context.Context) bool { return false })
 	engine.Lock()
 	saved := engine.nextHandle
 	engine.nextHandle = math.MaxInt32 - 1
@@ -243,7 +403,7 @@ func fakeRelay(t *testing.T, port uint16) int32 {
 }
 
 func TestWireGuardLoopbackEndpointNeedsTheLiveRelay(t *testing.T) {
-	useTestDevices(t, loopbackIndex(t), func(context.Context) bool { return false })
+	useTestDevices(t, func(context.Context) bool { return false })
 	logs := recordLogs(t)
 	behindRelay := func(port string) []byte {
 		return []byte(strings.Replace(wgFixture, "198.51.100.7:51820", "127.0.0.1:"+port, 1))
@@ -253,7 +413,7 @@ func TestWireGuardLoopbackEndpointNeedsTheLiveRelay(t *testing.T) {
 		t.Fatal("a loopback endpoint was accepted without a relay")
 	}
 	relay := fakeRelay(t, 41000)
-	if stealthAlive(relay) != 1 {
+	if r := lookupStealth(relay); r == nil || !r.alive() {
 		t.Fatal("the relay is not alive")
 	}
 	if handle, _ := stealthStart([]byte(stealthFixture), 0); handle != codeBusy {
@@ -268,13 +428,37 @@ func TestWireGuardLoopbackEndpointNeedsTheLiveRelay(t *testing.T) {
 	}
 	tunnelStop(handle)
 	stealthStop(relay)
-	if stealthAlive(relay) != codeUnknownHandle {
+	if lookupStealth(relay) != nil || stealthPathChanged(relay, 0) != codeUnknownHandle {
 		t.Fatal("a stopped relay is still known")
 	}
 	if code := tunnelStart(kindWireGuard, 7, behindRelay("41000")); code != codeInvalidConfig {
 		t.Fatal("the endpoint of a stopped relay was accepted")
 	}
 	stealthStop(relay)
+}
+
+// A path change reaches the live relay only: its next dials use the new
+// interface. Unknown and stopped handles are refused, as for the tunnel.
+func TestStealthPathChangedNeedsTheLiveRelay(t *testing.T) {
+	useTestDevices(t, func(context.Context) bool { return false })
+	if code := stealthPathChanged(0, 7); code != codeUnknownHandle {
+		t.Fatalf("a path change without a relay returned %d", code)
+	}
+	relay := fakeRelay(t, 41000)
+	instance := lookupStealth(relay)
+	if stealthPathChanged(relay+1, 7) != codeUnknownHandle || instance.target.path.Load().index != 0 {
+		t.Fatal("another handle changed the relay's path")
+	}
+	if stealthPathChanged(relay, 7) != codeOK || instance.target.path.Load().index != 7 {
+		t.Fatal("the live relay kept its interface")
+	}
+	if stealthPathChanged(relay, 0) != codeOK || instance.target.path.Load().index != 0 || !instance.alive() {
+		t.Fatal("an unpinned path was refused or stopped the relay")
+	}
+	stopAll()
+	if stealthPathChanged(relay, 7) != codeUnknownHandle || instance.target.path.Load().index != 0 {
+		t.Fatal("a stopped relay accepted a path change")
+	}
 }
 
 func TestEngineInfoMatchesTheModules(t *testing.T) {
@@ -309,7 +493,9 @@ func TestEngineInfoMatchesTheModules(t *testing.T) {
 }
 
 func TestConcurrentCallsAreSafe(t *testing.T) {
-	useTestDevices(t, loopbackIndex(t), func(context.Context) bool { return false })
+	useTestDevices(t, func(context.Context) bool { return false })
+	// A live relay: path changes race with the stops below.
+	relay := fakeRelay(t, 41000)
 	var wg sync.WaitGroup
 	for i := range 8 {
 		wg.Go(func() {
@@ -317,7 +503,7 @@ func TestConcurrentCallsAreSafe(t *testing.T) {
 			for range 20 {
 				tunnelStatusGet(handle)
 				tunnelPathChanged(handle)
-				stealthAlive(int32(i))
+				stealthPathChanged(relay, uint32(i))
 			}
 			if i%2 == 0 {
 				stopAll()
@@ -330,7 +516,7 @@ func TestConcurrentCallsAreSafe(t *testing.T) {
 	stopAll()
 	engine.Lock()
 	defer engine.Unlock()
-	if engine.tunnel != nil || engine.tunnelStarting || engine.stealthStarting {
+	if engine.tunnel != nil || engine.stealth != nil || engine.tunnelStarting || engine.stealthStarting {
 		t.Fatal("the engine state leaked")
 	}
 }

@@ -239,17 +239,17 @@ extension WireGuardController {
 
         // Endpoint candidates (PrepareWireGuardEndpoints) or the Stealth relay.
         var candidates: [String] = []
-        var relay: Int32 = -1
         if let stealth = stealth {
             switch startStealthRelay(stealth.transport, endpoint: configuration.endpoint, deadline: connectionDeadline) {
             case .failure(let failure):
                 return failure
             case .success(let started):
-                relay = started.handle
                 lock.lock()
-                stealthHandle = relay
+                stealthHandle = started.handle
                 activeKind = owner
                 lock.unlock()
+                // A path change during the start found no relay to update.
+                repinRelay(logged: false)
                 candidates = ["127.0.0.1:\(started.port)"]
             }
         } else if endpoint.numeric {
@@ -273,15 +273,23 @@ extension WireGuardController {
             if candidates.isEmpty { return .ipv4Unavailable }
         }
 
-        // Split-tunnel domains: best effort, inside the connection budget.
+        // Split-tunnel domains are asked to the VPN resolvers through the
+        // tunnel once it is up: the provider's own sockets cannot enter it,
+        // so each question goes through the engine of the current handle.
         let endpointHosts = stealth.map { [$0.transport.address] } ??
             candidates.compactMap { WireGuardEndpoint.parse($0)?.host }
-        let domainContext = SplitDomainRoutes.Context(policy: protection.split, ipv4Only: protection.ipv4Only,
-                                                      vpnDns: effectiveDns, endpointHosts: endpointHosts)
-        if !protection.split.domains.isEmpty && !cancellation.isRequested {
-            services.domainRoutes.resolve(domainContext, deadline: min(MonotonicClock.nowMs() + DirectResolver.lookupBudgetMs,
-                                                                       connectionDeadline))
-        }
+        let domainContext = SplitDomainRoutes.Context(
+            policy: protection.split, ipv4Only: protection.ipv4Only, vpnDns: effectiveDns,
+            endpointHosts: endpointHosts,
+            exchange: { [weak self] resolver, query, deadline -> [UInt8]? in
+                guard let self = self else { return nil }
+                self.lock.lock()
+                let handle = self.tunnelHandle
+                self.lock.unlock()
+                guard handle >= 0 else { return nil }
+                return FuzeEngine.dnsExchange(handle, resolver: resolver, query: query, deadline: deadline)
+            },
+            workers: SplitDomainRoutes.maximumWorkers)
 
         // Tunnel settings, once for every candidate. Applying them stops the
         // standby drain before the engine takes the utun.
@@ -314,7 +322,7 @@ extension WireGuardController {
             if budget == 0 { break }
             let outcome = attemptCandidate(
                 candidate, index: index, count: candidates.count, budget: budget,
-                attemptsDeadline: attemptsDeadline, descriptor: descriptor, relay: relay,
+                attemptsDeadline: attemptsDeadline, descriptor: descriptor,
                 configuration: configuration, effectiveDns: effectiveDns, keepalive: keepalive,
                 secret: secret, owner: owner, failure: &failure, stats: &connectedStats)
             if outcome == .connected {
@@ -324,6 +332,30 @@ extension WireGuardController {
             if outcome == .failed { break }
         }
         if !connected { return failure == .none ? .handshakeFailure : failure }
+
+        // Split-tunnel domains, before the session is announced: in include
+        // mode a domain uses the physical network until this lookup ends.
+        // Best effort, inside the connection budget less the cleanup reserve
+        // (with no time left, the first refresh learns them); a cancellation
+        // during the lookup ends the attempt.
+        if !protection.split.domains.isEmpty {
+            if cancellation.isRequested { return .connectionCancelled }
+            let lookupDeadline = min(MonotonicClock.nowMs() + DirectResolver.lookupBudgetMs, attemptsDeadline)
+            if lookupDeadline > MonotonicClock.nowMs() {
+                let token = cancellation
+                var connecting = domainContext
+                connecting.cancelled = { token.isRequested }
+                let grew = services.domainRoutes.resolve(connecting, deadline: lookupDeadline)
+                if cancellation.isRequested { return .connectionCancelled }
+                if grew {
+                    let domainPlan = RoutePlanner.tunnelPlan(protection, addressing: addressing,
+                                                             learned: services.domainRoutes.prefixes)
+                    if applySettingsAndWait(RoutePlanner.networkSettings(domainPlan)) != nil {
+                        TunnelLog.wireguard.error("wireguard domain_routes_apply_failed")
+                    }
+                }
+            }
+        }
 
         // Connected: activate peer health and the runtime.
         let now = MonotonicClock.nowMs()
@@ -354,7 +386,7 @@ extension WireGuardController {
     /// One candidate (the TryWireGuardEndpoints attempt of ConnectTunnel).
     private func attemptCandidate(
         _ candidate: String, index: Int, count: Int, budget: UInt64, attemptsDeadline: UInt64,
-        descriptor: Int32, relay: Int32, configuration: WireGuardConfiguration, effectiveDns: [String],
+        descriptor: Int32, configuration: WireGuardConfiguration, effectiveDns: [String],
         keepalive: Int64, secret: SecretKey, owner: TunnelOwner,
         failure: inout WireGuardFailure, stats connectedStats: inout WireGuardPeerStats
     ) -> AttemptOutcome {
@@ -418,8 +450,7 @@ extension WireGuardController {
         // The utun was found before the start: the adapter is open.
         stage = "peer_ready"
         let waitStarted = MonotonicClock.nowMs()
-        let authenticated = waitForTraffic(handle, relay: relay, attemptsDeadline: attemptsDeadline,
-                                           observation: observation) && relayAlive(relay)
+        let authenticated = waitForTraffic(handle, attemptsDeadline: attemptsDeadline, observation: observation)
         handshakeWaitMs = MonotonicClock.nowMs() &- waitStarted
         if !authenticated || cancellation.isRequested {
             // A cancelled candidate is cleaned up like a failed one; the
@@ -429,19 +460,9 @@ extension WireGuardController {
             failure = cancelled ? .connectionCancelled : .handshakeFailure
             return finish(cancelled ? .failed : .retry)
         }
-        if relay >= 0 && (cancellation.isRequested || !relayAlive(relay)) {
-            let cancelled = cancellation.isRequested
-            stop(handle)
-            failure = cancelled ? .connectionCancelled : .stealthTransportFailure
-            return finish(.failed)
-        }
         connectedStats = observation.stats
         stage = "connected"
         return finish(.connected)
-    }
-
-    private func relayAlive(_ relay: Int32) -> Bool {
-        relay < 0 || FuzeEngine.stealthAlive(relay) == 1
     }
 
     // MARK: Waits (wireguard_endpoint.h)
@@ -483,11 +504,11 @@ extension WireGuardController {
 
     /// WaitForWireGuardTraffic: a handshake, then received traffic under
     /// that same handshake.
-    private func waitForTraffic(_ handle: Int32, relay: Int32, attemptsDeadline: UInt64,
+    private func waitForTraffic(_ handle: Int32, attemptsDeadline: UInt64,
                                 observation: PeerObservation) -> Bool {
         let solicit = { FuzeEngine.solicit(handle) }
         let running = { () -> Bool in
-            !self.cancellation.isRequested && !observation.stopped && self.relayAlive(relay)
+            !self.cancellation.isRequested && !observation.stopped
         }
         guard waitForHandshake(windowMs: WireGuardController.handshakeWindowMs, attemptDeadline: attemptsDeadline,
                                solicit: solicit, read: { self.observe(handle, observation) },

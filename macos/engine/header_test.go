@@ -114,8 +114,8 @@ func TestHeaderPrototypesMatchTheExports(t *testing.T) {
 		declared[match[2]] = normalizeC(match[1], false) + " " + match[2] + "(" + strings.Join(params, ", ") + ")"
 	}
 	exported, _ := exportedSignatures(t)
-	if len(exported) != 13 {
-		t.Fatalf("expected 13 exports, found %d", len(exported))
+	if len(exported) != 16 {
+		t.Fatalf("expected 16 exports, found %d", len(exported))
 	}
 	if !maps.Equal(declared, exported) {
 		for name, signature := range exported {
