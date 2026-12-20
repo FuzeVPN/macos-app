@@ -14,11 +14,15 @@ package main
 #cgo CFLAGS: -I${SRCDIR}/include
 #define FUZEENGINE_CGO_PREAMBLE 1
 #include <stdlib.h>
+#include <string.h>
 #include "fuzeengine.h"
 */
 import "C"
 
-import "unsafe"
+import (
+	"time"
+	"unsafe"
+)
 
 // copyProfile copies the caller's buffer into Go memory; the engine clears
 // the copy once decoded. A NULL, empty or oversized buffer gives nil, which
@@ -82,6 +86,70 @@ func fuze_tunnel_path_changed(handle C.int32_t) C.int32_t {
 	return C.int32_t(tunnelPathChanged(int32(handle)))
 }
 
+// cText reads a numeric address argument (at most 64 bytes are read).
+func cText(text *C.char) string {
+	return C.GoStringN(text, C.int(C.strnlen(text, 64)))
+}
+
+// copyOut copies data to the caller's buffer of capacity bytes; false when
+// it does not fit.
+func copyOut(target *C.uint8_t, capacity C.size_t, data []byte) bool {
+	if C.size_t(len(data)) > capacity {
+		return false
+	}
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(target)), len(data)), data)
+	return true
+}
+
+//export fuze_tunnel_dns_exchange
+func fuze_tunnel_dns_exchange(handle C.int32_t, resolver *C.char, query *C.uint8_t, queryLength C.size_t,
+	reply *C.uint8_t, capacity C.size_t, timeoutMs C.uint32_t) C.int32_t {
+	if resolver == nil || query == nil || reply == nil || queryLength == 0 || queryLength > tapMaxQuery ||
+		capacity == 0 {
+		return C.int32_t(codeInvalidConfig)
+	}
+	message := C.GoBytes(unsafe.Pointer(query), C.int(queryLength))
+	answer, code := tunnelDNSExchange(int32(handle), cText(resolver), message,
+		time.Duration(timeoutMs)*time.Millisecond)
+	if code != codeOK {
+		return C.int32_t(code)
+	}
+	if !copyOut(reply, capacity, answer) {
+		return C.int32_t(codeInvalidConfig)
+	}
+	return C.int32_t(len(answer))
+}
+
+//export fuze_dns_packet_build
+func fuze_dns_packet_build(source, resolver *C.char, query *C.uint8_t, queryLength C.size_t,
+	packet *C.uint8_t, capacity C.size_t) C.int32_t {
+	if source == nil || resolver == nil || query == nil || packet == nil || queryLength == 0 ||
+		queryLength > tapMaxQuery {
+		return C.int32_t(codeInvalidConfig)
+	}
+	built, code := dnsQueryPacket(cText(source), cText(resolver), C.GoBytes(unsafe.Pointer(query), C.int(queryLength)))
+	if code != codeOK || !copyOut(packet, capacity, built) {
+		return C.int32_t(codeInvalidConfig)
+	}
+	return C.int32_t(len(built))
+}
+
+//export fuze_dns_packet_reply
+func fuze_dns_packet_reply(question *C.uint8_t, questionLength C.size_t, packet *C.uint8_t, length C.size_t,
+	reply *C.uint8_t, capacity C.size_t) C.int32_t {
+	if question == nil || packet == nil || reply == nil || questionLength == 0 || length == 0 ||
+		questionLength > 0xffff || length > 0xffff {
+		return C.int32_t(codeInvalidConfig)
+	}
+	// Views of the caller's buffers, never retained: only a match is copied.
+	payload, ok := dnsReplyPayload(unsafe.Slice((*byte)(unsafe.Pointer(question)), int(questionLength)),
+		unsafe.Slice((*byte)(unsafe.Pointer(packet)), int(length)))
+	if !ok || !copyOut(reply, capacity, payload) {
+		return 0
+	}
+	return C.int32_t(len(payload))
+}
+
 //export fuze_tunnel_stop
 func fuze_tunnel_stop(handle C.int32_t) {
 	tunnelStop(int32(handle))
@@ -101,9 +169,9 @@ func fuze_stealth_start(profile *C.uint8_t, length C.size_t, boundIfIndex C.uint
 	return C.int32_t(handle)
 }
 
-//export fuze_stealth_alive
-func fuze_stealth_alive(handle C.int32_t) C.int32_t {
-	return C.int32_t(stealthAlive(int32(handle)))
+//export fuze_stealth_path_changed
+func fuze_stealth_path_changed(handle C.int32_t, boundIfIndex C.uint32_t) C.int32_t {
+	return C.int32_t(stealthPathChanged(int32(handle), uint32(boundIfIndex)))
 }
 
 //export fuze_stealth_stop

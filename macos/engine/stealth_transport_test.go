@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -44,6 +45,7 @@ func TestStealthLoopbackTransport(t *testing.T) {
 		"raw": stealthFixture, "xhttp": stealthXHTTPFixture,
 		"relay-raw": stealthFixture, "relay-xhttp": stealthXHTTPFixture,
 		"lifecycle-raw": stealthFixture, "lifecycle-xhttp": stealthXHTTPFixture,
+		"repath-raw": stealthFixture, "repath-xhttp": stealthXHTTPFixture,
 	}
 	if mode := os.Getenv(childMode); mode != "" {
 		fixture, ok := fixtures[mode]
@@ -55,6 +57,8 @@ func TestStealthLoopbackTransport(t *testing.T) {
 			checkRelay(t, fixture)
 		case strings.HasPrefix(mode, "lifecycle-"):
 			checkStealthLifecycle(t, fixture)
+		case strings.HasPrefix(mode, "repath-"):
+			checkRelayRepath(t, fixture)
 		default:
 			checkLoopbackTransport(t, fixture)
 		}
@@ -189,13 +193,13 @@ func (r testRelay) Dial(network, address string) (net.Conn, error) {
 	return nil, errors.New("unexpected test destination")
 }
 
-// A full VLESS/REALITY round trip of a WireGuard-sized datagram and reply.
-func checkRelay(t *testing.T, fixture string) {
+// startTestEntry runs an in-process REALITY/VLESS entry for cfg, with a
+// fresh REALITY key, on a free loopback port. Its freedom outbound sends
+// the relayed UDP through Xray's process-wide system dialer: route installs
+// the test dialer, once the entry's address is known and before the entry
+// starts.
+func startTestEntry(t *testing.T, cfg *stealthConfig, route func(entry netip.AddrPort)) {
 	t.Helper()
-	cfg, err := decodeStealth([]byte(fixture))
-	if err != nil {
-		t.Fatal(err)
-	}
 	key, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -205,19 +209,13 @@ func checkRelay(t *testing.T, fixture string) {
 	site.EnableHTTP2 = true
 	site.Config.ErrorLog = log.New(io.Discard, "", 0)
 	site.StartTLS()
-	defer site.Close()
-	node, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer node.Close()
+	t.Cleanup(site.Close)
 	probe, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := probe.Addr().(*net.TCPAddr).Port
-	relay := testRelay{probe.Addr().String(), node.LocalAddr().String()}
-	internet.UseAlternativeSystemDialer(internet.WithAdapter(relay))
+	entry := probe.Addr().(*net.TCPAddr).AddrPort()
+	route(entry)
 	security := serial.ToTypedMessage(&reality.Config{
 		Type: "tcp", Dest: site.Listener.Addr().String(), ServerNames: []string{cfg.ServerName},
 		PrivateKey: key.Bytes(), ShortIds: [][]byte{cfg.shortID[:]},
@@ -235,7 +233,7 @@ func checkRelay(t *testing.T, fixture string) {
 		App: cfg.xray(32000).App,
 		Inbound: []*core.InboundHandlerConfig{{
 			ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
-				PortList: &xnet.PortList{Range: []*xnet.PortRange{xnet.SinglePortRange(xnet.Port(port))}},
+				PortList: &xnet.PortList{Range: []*xnet.PortRange{xnet.SinglePortRange(xnet.Port(entry.Port()))}},
 				Listen:   xnet.NewIPOrDomain(xnet.LocalHostIP), StreamSettings: stream,
 			}),
 			ProxySettings: serial.ToTypedMessage(&vlessin.Config{
@@ -256,7 +254,64 @@ func checkRelay(t *testing.T, fixture string) {
 	if err = server.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer server.Close()
+	t.Cleanup(func() { server.Close() })
+}
+
+// relayRoundTrip sends a WireGuard-sized datagram through the relay to the
+// node, which answers it. A datagram that lands in a session being torn
+// down is lost, so the datagram is sent again until a reply comes back;
+// copies of earlier datagrams that reach the node late are skipped.
+func relayRoundTrip(t *testing.T, peer, node *net.UDPConn, mark byte) {
+	t.Helper()
+	datagram := make([]byte, 148)
+	datagram[0] = mark
+	reply := make([]byte, 92)
+	reply[0] = mark | 0x80
+	buf := make([]byte, 2048)
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
+		if _, err := peer.Write(datagram); err != nil {
+			t.Fatal(err)
+		}
+		var addr *net.UDPAddr
+		for addr == nil {
+			node.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+			n, from, err := node.ReadFromUDP(buf)
+			if err != nil {
+				break
+			}
+			if bytes.Equal(buf[:n], datagram) {
+				addr = from
+			}
+		}
+		if addr == nil {
+			continue
+		}
+		if _, err := node.WriteToUDP(reply, addr); err != nil {
+			t.Fatal(err)
+		}
+		peer.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		if n, err := peer.Read(buf); err == nil && bytes.Equal(buf[:n], reply) {
+			return
+		}
+	}
+	t.Fatalf("no round trip through the relay (datagram %d)", mark)
+}
+
+// A full VLESS/REALITY round trip of a WireGuard-sized datagram and reply.
+func checkRelay(t *testing.T, fixture string) {
+	t.Helper()
+	cfg, err := decodeStealth([]byte(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	startTestEntry(t, cfg, func(entry netip.AddrPort) {
+		internet.UseAlternativeSystemDialer(internet.WithAdapter(testRelay{entry.String(), node.LocalAddr().String()}))
+	})
 	client, guard, localPort, err := startXray(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -291,9 +346,124 @@ func checkRelay(t *testing.T, fixture string) {
 	}
 }
 
-// The engine's own dialer and stop sequence: the relay dials only its
-// entry (here a loopback listener), and stopping it closes the entry
-// connections, releases the XHTTP pool and the port, and refuses new dials.
+// entryRoute sends the relay's TCP through the engine's own dialer, and the
+// UDP that the in-process entry relays straight to the node: both ends of
+// the test share Xray's system dialer.
+type entryRoute struct{ node string }
+
+func (r entryRoute) Dial(ctx context.Context, source xnet.Address, dest xnet.Destination,
+	sockopt *internet.SocketConfig) (net.Conn, error) {
+	if dest.Network == xnet.Network_UDP {
+		if dest.NetAddr() != "198.51.100.35:51820" {
+			return nil, errors.New("unexpected test destination")
+		}
+		return net.Dial("udp4", r.node)
+	}
+	return globalStealthDialer.Dial(ctx, source, dest, sockopt)
+}
+
+func (entryRoute) DestIpAddress() net.IP { return nil }
+
+func trackedConnections(target *stealthTarget) []uint64 {
+	target.mu.Lock()
+	defer target.mu.Unlock()
+	return slices.Collect(maps.Keys(target.conns))
+}
+
+// A path change on an established REALITY/VLESS session: the relay closes
+// the entry connection, dials a new one pinned to the new interface through
+// the engine's dialer, and datagrams make the round trip again.
+func checkRelayRepath(t *testing.T, fixture string) {
+	cfg, err := decodeStealth([]byte(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	var entry netip.AddrPort
+	startTestEntry(t, cfg, func(address netip.AddrPort) {
+		entry = address
+		// Installed first, so that runStealth keeps the route below.
+		useStealthDialer()
+		internet.UseAlternativeSystemDialer(entryRoute{node.LocalAddr().String()})
+	})
+	cfg.Address, cfg.Port = entry.Addr(), entry.Port()
+	pins := &pinRecorder{apply: pinSocket}
+	target := newTarget(entry, cfg.MaxParallelConnections, 0)
+	target.pin = pins.pin
+	instance, code := runStealth(cfg, target)
+	if code != codeOK {
+		t.Fatal("relay did not start")
+	}
+	defer instance.stop()
+	peer, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(instance.port)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	relayRoundTrip(t, peer, node, 1)
+	before := trackedConnections(target)
+	if len(before) == 0 || len(pins.all()) != 0 {
+		t.Fatal("the session did not use the relay's unpinned entry connections")
+	}
+	index := loopbackIndex(t)
+	instance.repath(index)
+	for _, id := range trackedConnections(target) {
+		if slices.Contains(before, id) {
+			t.Fatal("a connection of the previous path survived")
+		}
+	}
+	relayRoundTrip(t, peer, node, 2)
+	newest := slices.Max(before)
+	if !slices.ContainsFunc(trackedConnections(target), func(id uint64) bool { return id > newest }) {
+		t.Fatal("the round trip did not use a new entry connection")
+	}
+	if got := pins.all(); len(got) == 0 || slices.ContainsFunc(got, func(i uint32) bool { return i != index }) {
+		t.Fatalf("the new entry connections were pinned to %v, want %d", got, index)
+	}
+	if !instance.alive() || globalStealthDialer.target.Load() != target {
+		t.Fatal("a path change stopped the relay")
+	}
+	if xrayPatchApplied && cfg.Type == "vless-reality-xhttp" && instance.guard.scope.Len() == 0 {
+		t.Fatal("the XHTTP session did not use the relay's own pool")
+	}
+}
+
+// acceptEntry sends WireGuard-sized datagrams to the relay until the entry
+// accepts a connection.
+func acceptEntry(t *testing.T, listener net.Listener, udp *net.UDPConn) net.Conn {
+	t.Helper()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if c, err := listener.Accept(); err == nil {
+			accepted <- c
+		}
+	}()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.After(10 * time.Second)
+	for {
+		if _, err := udp.Write(make([]byte, 148)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case c := <-accepted:
+			return c
+		case <-tick.C:
+		case <-deadline:
+			t.Fatal("UDP did not trigger a TCP connection to the entry")
+		}
+	}
+}
+
+// The engine's own dialer, path change and stop sequence: the relay dials
+// only its entry (here a loopback listener), a path change closes the entry
+// connection and pins the next one to the new interface, and stopping the
+// relay closes the entry connections, releases the XHTTP pool and the port,
+// and refuses new dials.
 func checkStealthLifecycle(t *testing.T, fixture string) {
 	cfg, err := decodeStealth([]byte(fixture))
 	if err != nil {
@@ -306,7 +476,9 @@ func checkStealthLifecycle(t *testing.T, fixture string) {
 	defer listener.Close()
 	entry := listener.Addr().(*net.TCPAddr).AddrPort()
 	cfg.Address, cfg.Port = entry.Addr(), entry.Port()
+	pins := &pinRecorder{apply: pinSocket}
 	target := newTarget(entry, cfg.MaxParallelConnections, 0)
+	target.pin = pins.pin
 	instance, code := runStealth(cfg, target)
 	if code != codeOK || instance.port == 0 || !instance.alive() || globalStealthDialer.target.Load() != target {
 		t.Fatal("relay did not start")
@@ -316,24 +488,33 @@ func checkStealthLifecycle(t *testing.T, fixture string) {
 		t.Fatal(err)
 	}
 	defer udp.Close()
-	if _, err := udp.Write(make([]byte, 148)); err != nil {
-		t.Fatal(err)
-	}
-	accepted := make(chan net.Conn, 1)
-	go func() {
-		if c, err := listener.Accept(); err == nil {
-			accepted <- c
-		}
-	}()
-	var server net.Conn
-	select {
-	case server = <-accepted:
-		defer server.Close()
-	case <-time.After(10 * time.Second):
-		t.Fatal("UDP did not trigger a TCP connection to the entry")
-	}
+	server := acceptEntry(t, listener, udp)
+	defer server.Close()
 	// The entry may accept before the dialer has recorded the connection.
 	eventually(t, "the entry connection to be tracked", func() bool { return target.openConnections() > 0 })
+	// This entry never answers the ClientHello: the path change closes a
+	// connection in its handshake (an established session is covered by
+	// checkRelayRepath). The relay keeps running and dials again, pinned.
+	index := loopbackIndex(t)
+	instance.repath(index)
+	if !instance.alive() || globalStealthDialer.target.Load() != target {
+		t.Fatal("a path change stopped the relay")
+	}
+	server.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for {
+		if _, err := server.Read(make([]byte, 4096)); err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal("the path change did not close the entry connection")
+			}
+			break
+		}
+	}
+	server = acceptEntry(t, listener, udp)
+	defer server.Close()
+	eventually(t, "the new entry connection to be tracked", func() bool { return target.openConnections() > 0 })
+	if got := pins.all(); len(got) == 0 || slices.ContainsFunc(got, func(i uint32) bool { return i != index }) {
+		t.Fatalf("the entry connections were pinned to %v, want %d", got, index)
+	}
 	if xrayPatchApplied && cfg.Type == "vless-reality-xhttp" && instance.guard.scope.Len() == 0 {
 		t.Fatal("the XHTTP session did not use the relay's own pool")
 	}

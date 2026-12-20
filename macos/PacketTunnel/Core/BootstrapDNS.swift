@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //
-// Minimal DNS client logic used before a tunnel exists: the API bootstrap
-// host, WireGuard endpoint names and split-tunnel domains. Port of the
+// Minimal DNS client logic: the API bootstrap host and WireGuard endpoint
+// names before a tunnel exists, and split-tunnel domains. Port of the
 // Windows api_bootstrap_dns.h and direct_dns_lookup.h state machines; the
-// socket exchange lives in DirectResolver. This is intentionally not a
-// general-purpose DNS client or proxy.
+// exchange is supplied by the caller (DirectResolver on the physical
+// network, or the tunnel itself for split-tunnel domains). This is
+// intentionally not a general-purpose DNS client or proxy.
 
 import Foundation
 
@@ -254,9 +255,10 @@ enum BootstrapDNS {
     typealias Exchange = (_ query: [UInt8], _ tcp: Bool, _ deadline: UInt64) -> [UInt8]?
 
     /// LookupServer: one configured server, both families unless restricted.
+    /// Each exchange gets at most `attemptMs` of the deadline.
     static func lookupServer(
         host: String, publicOnly: Bool, deadline: UInt64, family: LookupFamily,
-        maximumAddresses: Int, exchange: Exchange, addresses: inout [Address]
+        maximumAddresses: Int, attemptMs: UInt64 = 1000, exchange: Exchange, addresses: inout [Address]
     ) -> Bool {
         for ipv6 in [false, true] {
             if ipv6 ? family == .ipv4 : family == .ipv6 { continue }
@@ -271,12 +273,12 @@ enum BootstrapDNS {
                 let message = query(id: id, ipv6: ipv6, host: name)
                 if message.isEmpty { return false }
                 guard var response = exchange(message, false,
-                                              min(deadline, MonotonicClock.nowMs() + 1000)) else { break }
+                                              min(deadline, MonotonicClock.nowMs() + attemptMs)) else { break }
                 var alias = ""
                 var parsed = parse(response, id: id, ipv6: ipv6, host: name, publicOnly: publicOnly,
                                    maximumAddresses: maximumAddresses, addresses: &addresses, alias: &alias)
                 if parsed == .truncated && MonotonicClock.nowMs() < deadline,
-                   let retried = exchange(message, true, min(deadline, MonotonicClock.nowMs() + 1000)) {
+                   let retried = exchange(message, true, min(deadline, MonotonicClock.nowMs() + attemptMs)) {
                     response = retried
                     parsed = parse(response, id: id, ipv6: ipv6, host: name, publicOnly: publicOnly,
                                    maximumAddresses: maximumAddresses, addresses: &addresses, alias: &alias)
@@ -294,7 +296,7 @@ enum BootstrapDNS {
     /// from a failure.
     static func lookupServers<Server>(
         _ servers: [Server], host: String, publicOnly: Bool, ipv4Only: Bool, deadline: UInt64,
-        maximumAddresses: Int = BootstrapDNS.maximumAddresses,
+        maximumAddresses: Int = BootstrapDNS.maximumAddresses, attemptMs: UInt64 = 1000,
         exchange: (Server, [UInt8], Bool, UInt64) -> [UInt8]?
     ) -> [Address]? {
         var addresses: [Address] = []
@@ -304,7 +306,7 @@ enum BootstrapDNS {
                 if MonotonicClock.nowMs() >= deadline { return nil }
                 let completed = lookupServer(
                     host: host, publicOnly: publicOnly, deadline: deadline, family: family,
-                    maximumAddresses: maximumAddresses,
+                    maximumAddresses: maximumAddresses, attemptMs: attemptMs,
                     exchange: { message, tcp, attemptDeadline in exchange(server, message, tcp, attemptDeadline) },
                     addresses: &addresses)
                 if !completed { return nil }

@@ -80,8 +80,9 @@ The application can open at login (**Settings**, launch at login through
 There is no in-app updater yet: the update panel is hidden, no update request
 is made, and the application points to the releases page. To update:
 
-1. Disconnect (with the kill switch on, the network stays blocked while the
-   extension is replaced).
+1. Disconnect. Otherwise the extension is replaced under a running session:
+   with the kill switch on, the network stays blocked until the new extension
+   runs, or, with split tunnelling, traffic uses the normal network meanwhile.
 2. Quit FuzeVPN, then replace `/Applications/FuzeVPN.app` with the new
    version from the verified DMG.
 3. Open FuzeVPN. It activates the new extension, which replaces the previous

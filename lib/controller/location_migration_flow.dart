@@ -228,6 +228,7 @@ extension LocationMigrationFlow on AppController {
                 reconnectProtocol ??
                 (connectWhenReady ? VpnProtocol.openVpn : null)
           : null;
+      _migration.reconnectRequestedByUser = _connectionRequestedByUser;
       _migration.pollingStartedAt = _now();
       var resumeMarkerSaved = true;
       try {
@@ -531,10 +532,20 @@ extension LocationMigrationFlow on AppController {
         _scheduleLocationMigrationPoll(2);
         return;
       }
+      // macOS: the reconnection is the user's when the user asked for it
+      // since a stop made outside the application that the runner still
+      // reports: that Connect only started or joined the migration, so no
+      // request of the user reached the runner. Otherwise it is automatic,
+      // and a stop made since still holds.
+      final requestedByUser =
+          _migration.reconnectProtocol != null &&
+          _migration.reconnectRequestedByUser &&
+          _stoppedOutsideAppOverridden;
       await _runConnectionCommand(
         (nextOperationId) =>
             _finishLocationMigration(migration, operationId: nextOperationId),
         initialState: vpnStatus,
+        userConnect: requestedByUser,
       );
       // The finalization could not start, or was cancelled before it ended:
       // the ready migration still refuses connections, so it is followed

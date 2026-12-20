@@ -15,18 +15,22 @@ import (
 // original descriptor stays owned by NEPacketTunnelFlow; the device owns
 // the duplicate and closes it. The MTU is left to the tunnel network
 // settings (0: no SIOCSIFMTU). Note that O_NONBLOCK applies to the shared
-// open file description, as with WireGuardKit.
-func openUtun(fd int32) (tun.Device, uint32, error) {
+// open file description, as with WireGuardKit. The duplicate must be
+// non-blocking before os.NewFile: the file is then pollable (and its Fd
+// method leaves it non-blocking), and the poller's read deadline wakes an
+// idle read for the engine's own DNS questions (dnstap.go). The interface
+// lookup below only checks that the utun exists.
+func openUtun(fd int32) (tun.Device, error) {
 	if fd < 0 {
-		return nil, 0, errors.New("invalid descriptor")
+		return nil, errors.New("invalid descriptor")
 	}
 	dup, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	if err := unix.SetNonblock(dup, true); err != nil {
 		unix.Close(dup)
-		return nil, 0, err
+		return nil, err
 	}
 	file := os.NewFile(uintptr(dup), "/dev/tun")
 	// CreateTUNFromFile reads the interface name with UTUN_OPT_IFNAME, which
@@ -35,17 +39,17 @@ func openUtun(fd int32) (tun.Device, uint32, error) {
 	device, err := tun.CreateTUNFromFile(file, 0)
 	if err != nil {
 		file.Close()
-		return nil, 0, err
+		return nil, err
 	}
 	name, err := device.Name()
 	if err != nil {
 		device.Close()
-		return nil, 0, err
+		return nil, err
 	}
 	iface, err := net.InterfaceByName(name)
 	if err != nil || iface.Index <= 0 {
 		device.Close()
-		return nil, 0, errors.New("utun interface not found")
+		return nil, errors.New("utun interface not found")
 	}
-	return device, uint32(iface.Index), nil
+	return device, nil
 }

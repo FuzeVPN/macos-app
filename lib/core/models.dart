@@ -43,6 +43,7 @@ class NetworkProtectionStatus {
     required this.phase,
     this.ownedByAnotherUser = false,
     this.runtimeAbsent = false,
+    this.stoppedOutsideApp = false,
   });
 
   final bool active;
@@ -55,6 +56,12 @@ class NetworkProtectionStatus {
   /// reconnect a tunnel under it, and only an explicit Disconnect, which
   /// starts a runtime, releases it.
   final bool runtimeAbsent;
+
+  /// macOS: FuzeVPN was turned off outside the application (System
+  /// Settings, the VPN menu, scutil) or its configuration was removed. Like
+  /// an explicit Disconnect, nothing reconnects it until the user connects
+  /// again. Never set while a session runs; Windows never sends it.
+  final bool stoppedOutsideApp;
   bool get blocksTraffic => active && killSwitch;
 
   factory NetworkProtectionStatus.fromMap(Map<Object?, Object?> value) {
@@ -63,13 +70,16 @@ class NetworkProtectionStatus {
     final phase = value['phase'];
     final ownedByAnotherUser = value['ownedByAnotherUser'] ?? false;
     final runtimeAbsent = value['runtimeAbsent'] ?? false;
+    final stoppedOutsideApp = value['stoppedOutsideApp'] ?? false;
     if (active is! bool ||
         killSwitch is! bool ||
         phase is! String ||
         ownedByAnotherUser is! bool ||
         runtimeAbsent is! bool ||
+        stoppedOutsideApp is! bool ||
         !{'inactive', 'prepared', 'tunnel'}.contains(phase) ||
-        active != (phase != 'inactive')) {
+        active != (phase != 'inactive') ||
+        (stoppedOutsideApp && active)) {
       throw const FormatException('État de protection réseau invalide.');
     }
     return NetworkProtectionStatus(
@@ -78,6 +88,7 @@ class NetworkProtectionStatus {
       phase: phase,
       ownedByAnotherUser: ownedByAnotherUser,
       runtimeAbsent: runtimeAbsent,
+      stoppedOutsideApp: stoppedOutsideApp,
     );
   }
 }

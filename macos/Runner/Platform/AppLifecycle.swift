@@ -23,12 +23,33 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
     private(set) var trayAvailable = false
     private var quitConfirmed = false
     private var sessionEnding = false
+    /// System uptime of the last willPowerOffNotification.
+    private var sessionEndingSince: TimeInterval?
+    /// The user session is switched out (fast user switch).
+    private var sessionSwitchedOut = false
+    /// System uptime when the user session was last switched back in.
+    private var sessionSwitchedInSince: TimeInterval?
     private var hiddenStartTimer: DispatchWorkItem?
     private var saveTimer: DispatchWorkItem?
     private var observers: [NSObjectProtocol] = []
 
     private override init() {
         super.init()
+    }
+
+    /// Logout, restart or shutdown under way (NSWorkspace
+    /// willPowerOffNotification within SessionEndWindow). Main queue.
+    var isSessionEnding: Bool {
+        SessionEndWindow.contains(since: sessionEndingSince, now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// The user session is switched out by a fast user switch, or was
+    /// switched back in within UserSwitchWindow. Main queue.
+    var isUserSessionInactive: Bool {
+        UserSwitchWindow.contains(
+            switchedOut: sessionSwitchedOut, switchedInSince: sessionSwitchedInSince,
+            now: ProcessInfo.processInfo.systemUptime
+        )
     }
 
     // MARK: Setup
@@ -55,10 +76,25 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
         ProcessInfo.processInfo.disableSuddenTermination()
         ProcessInfo.processInfo.disableAutomaticTermination("FuzeVPN status item")
         NotificationPresenter.shared.install()
-        observers.append(NSWorkspace.shared.notificationCenter.addObserver(
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        observers.append(workspaceCenter.addObserver(
             forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main
         ) { [weak self] _ in
             self?.sessionEnding = true
+            self?.sessionEndingSince = ProcessInfo.processInfo.systemUptime
+        })
+        // Posted before the user session is switched out, and when it is
+        // switched back in; the application keeps running meanwhile.
+        observers.append(workspaceCenter.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.sessionSwitchedOut = true
+        })
+        observers.append(workspaceCenter.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.sessionSwitchedOut = false
+            self?.sessionSwitchedInSince = ProcessInfo.processInfo.systemUptime
         })
     }
 
@@ -218,5 +254,35 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
         }
         saveTimer = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+}
+
+/// How long the user session counts as ending after
+/// willPowerOffNotification: nothing tells that a logout, a restart or a
+/// shutdown was cancelled (an application refused to quit).
+enum SessionEndWindow {
+    static let duration: TimeInterval = 120
+
+    /// Whether the user session still counts as ending at `now`, for a
+    /// willPowerOffNotification at `since` (system uptime, nil: none).
+    static func contains(since: TimeInterval?, now: TimeInterval) -> Bool {
+        guard let since = since else { return false }
+        return now >= since && now - since < duration
+    }
+}
+
+/// A fast user switch: while the user session is switched out, and for a
+/// short while after it is switched back in, so that the stop of the switch
+/// is not taken for a stop made outside the application even when it is
+/// handled late.
+enum UserSwitchWindow {
+    static let grace: TimeInterval = 10
+
+    /// Whether a user switch still counts at `now`: `switchedOut`, or
+    /// switched back in at `switchedInSince` (system uptime, nil: never).
+    static func contains(switchedOut: Bool, switchedInSince: TimeInterval?, now: TimeInterval) -> Bool {
+        if switchedOut { return true }
+        guard let since = switchedInSince else { return false }
+        return now >= since && now - since < grace
     }
 }

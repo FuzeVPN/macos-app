@@ -576,6 +576,38 @@
     "windowsOnlyChannels": {
       "com.fuzevpn/windows_tls_trust": "no TLS trust recovery on macOS: Dart's HttpClient uses the system trust evaluation, and no Swift handler is registered"
     },
+    "networkProtectionStatus": {
+      "comment": "Keys of the networkProtectionStatus reply of the wireguard and openvpn channels (TunnelController.networkProtectionStatus, read by NetworkProtectionStatus.fromMap). 'macOSOnlyKeys' are never sent by Windows: Dart reads them with a false default. stoppedOutsideApp is true while no session runs after a stop made outside the application (System Settings, the VPN menu, scutil, a removed configuration): Dart must then not resume the connection by itself. It is false whenever a session runs.",
+      "native": "macos/Runner/VPN/TunnelController.swift",
+      "dart": "lib/core/models.dart",
+      "keys": [
+        "active",
+        "killSwitch",
+        "ownedByAnotherUser",
+        "phase",
+        "runtimeAbsent",
+        "stoppedOutsideApp"
+      ],
+      "macOSOnlyKeys": [
+        "stoppedOutsideApp"
+      ]
+    },
+    "automaticResume": {
+      "comment": "Optional bool argument of these prepare and connect methods in macOS mode (absent or not a bool: false). true marks a request of a connection command that Dart makes by itself (the automatic reconnect after a drop, a wake or a network change, the launch connection, a server-side location migration): while a stop made outside the application holds, when the configuration was disabled outside it, or when the extension refuses a start made without the application while the request waits, the Swift side answers connection_cancelled and starts nothing. A prepare or connect without it is the user's and clears that stop. The extension never receives the argument.",
+      "methods": {
+        "com.fuzevpn/wireguard": [
+          "connect",
+          "connectAmneziaWg",
+          "connectStealth",
+          "prepareAmneziaWgConnection",
+          "prepareConnection"
+        ],
+        "com.fuzevpn/openvpn": [
+          "importAndConnect",
+          "prepareConnection"
+        ]
+      }
+    },
     "channels": [
       {
         "name": "com.fuzevpn/wireguard",

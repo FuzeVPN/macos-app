@@ -231,8 +231,9 @@ struct SessionProtection: Equatable {
 
     init() {}
 
-    /// Restores the options an on-demand start can know: the persisted flags
-    /// and the LAN exception (ranges and domains are not persisted).
+    /// Restores the persisted flags and the LAN exception only: the fallback
+    /// of an on-demand start whose persisted split policy (ranges, domains)
+    /// cannot be decoded.
     init(settings: TunnelProtectionSettings) {
         killSwitch = settings.killSwitch
         dnsProtection = settings.dnsProtection

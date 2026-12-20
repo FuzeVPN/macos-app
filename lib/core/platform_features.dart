@@ -62,6 +62,20 @@ abstract final class PlatformFeatures {
   /// can uninstall ("fuzevpn/window" uninstallNetworkExtension).
   static bool get networkExtension => isMacOS;
 
+  /// macOS: the VPN also stops and starts outside the application (System
+  /// Settings, the VPN menu, scutil) and the extension restores a
+  /// kill-switch session on demand. The interface honours
+  /// `stoppedOutsideApp`, marks its own automatic prepares
+  /// (`automaticResume`), re-reads the native state while idle and leaves a
+  /// vanished kill-switch session to on-demand for a few monitor ticks
+  /// before it reconnects by itself.
+  static bool get systemVpnControls => isMacOS;
+
+  /// macOS: the extension's loopback relay reaches the API while the kill
+  /// switch blocks traffic, so a blocked window loads the account and can
+  /// run a full connect without releasing the block.
+  static bool get apiUnderKillSwitch => isMacOS;
+
   /// A click on the menu bar icon opens its menu (macOS convention); on
   /// Windows a click on the notification-area icon opens the window.
   static bool get trayClickOpensMenu => isMacOS;
@@ -81,8 +95,9 @@ abstract final class PlatformFeatures {
   static bool get nativeApiResolver => desktopShell;
 
   /// DNS and WebRTC protections are enforced by the system firewall only on
-  /// Windows. On macOS they are route-based and guaranteed only together
-  /// with the kill switch (includeAllNetworks).
+  /// Windows. On macOS they are route-based (includeAllNetworks, or enforced
+  /// routes with split tunneling) and guaranteed only together with the kill
+  /// switch.
   static bool get routeBasedLeakProtection => isMacOS;
 
   /// Keyboard shortcuts use Command on macOS and Control on Windows.

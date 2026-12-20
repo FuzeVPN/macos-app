@@ -9,6 +9,9 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -108,8 +111,8 @@ func TestStealthDialerBindFailureReleasesTheSlot(t *testing.T) {
 	logs := recordLogs(t)
 	bindFailedLog.last.Store(0)
 	_, remote := listenEntry(t, "tcp4")
-	d := newTarget(remote, 1, 0)
-	d.control = func(string, string, syscall.RawConn) error { return errors.New("no interface") }
+	d := newTarget(remote, 1, 7)
+	d.pin = func(uint32, string, syscall.RawConn) error { return errors.New("no interface") }
 	for range 2 {
 		if _, err := d.dial(t.Context(), entryDestination(remote)); err == nil {
 			t.Fatal("dialled although the socket could not be pinned")
@@ -180,5 +183,257 @@ func TestStealthTargetCloseClosesEveryConnection(t *testing.T) {
 	}
 	if _, err := d.dial(t.Context(), entryDestination(remote)); !errors.Is(err, errEntryClosed) || len(d.slots) != 0 {
 		t.Fatal("a closed relay opened a connection")
+	}
+}
+
+// pinRecorder stands in for IP_BOUND_IF: it records the index of each
+// pinned socket, so that the swap is checked the same way on every host.
+// With apply set (pinSocket) it also pins the socket for real.
+type pinRecorder struct {
+	mu      sync.Mutex
+	indexes []uint32
+	apply   func(index uint32, network string, c syscall.RawConn) error
+}
+
+func (r *pinRecorder) pin(index uint32, network string, c syscall.RawConn) error {
+	r.mu.Lock()
+	r.indexes = append(r.indexes, index)
+	r.mu.Unlock()
+	if r.apply != nil {
+		return r.apply(index, network, c)
+	}
+	return nil
+}
+
+func (r *pinRecorder) all() []uint32 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.indexes)
+}
+
+func expectEOF(t *testing.T, c net.Conn) {
+	t.Helper()
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("the entry did not see the connection close: %v", err)
+	}
+}
+
+// A path change pins the next dials to the new interface (0: unpinned) and
+// closes the open connections, pooled ones included, without closing the
+// relay's entry.
+func TestStealthTargetRepathMovesTheConnections(t *testing.T) {
+	listener, remote := listenEntry(t, "tcp4")
+	pins := &pinRecorder{}
+	d := newTarget(remote, 2, 6)
+	d.pin = pins.pin
+	var held []net.Conn
+	for range 2 {
+		c, err := d.dial(t.Context(), entryDestination(remote))
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	var accepted []net.Conn
+	for range 2 {
+		c, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		accepted = append(accepted, c)
+	}
+	d.repath(9)
+	if d.openConnections() != 0 || len(d.slots) != 0 {
+		t.Fatal("a path change left connections open")
+	}
+	for _, c := range accepted {
+		expectEOF(t, c)
+	}
+	for _, c := range held {
+		if c.Close() != nil {
+			t.Fatal("closing a moved connection again reported an error")
+		}
+	}
+	c, err := d.dial(t.Context(), entryDestination(remote))
+	if err != nil {
+		t.Fatalf("the target refused to dial after a path change: %v", err)
+	}
+	d.repath(0)
+	last, err := d.dial(t.Context(), entryDestination(remote))
+	if err != nil {
+		t.Fatalf("an unpinned path refused to dial: %v", err)
+	}
+	if got := pins.all(); !slices.Equal(got, []uint32{6, 6, 9}) {
+		t.Fatalf("pinned to %v, want [6 6 9] and nothing for index 0", got)
+	}
+	if c.Close() != nil || d.openConnections() != 1 {
+		t.Fatal("a connection of the previous path survived, or the current one was lost")
+	}
+	// A collected wrapper closes its connection: keep the current one.
+	runtime.KeepAlive(last)
+	d.close()
+	d.repath(9)
+	if _, err := d.dial(t.Context(), entryDestination(remote)); !errors.Is(err, errEntryClosed) ||
+		d.path.Load().index != 0 || len(d.slots) != 0 {
+		t.Fatal("a path change reopened a stopped relay")
+	}
+}
+
+// A dial still connecting when the path changes is refused once connected,
+// and gives its slot back: it was pinned to the previous interface.
+func TestStealthTargetRepathRefusesADialInProgress(t *testing.T) {
+	listener, remote := listenEntry(t, "tcp4")
+	d := newTarget(remote, 1, 6)
+	entered, release := make(chan struct{}), make(chan struct{})
+	d.pin = func(uint32, string, syscall.RawConn) error {
+		close(entered)
+		<-release
+		return nil
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := d.dial(t.Context(), entryDestination(remote))
+		result <- err
+	}()
+	<-entered
+	d.repath(9)
+	close(release)
+	if err := <-result; !errors.Is(err, errEntryRepathed) {
+		t.Fatalf("a dial of the previous path returned %v", err)
+	}
+	if d.openConnections() != 0 || len(d.slots) != 0 {
+		t.Fatal("the refused dial kept its slot")
+	}
+	if c, err := listener.Accept(); err == nil {
+		defer c.Close()
+		expectEOF(t, c)
+	}
+	d.pin = func(index uint32, _ string, _ syscall.RawConn) error {
+		if index != 9 {
+			return errors.New("previous interface")
+		}
+		return nil
+	}
+	c, err := d.dial(t.Context(), entryDestination(remote))
+	if err != nil {
+		t.Fatalf("the next dial did not use the new path: %v", err)
+	}
+	c.Close()
+}
+
+// The real pinning applies to the interface set by a path change.
+func TestStealthTargetRepathPinsRealSockets(t *testing.T) {
+	_, remote := listenEntry(t, "tcp4")
+	d := newTarget(remote, 1, 0)
+	d.repath(loopbackIndex(t))
+	c, err := d.dial(t.Context(), entryDestination(remote))
+	if err != nil {
+		t.Fatalf("a socket pinned after a path change did not connect: %v", err)
+	}
+	c.Close()
+}
+
+// Dials, path changes and the final close race (go test -race checks the
+// locking): every dial connects or is refused, index 0 is never pinned, and
+// nothing survives the close. TestStealthTargetRepathRefusesADialInProgress
+// covers the refusal of a dial of a previous path.
+func TestStealthTargetRepathRacesWithDialsAndClose(t *testing.T) {
+	listener, remote := listenEntry(t, "tcp4")
+	var acceptedMu sync.Mutex
+	var accepted []net.Conn
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			acceptedMu.Lock()
+			accepted = append(accepted, c)
+			acceptedMu.Unlock()
+		}
+	}()
+	pins := &pinRecorder{}
+	d := newTarget(remote, 3, 1)
+	d.pin = pins.pin
+	var attempts atomic.Int32
+	var dials, others sync.WaitGroup
+	for worker := range 4 {
+		dials.Go(func() {
+			for i := 0; i < 25; {
+				c, err := d.dial(t.Context(), entryDestination(remote))
+				switch {
+				case errors.Is(err, errConnectionLimit):
+					// A path change or the close frees the slots.
+					time.Sleep(time.Millisecond)
+					continue
+				case err == nil:
+					// Some connections are left to the path changes and
+					// the close.
+					if (worker+i)%3 != 0 {
+						c.Close()
+					}
+				case errors.Is(err, errEntryRepathed), errors.Is(err, errEntryClosed):
+				default:
+					t.Errorf("unexpected dial result: %v", err)
+					return
+				}
+				i++
+				attempts.Add(1)
+			}
+		})
+	}
+	done := make(chan struct{})
+	for changer := range 2 {
+		others.Go(func() {
+			for i := 0; ; i++ {
+				d.repath(uint32((changer + i) % 4))
+				select {
+				case <-done:
+					return
+				case <-time.After(time.Millisecond):
+				}
+			}
+		})
+	}
+	// The close lands while the dials and the path changes go on.
+	others.Go(func() {
+		defer d.close()
+		for attempts.Load() < 60 {
+			select {
+			case <-done:
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+	})
+	dials.Wait()
+	close(done)
+	others.Wait()
+	if d.openConnections() != 0 || len(d.slots) != 0 {
+		t.Fatal("a connection survived the close")
+	}
+	if _, err := d.dial(t.Context(), entryDestination(remote)); !errors.Is(err, errEntryClosed) {
+		t.Fatalf("a closed target dialled: %v", err)
+	}
+	for _, index := range pins.all() {
+		if index < 1 || index > 3 {
+			t.Fatalf("a socket was pinned to %d", index)
+		}
+	}
+	// Every dial but those over the limit connected, the last one included.
+	eventually(t, "the entry to accept every connection", func() bool {
+		acceptedMu.Lock()
+		defer acceptedMu.Unlock()
+		return len(accepted) == 101
+	})
+	listener.Close()
+	<-acceptDone
+	for _, c := range accepted {
+		expectEOF(t, c)
+		c.Close()
 	}
 }

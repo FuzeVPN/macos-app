@@ -18,6 +18,7 @@
 // extension after use.
 
 import Foundation
+import NetworkExtension
 
 enum TunnelIPC {
     static let version = 1
@@ -34,6 +35,11 @@ enum TunnelIPC {
     static let configurationOwnerKey = "owner"
     static let configurationProtectionKey = "protection"
     static let configurationVersionKey = "version"
+    /// `true` once the application released the protection (explicit
+    /// Disconnect, uninstall), saved with on-demand off. A start of the
+    /// extension without the application is then refused; the next prepare
+    /// or connect saves a new providerConfiguration without it.
+    static let configurationReleasedKey = "released"
 }
 
 /// Protocol families that can own the tunnel session.
@@ -297,6 +303,21 @@ struct TunnelError: Codable, Error, Equatable {
         }
     }
 
+    /// The provider's error in an error the system reports (a session start
+    /// failure, `fetchLastDisconnectError`): directly, or as the underlying
+    /// error when NetworkExtension wraps it.
+    init?(systemError error: Error?) {
+        guard let nsError = error as NSError? else { return nil }
+        if let direct = TunnelError(nsError: nsError) {
+            self = direct
+        } else if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+                  let wrapped = TunnelError(nsError: underlying) {
+            self = wrapped
+        } else {
+            return nil
+        }
+    }
+
     /// Stable numeric codes for codes that can end a session start. Unknown
     /// codes map to 1 ("tunnel_failure").
     static let numericCodes: [String: Int] = [
@@ -321,6 +342,11 @@ struct TunnelError: Codable, Error, Equatable {
         "openvpn_profile_rejected": 25,
         "openvpn_client_config_failed": 26,
         "openvpn_transport_failed": 27,
+        // Refusals of a start without the application (RestorePolicy): read
+        // back by TunnelController with fetchLastDisconnectError, never sent
+        // to Dart.
+        "stopped_outside_app": 28,
+        "start_requires_app": 29,
     ]
 
     static func numericCode(for code: String) -> Int {
@@ -405,4 +431,177 @@ struct TunnelProtectionSettings: Codable, Equatable {
         ipv4Only: false,
         allowLocalNetwork: false
     )
+}
+
+/// System routing mode of the session's VPN configuration: chosen by the
+/// application at session start (SessionPlan), checked by the extension in
+/// `session.snapshot` (network-protection.md, "Kill switch on").
+///
+/// includeAllNetworks sends all traffic into the tunnel whatever its routes,
+/// excluded routes included, so every split policy, include or exclude, runs
+/// with enforceRoutes; its kill switch is then the extension's blocking
+/// standby and the on-demand rule.
+enum TunnelRoutingMode: Equatable {
+    /// includeAllNetworks: kill switch without a split policy.
+    case allNetworks
+    /// enforceRoutes: the tunnel's included and excluded routes override
+    /// the routing table and the applications' interface scoping.
+    case enforcedRoutes
+
+    init(killSwitch: Bool, splitActive: Bool) {
+        self = (killSwitch && !splitActive) ? .allNetworks : .enforcedRoutes
+    }
+
+    var includeAllNetworks: Bool { self == .allNetworks }
+
+    var enforceRoutes: Bool { self == .enforcedRoutes }
+
+    /// The saved configuration flags are this mode's.
+    func matches(includeAllNetworks: Bool, enforceRoutes: Bool) -> Bool {
+        includeAllNetworks == self.includeAllNetworks && enforceRoutes == self.enforceRoutes
+    }
+
+    /// `kill_switch` of session.snapshot: the kill switch is asked for and
+    /// the session runs with the mode its protection requires. A full
+    /// tunnel without includeAllNetworks, or a split policy under it (its
+    /// exceptions ignored), is not the protection that was asked for.
+    static func holdsKillSwitch(
+        killSwitch: Bool,
+        splitActive: Bool,
+        includeAllNetworks: Bool,
+        enforceRoutes: Bool
+    ) -> Bool {
+        killSwitch && TunnelRoutingMode(killSwitch: killSwitch, splitActive: splitActive)
+            .matches(includeAllNetworks: includeAllNetworks, enforceRoutes: enforceRoutes)
+    }
+
+    /// `traffic_blocked` of session.snapshot: outside the tunnel, the kill
+    /// switch blocks traffic under either mode (the system's drop, or the
+    /// standby's claimed default routes), even when the mode is not the one
+    /// its protection requires.
+    static func blocksTraffic(
+        tunnelled: Bool,
+        killSwitch: Bool,
+        includeAllNetworks: Bool,
+        enforceRoutes: Bool
+    ) -> Bool {
+        !tunnelled && killSwitch && (includeAllNetworks || enforceRoutes)
+    }
+}
+
+// MARK: Restore policy
+
+/// How the provider's last session ended (session-end.json in the
+/// extension's container, beside the restore record; no secret).
+struct SessionEnd: Codable, Equatable {
+    enum State: String, Codable {
+        /// A session runs, or ended without stopTunnel (crash, power loss).
+        case running
+        /// stopTunnel ran: `stop`, during the boot session `boot`.
+        case stopped
+        /// Turned off by the user or configuration gone: only the
+        /// application starts a session again.
+        case released
+    }
+
+    var state: State
+    var stop: StopKind?
+    var boot: String?
+}
+
+/// NEProviderStopReason as the restore policy groups it.
+enum StopKind: String, Codable {
+    /// .userInitiated: System Settings, the VPN menu, scutil, the
+    /// application's stop, and also a shutdown or a restart.
+    case user
+    /// .userLogout, .userSwitch (also a restart of a domain-joined Mac).
+    case session
+    /// .configurationDisabled, .configurationRemoved.
+    case configuration
+    case other
+
+    init(_ reason: NEProviderStopReason) {
+        switch reason {
+        case .userInitiated: self = .user
+        case .userLogout, .userSwitch: self = .session
+        case .configurationDisabled, .configurationRemoved: self = .configuration
+        default: self = .other
+        }
+    }
+}
+
+/// What a session start without a request (on demand, System Settings, the
+/// VPN menu, scutil) does.
+enum OnDemandStart: Equatable {
+    /// startTunnel fails with this TunnelError code; nothing is blocked.
+    case refuse(String)
+    /// Blocking standby; the application connects.
+    case standby
+    /// Blocking standby, then the restore record.
+    case replay
+}
+
+/// Off means off: a stop made outside the application is an explicit
+/// Disconnect, while a restart, a shutdown, a logout, a user switch, a crash
+/// or a power loss keeps the protection and its restore record. macOS
+/// reports a restart and a System Settings stop with the same reason, so a
+/// user stop releases only when the next start comes in the same boot
+/// session.
+enum RestorePolicy {
+    /// After a release.
+    static let stoppedOutsideApp = "stopped_outside_app"
+    /// Without the kill switch, only the application starts a session.
+    static let startRequiresApp = "start_requires_app"
+
+    /// `released` is the application's marker in providerConfiguration
+    /// (TunnelIPC.configurationReleasedKey).
+    static func onDemandStart(
+        previous: SessionEnd?,
+        boot: String?,
+        released: Bool,
+        killSwitch: Bool,
+        hasRecord: Bool
+    ) -> OnDemandStart {
+        if released || releasedByUser(previous, boot: boot) { return .refuse(stoppedOutsideApp) }
+        // Nothing to restore without the kill switch, and an empty plan
+        // would show Connected over clear traffic.
+        guard killSwitch else { return .refuse(startRequiresApp) }
+        return hasRecord ? .replay : .standby
+    }
+
+    /// A release, or a user stop in this boot session. An unknown boot
+    /// session restores (fails closed).
+    static func releasedByUser(_ previous: SessionEnd?, boot: String?) -> Bool {
+        guard let previous = previous else { return false }
+        switch previous.state {
+        case .released:
+            return true
+        case .running:
+            return false
+        case .stopped:
+            guard previous.stop == .user, let then = previous.boot, let now = boot else { return false }
+            return then == now
+        }
+    }
+
+    /// Stops that release the protection at once.
+    static func releasesAtStop(_ kind: StopKind) -> Bool {
+        kind == .configuration
+    }
+
+    /// What a stop records. A disabled or removed configuration, the
+    /// application's marker or an earlier release of the session (its
+    /// Disconnect) release; any other stop keeps its kind and boot session
+    /// for the next start to decide.
+    static func sessionEnd(
+        stoppedBy kind: StopKind,
+        released: Bool,
+        previous: SessionEnd?,
+        boot: String?
+    ) -> SessionEnd {
+        if released || releasesAtStop(kind) || previous?.state == .released {
+            return SessionEnd(state: .released, stop: kind, boot: boot)
+        }
+        return SessionEnd(state: .stopped, stop: kind, boot: boot)
+    }
 }

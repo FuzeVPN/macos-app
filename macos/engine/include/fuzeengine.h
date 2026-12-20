@@ -2,7 +2,8 @@
 //
 // C interface of libfuzeengine.a, the Go engine linked into the packet tunnel
 // system extension: AmneziaWG v3.1 and plain WireGuard over the provider's
-// utun (amneziawg-go), the Stealth relay (Xray-core), and the tunnel checks.
+// utun (amneziawg-go), the Stealth relay (Xray-core), the tunnel checks and
+// the DNS questions asked through the tunnel itself.
 //
 // This header is the contract. The Go sources include it in their cgo
 // preamble (types and constants; api_darwin.go defines the functions) and
@@ -15,10 +16,11 @@
 // - Profiles are JSON byte buffers (not NUL-terminated), at most 65536
 //   bytes. The engine copies them and clears its copy; the caller keeps
 //   ownership of its buffer and should zero it after the call.
-// - Every function is thread-safe. The *_start and *_stop functions and
-//   fuze_stop_all block for a bounded time (a tunnel start below one
-//   second, a relay start up to three port attempts, a relay stop up to two
-//   seconds): call them off the main thread. The others do not block.
+// - Every function is thread-safe. The *_start and *_stop functions,
+//   fuze_stop_all and fuze_tunnel_dns_exchange block for a bounded time (a
+//   tunnel start below one second, a relay start up to three port attempts,
+//   a relay stop up to two seconds, a DNS exchange up to five seconds): call
+//   them off the main thread. The others do not block.
 // - The engine never formats addresses, keys, profile text or system error
 //   strings into its log codes.
 
@@ -41,8 +43,8 @@ extern "C" {
 #define FUZE_E_ENGINE_START (-4)    // "engine_start": the device did not come up
 #define FUZE_E_ENGINE_STOPPED (-5)  // "engine_stopped": the device closed itself, or fuze_stop_all overtook a start
 #define FUZE_E_ENGINE_STATS (-6)    // "engine_stats": no complete statistics for the configured peer
-#define FUZE_E_NETWORK (-7)         // Stealth "network": no loopback port, dialer, Xray start
-#define FUZE_E_BUSY (-8)            // a tunnel (or a Stealth relay) already exists
+#define FUZE_E_NETWORK (-7)         // Stealth "network": no loopback port, dialer, Xray start; no DNS reply in time
+#define FUZE_E_BUSY (-8)            // a tunnel (or a Stealth relay) already exists; too many DNS questions in flight
 #define FUZE_E_UNKNOWN_HANDLE (-9)  // no live tunnel or relay has this handle
 #define FUZE_E_EXHAUSTED (-10)      // the handle counter reached INT32_MAX
 
@@ -67,8 +69,8 @@ typedef struct {
 //
 // Codes: wg_tun_io, wg_config, wg_start, wg_bind, wg_send, wg_handshake,
 // wg_engine_error (each at most once per device); awg_invalid_config,
-// wg_invalid_config, tun_open_failed, probe_passed (once per tunnel);
-// probe_http_failed, probe_dns_failed (debug, at most once per second);
+// wg_invalid_config, tun_open_failed, probe_passed, tap_wake_failed (once
+// per tunnel); probe_dns_failed (debug, at most once per second);
 // xray_error, xray_warning, xray_dial_refused (at most once per second);
 // xray_bind_failed, xray_stop_timeout, xray_version_mismatch.
 typedef void (*fuze_log_fn)(void *context, int32_t level, const char *code);
@@ -114,10 +116,43 @@ int32_t fuze_wg_start(int32_t tun_fd, const uint8_t *profile, size_t len);
 // it returns FUZE_OK with the last counters and stopped_code set.
 int32_t fuze_tunnel_status_get(int32_t handle, fuze_tunnel_status *out);
 
-// Sends one fixed DNS question to each profile resolver through the utun
-// (answers are ignored; only the counters qualify the path).
+// Sends one fixed DNS question to each profile resolver through the tunnel
+// itself, without waiting; before the first handshake it also starts one.
+// The replies are dropped: only the counters qualify the path.
 // Returns FUZE_OK or FUZE_E_UNKNOWN_HANDLE.
 int32_t fuze_tunnel_solicit(int32_t handle);
+
+// Sends one DNS message (`query`, 12 to 512 bytes) to port 53 of `resolver`
+// (numeric text, one of the profile's resolvers) through the tunnel itself,
+// from the tunnel address of its family, and waits at most `timeout_ms` (1
+// to 5000) for the reply from that resolver to the same source port with
+// the same ID; that reply never reaches the utun. Blocks: call it off the
+// main thread. Returns the reply length (the reply is copied to `reply`),
+// or FUZE_E_INVALID_CONFIG (an argument, a resolver outside the profile, no
+// tunnel address of its family, a reply larger than `capacity`),
+// FUZE_E_UNKNOWN_HANDLE, FUZE_E_ENGINE_STOPPED, FUZE_E_BUSY (too many
+// questions in flight) or FUZE_E_NETWORK (no reply in time). Nothing is
+// logged per question.
+int32_t fuze_tunnel_dns_exchange(int32_t handle, const char *resolver, const uint8_t *query, size_t query_len,
+                                 uint8_t *reply, size_t capacity, uint32_t timeout_ms);
+
+// For a tunnel whose packets the engine does not carry (OpenVPN): builds the
+// IPv4 or IPv6 UDP packet carrying `query` (12 to 512 bytes) from `source`
+// (the tunnel address, numeric text) to port 53 of `resolver` (same
+// family), from a random source port. Returns the packet length, or
+// FUZE_E_INVALID_CONFIG. Pure: keeps no state.
+int32_t fuze_dns_packet_build(const char *source, const char *resolver, const uint8_t *query, size_t query_len,
+                              uint8_t *packet, size_t capacity);
+
+// When `packet` is the reply to `question` (a packet of
+// fuze_dns_packet_build), that is unfragmented UDP from the question's
+// resolver port 53 to its source address and port, with its DNS ID: copies
+// the DNS message to `reply` and returns its length. Returns 0 when it is
+// not that reply or does not fit, FUZE_E_INVALID_CONFIG for a NULL argument
+// or a question or packet that is empty or longer than 65535 bytes. Pure:
+// never retains the buffers.
+int32_t fuze_dns_packet_reply(const uint8_t *question, size_t question_len, const uint8_t *packet, size_t len,
+                              uint8_t *reply, size_t capacity);
 
 // After a default path change or a wake: rebinds the UDP sockets and sends
 // keepalives with the current keypair, in the background.
@@ -131,7 +166,8 @@ void fuze_tunnel_stop(int32_t handle);
 // Starts the Stealth relay from the Stealth JSON (address, port, type, uuid,
 // serverName, publicKey, shortId, fingerprint, maxParallelConnections,
 // endpoint, plus path and mode for XHTTP). `bound_if_index` pins the entry
-// connections to that interface (0: not pinned). On success `*out_port`
+// connections to that interface (0: not pinned) until
+// fuze_stealth_path_changed replaces it. On success `*out_port`
 // receives the loopback UDP port of the relay. Returns a handle, or
 // FUZE_E_INVALID_CONFIG (also for a missing version stamp or a NULL
 // `out_port`), FUZE_E_NETWORK, FUZE_E_ENGINE_STOPPED, FUZE_E_BUSY,
@@ -139,9 +175,14 @@ void fuze_tunnel_stop(int32_t handle);
 int32_t fuze_stealth_start(const uint8_t *profile, size_t len, uint32_t bound_if_index,
                            uint16_t *out_port);
 
-// Returns 1 while the relay runs, 0 once it stopped by itself,
-// FUZE_E_UNKNOWN_HANDLE for an unknown (or already stopped) handle.
-int32_t fuze_stealth_alive(int32_t handle);
+// After a default path change or a wake: pins the relay's next entry
+// connections to `bound_if_index` (0: not pinned) and closes the open ones,
+// pooled XHTTP connections included, so that the relay redials its entry
+// over the new path with the next datagram. The relay, its loopback port
+// and the tunnel behind it keep running; the relay never stops by itself,
+// its failures show in the tunnel's statistics. Returns FUZE_OK or
+// FUZE_E_UNKNOWN_HANDLE.
+int32_t fuze_stealth_path_changed(int32_t handle, uint32_t bound_if_index);
 
 // Stops the relay: refuses new connections, cancels its sessions, closes its
 // connections and closes Xray within two seconds. Idempotent; an unknown

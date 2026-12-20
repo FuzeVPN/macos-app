@@ -36,6 +36,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,8 +46,8 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 )
 
-// openTunnelDevice wraps the provider's utun descriptor (utun_darwin.go)
-// and returns the device with its interface index. Tests replace it.
+// openTunnelDevice wraps the provider's utun descriptor (utun_darwin.go).
+// Tests replace it.
 var openTunnelDevice = openUtun
 
 // runProbe is the AmneziaWG tunnel check. Tests replace it.
@@ -68,8 +69,8 @@ type tunnelStatus struct {
 type tunnel struct {
 	kind      tunnelKind
 	dev       *device.Device
+	tap       *dnsTap
 	peerKey   string // hex, to filter the statistics
-	ifIndex   uint32
 	addresses []netip.Prefix
 	resolvers []netip.Addr
 
@@ -90,14 +91,15 @@ type tunnel struct {
 // openTunnel runs steps 2 to 7 of the start sequence for a validated
 // profile: utun, bind, configured device, Up, AmneziaWG probe, watcher.
 func openTunnel(config *tunnelConfig, fd int32) (*tunnel, int32) {
-	adapter, ifIndex, err := openTunnelDevice(fd)
+	adapter, err := openTunnelDevice(fd)
 	if err != nil {
 		logCode(logError, logTunOpenFailed)
 		return nil, codeTun
 	}
+	tapped := newTapTUN(adapter)
 	bind := &endpointBind{Bind: newTunnelBind(), endpoint: config.endpoint.String()}
 	uapi := config.uapi()
-	dev, err := newConfiguredDevice(adapter, bind, uapi, newDeviceLogger())
+	dev, err := newConfiguredDevice(tapped, bind, uapi, newDeviceLogger())
 	clear(uapi)
 	if err != nil {
 		dev.Close()
@@ -108,7 +110,7 @@ func openTunnel(config *tunnelConfig, fd int32) (*tunnel, int32) {
 		return nil, codeEngineStart
 	}
 	t := &tunnel{
-		kind: config.kind, dev: dev, peerKey: config.peerHex(), ifIndex: ifIndex,
+		kind: config.kind, dev: dev, tap: tapped.tap, peerKey: config.peerHex(),
 		addresses: config.addresses, resolvers: config.resolvers,
 	}
 	if config.kind == kindAmneziaWG {
@@ -119,7 +121,7 @@ func openTunnel(config *tunnelConfig, fd int32) (*tunnel, int32) {
 		addresses, resolvers := config.ipv4Addresses(), config.ipv4Resolvers()
 		go func() {
 			defer close(t.probeDone)
-			if runProbe(ctx, ifIndex, addresses, resolvers) {
+			if runProbe(ctx, t.tap, addresses, resolvers) {
 				t.probePassed.Store(true)
 				logCode(logInfo, logProbePassed)
 			}
@@ -127,6 +129,7 @@ func openTunnel(config *tunnelConfig, fd int32) (*tunnel, int32) {
 	}
 	go func() {
 		<-dev.Wait()
+		t.tap.close()
 		if !t.stopping.Load() {
 			// The device closes itself when its utun fails.
 			t.selfStopped.Store(true)
@@ -176,7 +179,9 @@ var errEndpointNotAuthorized = errors.New("endpoint not authorized")
 // endpointBind sends only to the profile's endpoint. On macOS the
 // provider's own sockets do not enter its tunnel, so the Windows outer
 // route pinning (outboundBind) is not needed; the bind may be reopened by
-// BindUpdate after a path change.
+// BindUpdate after a path change. For the same reason, a socket bound to
+// the utun would not enter the tunnel either: the engine's own DNS
+// questions are handed to the device itself (dnstap.go).
 type endpointBind struct {
 	conn.Bind
 	mu       sync.RWMutex
@@ -250,8 +255,35 @@ func (t *tunnel) status() (tunnelStatus, int32) {
 
 func (t *tunnel) solicit() {
 	if !t.stopping.Load() && !t.selfStopped.Load() {
-		solicit(t.ifIndex, t.addresses, t.resolvers)
+		solicit(t.tap, t.addresses, t.resolvers)
 	}
+}
+
+// dnsExchange asks one of the profile's resolvers through the tunnel, from
+// the tunnel address of its family (fuze_tunnel_dns_exchange). Nothing is
+// logged per question.
+func (t *tunnel) dnsExchange(resolver netip.Addr, query []byte, timeout time.Duration) ([]byte, int32) {
+	source, ok := firstAddressOfFamily(t.addresses, resolver.Is6())
+	if !ok || !slices.Contains(t.resolvers, resolver) {
+		return nil, codeInvalidConfig
+	}
+	if t.stopping.Load() || t.selfStopped.Load() {
+		return nil, codeEngineStopped
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	reply, err := t.tap.exchange(ctx, source, resolver, query)
+	switch {
+	case err == nil:
+		return reply, codeOK
+	case errors.Is(err, errTapClosed):
+		return nil, codeEngineStopped
+	case errors.Is(err, errTapBusy):
+		return nil, codeBusy
+	case errors.Is(err, errTapInvalid):
+		return nil, codeInvalidConfig
+	}
+	return nil, codeNetwork // no reply in time
 }
 
 // pathChanged rebinds the UDP sockets and sends keepalives with the current
@@ -281,8 +313,9 @@ func (t *tunnel) pathChanged() {
 	}()
 }
 
-// stop is idempotent: cancel the probe, close the device (which closes the
-// duplicated utun descriptor), then wait briefly for the probe to return.
+// stop is idempotent: cancel the probe, fail the pending questions, close
+// the device (which closes the duplicated utun descriptor), then wait
+// briefly for the probe to return.
 func (t *tunnel) stop() {
 	if !t.stopping.CompareAndSwap(false, true) {
 		return
@@ -290,6 +323,7 @@ func (t *tunnel) stop() {
 	if t.probeCancel != nil {
 		t.probeCancel()
 	}
+	t.tap.close()
 	t.dev.Close()
 	if t.probeDone != nil {
 		timer := time.NewTimer(2 * time.Second)

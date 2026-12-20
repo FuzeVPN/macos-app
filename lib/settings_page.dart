@@ -256,9 +256,10 @@ class _SettingsPageState extends State<_SettingsPage> {
                     ? controller.setWebRtcProtection
                     : null,
               ),
-              // macOS enforces DNS and WebRTC containment through the
-              // system's all-networks routing, which only the kill switch
-              // turns on: without it, these settings cannot guarantee it.
+              // macOS enforces DNS and WebRTC containment through routing
+              // (all networks, or enforced routes with split tunneling),
+              // which fails closed only with the kill switch: without it,
+              // these settings cannot guarantee it.
               if (PlatformFeatures.routeBasedLeakProtection)
                 Padding(
                   key: const ValueKey('settings-kill-switch-guarantee'),

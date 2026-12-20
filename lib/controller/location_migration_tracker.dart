@@ -26,6 +26,11 @@ class LocationMigrationTracker {
   /// The protocol to reconnect once the migration is ready, if any.
   VpnProtocol? reconnectProtocol;
 
+  /// The user asked for that reconnection (a Connect that started the
+  /// migration or waited for it), rather than a connection that the
+  /// application started by itself.
+  bool reconnectRequestedByUser = false;
+
   /// When the current migration began to be followed, on the injectable
   /// clock.
   DateTime? pollingStartedAt;
@@ -88,6 +93,7 @@ class LocationMigrationTracker {
     resumeMarkerMissing = false;
     restoredProtocols = const {};
     reconnectProtocol = null;
+    reconnectRequestedByUser = false;
     pollingStartedAt = null;
   }
 }

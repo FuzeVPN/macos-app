@@ -3,8 +3,10 @@
 // Observes the physical network with NWPathMonitor. The provider's own
 // sockets are not routed into its tunnel, so the monitor of this process
 // reports the physical interfaces; tunnel interfaces are skipped anyway.
-// The index feeds IP_BOUND_IF for the outer sockets (engine, Stealth relay,
-// direct DNS, API relay).
+// The index feeds IP_BOUND_IF for the outer sockets (OpenVPN, the Stealth
+// relay's entry connections, direct DNS); the interface feeds
+// requiredInterface for the API relay. The Stealth relay receives each
+// reported change through fuze_stealth_path_changed.
 
 import Foundation
 import Network
@@ -22,10 +24,15 @@ final class PathObserver {
     private var state = State()
     private var interface: NWInterface?
     private var started = false
+    /// Whether the first path since start() was seen: only that one is not
+    /// reported.
+    private var delivered = false
     private var onChange: ((State, State) -> Void)?
 
     /// `onChange` runs on a private queue after every change of the
-    /// physical interface or of its availability (not for the first path).
+    /// physical interface or of its availability, the return of an
+    /// interface after a period without one included (not for the first
+    /// path).
     func start(onChange: @escaping (State, State) -> Void) {
         lock.lock()
         if started {
@@ -33,6 +40,7 @@ final class PathObserver {
             return
         }
         started = true
+        delivered = false
         self.onChange = onChange
         lock.unlock()
         monitor.pathUpdateHandler = { [weak self] path in
@@ -81,12 +89,13 @@ final class PathObserver {
         }
         lock.lock()
         let previous = state
-        let hadPath = interface != nil || previous.satisfied
+        let first = !delivered
+        delivered = true
         state = next
         interface = physical
         let handler = onChange
         lock.unlock()
-        if hadPath && previous != next {
+        if !first && previous != next {
             handler?(previous, next)
         }
     }

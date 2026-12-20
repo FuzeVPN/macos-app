@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/native_tunnel_errors.dart';
+import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/core/tray_controller.dart';
 import 'package:fuzevpn_macos/core/window_bridge.dart';
 import 'package:fuzevpn_macos/core/windows_update_controller.dart';
@@ -197,13 +198,20 @@ void _tests() {
     ]);
   });
 
-  test(
-    'a hidden startup reports a missing resume once without opening the window',
-    () async {
+  // macOS loads the account through the extension's relay while the kill
+  // switch blocks traffic, and replaces a missing resume by a full connect;
+  // without the account, it reports the missing resume as Windows does.
+  for (final accountReachable in [true, false]) {
+    final title = accountReachable
+        ? 'a hidden startup with a missing resume connects through the relay '
+              'or reports it once, without opening the window'
+        : 'a hidden startup reports a missing resume once without opening the '
+              'window when the account is unreachable';
+    test(title, () async {
       mockTray();
       final wireGuard = _MissingResume()..protectionActive = true;
       final app = AppController(
-        api: fixtures.ProbeApi(),
+        api: fixtures.ProbeApi()..offline = !accountReachable,
         store: _Store(),
         window: fixtures.ProbeWindow(),
         wireguard: wireGuard,
@@ -218,13 +226,21 @@ void _tests() {
       await app.initialize();
       await pumpEventQueue();
       expect(wireGuard.reconnectCalls, 1);
-      expect(app.vpnStatus, VpnStatus.blocked);
       expect(window.shown, 0);
-      expect(window.notifications, [
-        'Connexion VPN impossible|Internet est bloqué par les protections du VPN.',
-      ]);
-    },
-  );
+      if (PlatformFeatures.apiUnderKillSwitch && accountReachable) {
+        expect(wireGuard.connectCalls, 1);
+        expect(wireGuard.disconnectCalls, 0);
+        expect(app.vpnStatus, VpnStatus.connected);
+        expect(window.notifications, isEmpty);
+      } else {
+        expect(wireGuard.connectCalls, 0);
+        expect(app.vpnStatus, VpnStatus.blocked);
+        expect(window.notifications, [
+          'Connexion VPN impossible|Internet est bloqué par les protections du VPN.',
+        ]);
+      }
+    });
+  }
 
   for (final scenario in ['observation', 'recovered', 'disabled']) {
     testWidgets('no startup alert after $scenario', (tester) async {

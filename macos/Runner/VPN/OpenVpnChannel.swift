@@ -161,18 +161,26 @@ final class OpenVpnChannel {
             method: TunnelMethod.openvpn("prepareConnection"),
             args: ProtectionOptions.prepareArguments(from: object, stealth: false)
         )
+        // An automatic resume of Dart (absent or not a bool: the user's).
+        let automaticResume = object["automaticResume"]?.boolValue ?? false
         attemptSerialized(reply) { attempt, finish in
-            // Nothing to block without kill switch nor IPv4-only.
-            guard protection.retainsProtectionAfterFailure || self.controller.isSessionRunning else {
-                finish(.success(.null))
-                return
+            self.controller.admitRequest(automaticResume: automaticResume) { refusal in
+                if let refusal = refusal {
+                    finish(.failure(refusal))
+                    return
+                }
+                // Nothing to block without kill switch nor IPv4-only.
+                guard protection.retainsProtectionAfterFailure || self.controller.isSessionRunning else {
+                    finish(.success(.null))
+                    return
+                }
+                self.controller.prepare(
+                    plan: SessionPlan(owner: .openvpn, protection: protection),
+                    request: request,
+                    attempt: attempt,
+                    completion: finish
+                )
             }
-            self.controller.prepare(
-                plan: SessionPlan(owner: .openvpn, protection: protection),
-                request: request,
-                attempt: attempt,
-                completion: finish
-            )
         }
     }
 
@@ -250,7 +258,15 @@ final class OpenVpnChannel {
     // MARK: importAndConnect
 
     private func importAndConnect(_ arguments: ChannelArguments?, reply: OnceResult) {
-        guard let object = arguments?.object, let activation = OpenVpnActivation.decode(object) else {
+        guard var received = arguments?.object else {
+            reply.failure(OpenVpnChannel.failure("openvpn_profile_rejected"))
+            return
+        }
+        // An automatic resume of Dart (absent or not a bool: the user's).
+        // Stays in the application.
+        let automaticResume = received.removeValue(forKey: "automaticResume")?.boolValue ?? false
+        let object = received
+        guard let activation = OpenVpnActivation.decode(object) else {
             reply.failure(OpenVpnChannel.failure("openvpn_profile_rejected"))
             return
         }
@@ -279,7 +295,7 @@ final class OpenVpnChannel {
                 arguments: .object(object),
                 secret: .object(selection.identity.secret)
             )
-            self.controller.connect(request, attempt: attempt) { result in
+            self.controller.connect(request, automaticResume: automaticResume, attempt: attempt) { result in
                 guard case .success(let value) = result else {
                     finish(result)
                     return

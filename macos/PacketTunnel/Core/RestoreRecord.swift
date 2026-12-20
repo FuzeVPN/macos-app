@@ -2,14 +2,23 @@
 //
 // Restore record (DESIGN.md 2.6): the last successful connect request,
 // secret included, kept in the extension's own container so that a session
-// restarted on demand after a crash or a reboot can reconnect by itself.
-// Written only while the kill switch is on; deleted on explicit disconnect,
-// identity reset, profile deletion and owner change. The file is created
-// 0600 in a 0700 directory of a root-only system extension container, with
-// O_NOFOLLOW, and replaced atomically.
+// restarted without the application (on demand after a crash, a restart, a
+// logout or a user switch) can reconnect by itself. Written only while the
+// kill switch is on. Deleted on an explicit Disconnect, a stop made outside
+// the application (decided at the next start without a request, see
+// RestorePolicy), a disabled or removed configuration, an identity reset, a
+// profile deletion and an owner change. Its companion session-end.json
+// (SessionLedger) records how the last session ended, without any secret.
+//
+// Both files are created 0600 in a 0700 directory of a root-only system
+// extension container, with O_NOFOLLOW, replaced atomically and excluded
+// from backups. Once the session stops, a request that ends afterwards
+// neither saves the record nor marks the session running (seal); a
+// Disconnect still deletes the record and records the release.
 
 import Darwin
 import Foundation
+import os
 
 enum ExtensionStorage {
     /// Application Support/FuzeVPN of the extension container (0700).
@@ -32,38 +41,22 @@ enum ExtensionStorage {
         var info = stat()
         guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { return nil }
         _ = chmod(path, 0o700)
+        excludeFromBackup(path, isDirectory: true)
         return directory
     }
-}
 
-final class RestoreRecord {
-    private static let fileName = "restore.json"
-    private static let maximumBytes = TunnelIPC.maximumMessageBytes
-    private let lock = NSLock()
-    private let directory: URL?
-
-    init(directory: URL?) {
-        self.directory = directory
+    /// Keeps a key at rest out of Time Machine and other backups.
+    static func excludeFromBackup(_ path: String, isDirectory: Bool = false) {
+        var url = URL(fileURLWithPath: path, isDirectory: isDirectory)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
     }
 
-    private var path: String? {
-        directory?.appendingPathComponent(RestoreRecord.fileName).path
-    }
-
-    var exists: Bool {
-        guard let path = path else { return false }
-        var info = stat()
-        return lstat(path, &info) == 0
-    }
-
-    /// Replaces the record with `request` (a successful connect request).
-    @discardableResult
-    func save(_ request: TunnelRequest) -> Bool {
-        guard let path = path, var data = try? JSONEncoder().encode(request) else { return false }
-        defer { SecureMemory.wipe(&data) }
-        guard data.count <= RestoreRecord.maximumBytes else { return false }
-        lock.lock()
-        defer { lock.unlock() }
+    /// Replaces the file at `path` with `data`: a new 0600 file (O_EXCL,
+    /// O_NOFOLLOW) written in full, synced and excluded from backups, then
+    /// renamed over the old one.
+    static func writeAtomically(_ data: Data, toPath path: String) -> Bool {
         let temporary = path + ".tmp"
         _ = unlink(temporary)
         let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -81,23 +74,27 @@ final class RestoreRecord {
         }
         let synced = complete && fsync(fd) == 0
         close(fd)
-        guard synced, rename(temporary, path) == 0 else {
+        guard synced else {
+            _ = unlink(temporary)
+            return false
+        }
+        excludeFromBackup(temporary)
+        guard rename(temporary, path) == 0 else {
             _ = unlink(temporary)
             return false
         }
         return true
     }
 
-    /// Reads the record; a malformed record is deleted.
-    func load() -> TunnelRequest? {
-        guard let path = path else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
+    /// Reads a regular file of 1 to `maximumBytes` bytes without following
+    /// a link. A file of another type or size is deleted. The caller wipes
+    /// the bytes of a secret.
+    static func readRegularFile(_ path: String, maximumBytes: Int) -> [UInt8]? {
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_size > 0, info.st_size <= off_t(RestoreRecord.maximumBytes) else {
+              info.st_size > 0, info.st_size <= off_t(maximumBytes) else {
             close(fd)
             _ = unlink(path)
             return nil
@@ -105,8 +102,58 @@ final class RestoreRecord {
         var bytes = [UInt8](repeating: 0, count: Int(info.st_size))
         let count = bytes.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
         close(fd)
+        guard count == bytes.count else {
+            SecureMemory.wipe(&bytes)
+            return nil
+        }
+        return bytes
+    }
+}
+
+final class RestoreRecord {
+    private static let fileName = "restore.json"
+    private static let maximumBytes = TunnelIPC.maximumMessageBytes
+    private let lock = NSLock()
+    private let directory: URL?
+    /// Set when the session stops: no request that ends afterwards writes.
+    private var sealed = false
+
+    init(directory: URL?) {
+        self.directory = directory
+    }
+
+    private var path: String? {
+        directory?.appendingPathComponent(RestoreRecord.fileName).path
+    }
+
+    var exists: Bool {
+        guard let path = path else { return false }
+        var info = stat()
+        return lstat(path, &info) == 0
+    }
+
+    /// Replaces the record with `request` (a successful connect request).
+    /// False once sealed.
+    @discardableResult
+    func save(_ request: TunnelRequest) -> Bool {
+        guard let path = path, var data = try? JSONEncoder().encode(request) else { return false }
+        defer { SecureMemory.wipe(&data) }
+        guard data.count <= RestoreRecord.maximumBytes else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !sealed else { return false }
+        return ExtensionStorage.writeAtomically(data, toPath: path)
+    }
+
+    /// Reads the record; a malformed record is deleted.
+    func load() -> TunnelRequest? {
+        guard let path = path else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard var bytes = ExtensionStorage.readRegularFile(path, maximumBytes: RestoreRecord.maximumBytes) else {
+            return nil
+        }
         defer { SecureMemory.wipe(&bytes) }
-        guard count == bytes.count else { return nil }
         var data = Data(bytes)
         defer { SecureMemory.wipe(&data) }
         guard let request = try? TunnelRequest.decode(data) else {
@@ -133,5 +180,124 @@ final class RestoreRecord {
             close(fd)
         }
         _ = unlink(path)
+    }
+
+    /// The session stops: a save that has not started yet is refused, one
+    /// in progress completes first.
+    func seal() {
+        lock.lock()
+        sealed = true
+        lock.unlock()
+    }
+
+    /// A new session starts.
+    func reopen() {
+        lock.lock()
+        sealed = false
+        lock.unlock()
+    }
+}
+
+/// session-end.json: how the last session ended, read by the next start
+/// without a request (RestorePolicy). No secret. A stop seals it, so a start
+/// that completes afterwards never marks the session running again.
+final class SessionLedger {
+    private static let fileName = "session-end.json"
+    private static let maximumBytes = 1024
+    private let lock = NSLock()
+    private let path: String?
+    private var sealed = false
+    /// This provider wrote `running` last.
+    private var running = false
+
+    init(directory: URL?) {
+        path = directory?.appendingPathComponent(SessionLedger.fileName).path
+    }
+
+    func load() -> SessionEnd? {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadLocked()
+    }
+
+    /// A session runs (first request served, standby applied on demand, or
+    /// the application uses the session again after a Disconnect that did
+    /// not stop it). Ignored once the session stops.
+    func markRunning() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !sealed, !running else { return }
+        running = writeLocked(SessionEnd(state: .running, stop: nil, boot: BootSession.current()))
+    }
+
+    /// Released: only the application starts a session again.
+    func markReleased() {
+        lock.lock()
+        defer { lock.unlock() }
+        running = false
+        writeLocked(SessionEnd(state: .released, stop: nil, boot: BootSession.current()))
+    }
+
+    /// The session stops with `kind`; never undoes a release.
+    func seal(_ kind: StopKind, released: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        sealed = true
+        running = false
+        writeLocked(RestorePolicy.sessionEnd(
+            stoppedBy: kind, released: released, previous: loadLocked(), boot: BootSession.current()))
+    }
+
+    /// A new session starts.
+    func reopen() {
+        lock.lock()
+        sealed = false
+        running = false
+        lock.unlock()
+    }
+
+    /// A malformed ledger is deleted: the next start restores.
+    private func loadLocked() -> SessionEnd? {
+        guard let path = path,
+              let bytes = ExtensionStorage.readRegularFile(path, maximumBytes: SessionLedger.maximumBytes) else {
+            return nil
+        }
+        guard let end = try? JSONDecoder().decode(SessionEnd.self, from: Data(bytes)) else {
+            _ = unlink(path)
+            return nil
+        }
+        return end
+    }
+
+    @discardableResult
+    private func writeLocked(_ end: SessionEnd) -> Bool {
+        guard let path = path, let data = try? JSONEncoder().encode(end) else { return false }
+        guard ExtensionStorage.writeAtomically(data, toPath: path) else {
+            TunnelLog.provider.error("provider ledger_write_failed")
+            return false
+        }
+        return true
+    }
+}
+
+/// Identifies the boot session: kern.bootsessionuuid, else kern.boottime.
+/// nil, an unknown boot, restores at the next start (fails closed). A clock
+/// change can move kern.boottime, which only makes a stop look older.
+enum BootSession {
+    static func current() -> String? {
+        var size = 0
+        if sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1, size <= 64 {
+            var buffer = [UInt8](repeating: 0, count: size)
+            if sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 {
+                let value = String(decoding: buffer.prefix(while: { $0 != 0 }), as: UTF8.self)
+                if !value.isEmpty { return value }
+            }
+        }
+        var boottime = timeval()
+        var length = MemoryLayout<timeval>.size
+        guard sysctlbyname("kern.boottime", &boottime, &length, nil, 0) == 0, boottime.tv_sec > 0 else {
+            return nil
+        }
+        return "boottime:\(boottime.tv_sec)"
     }
 }

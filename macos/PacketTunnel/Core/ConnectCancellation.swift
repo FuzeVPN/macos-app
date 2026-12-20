@@ -5,7 +5,9 @@
 // cancellable request; `wireguard.cancelConnect` requests it from the
 // concurrent status queue. Engines poll it in their bounded waits and then
 // fail the attempt exactly as a timeout would: the fail-closed standby of
-// the attempt is kept, so a cancellation never opens a leak.
+// the attempt is kept, so a cancellation never opens a leak. When the
+// session stops, the token stays cancelled: the request in flight and every
+// later one, including one that has not armed its token yet.
 
 import Foundation
 
@@ -13,11 +15,13 @@ final class ConnectCancellation {
     private let condition = NSCondition()
     private var inFlight = false
     private var requested = false
+    /// The session stops: every request is cancelled.
+    private var closed = false
 
     /// One cancellable request starts.
     func begin() {
         condition.lock()
-        requested = false
+        requested = closed
         inFlight = true
         condition.unlock()
     }
@@ -26,7 +30,7 @@ final class ConnectCancellation {
     func end() {
         condition.lock()
         inFlight = false
-        requested = false
+        requested = closed
         condition.unlock()
     }
 
@@ -39,6 +43,24 @@ final class ConnectCancellation {
         requested = true
         condition.broadcast()
         return true
+    }
+
+    /// The session stops: the request in flight and every later one are
+    /// cancelled.
+    func shutdown() {
+        condition.lock()
+        closed = true
+        requested = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// A new session starts.
+    func reopen() {
+        condition.lock()
+        closed = false
+        requested = false
+        condition.unlock()
     }
 
     var isInFlight: Bool {

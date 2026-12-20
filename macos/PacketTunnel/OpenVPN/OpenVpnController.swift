@@ -106,12 +106,6 @@ struct OpenVpnActivationArguments: Equatable {
     var fullTunnel: [String] {
         ipv6Enabled ? ["0.0.0.0/0", "::/0"] : ["0.0.0.0/0"]
     }
-
-    /// Context of the split-tunnel domain resolution for this tunnel.
-    var domainContext: SplitDomainRoutes.Context {
-        SplitDomainRoutes.Context(policy: protection.split, ipv4Only: protection.ipv4Only,
-                                  vpnDns: dns, endpointHosts: [endpoint])
-    }
 }
 
 /// `{user, account, csr, device}` of the identity whose key a request
@@ -267,15 +261,27 @@ final class OpenVpnController: EngineController {
     private var reconnectCache: ReconnectCache?
     private var attempt: Attempt?
     private var committedGeneration: UInt64?
-    /// End of a Core session reported before the controller's commit.
+    /// End of a Core session reported while its connect is in progress:
+    /// before the controller's commit, or during the domain lookup after it.
     private var pendingEnd: (code: String, generation: UInt64)?
     private var connectedAt: UInt64 = 0
     private var reconnectCount = 0
     private var diagnosticPhase = "unknown"
     private var transportReconnect: DispatchWorkItem?
+    /// Tunnel addresses of the session's DNS questions (split-tunnel
+    /// domains), from the settings Core last applied.
+    private var tunnelDnsSource: TunnelDnsSource?
     #if FUZE_WITH_OPENVPN
     private var clientStorage: FZOpenVPNClient?
     #endif
+
+    private struct TunnelDnsSource {
+        var ipv4: String
+        var ipv6: String?
+        /// Include mode with a DNS that may leave the tunnel: the physical
+        /// resolvers may add inclusions.
+        var physicalInclusions: Bool
+    }
 
     init(host: TunnelHost) {
         self.host = host
@@ -293,6 +299,14 @@ final class OpenVpnController: EngineController {
     private var options: SessionOptionsStore { provider?.options ?? fallbackOptions }
 
     private var domainRoutes: SplitDomainRoutes? { provider?.domainRoutes }
+
+    /// Forgets the learned domain routes and the session's DNS source.
+    private func clearDomainRoutes() {
+        lock.lock()
+        tunnelDnsSource = nil
+        lock.unlock()
+        domainRoutes?.clear()
+    }
 
     private var isAmneziaWgRunning: Bool { provider?.wireGuard?.isAmneziaWgRunning ?? false }
 
@@ -355,7 +369,7 @@ final class OpenVpnController: EngineController {
                 self.log.error("openvpn stop_unconfirmed")
             }
             if wasRunning {
-                self.domainRoutes?.clear()
+                self.clearDomainRoutes()
                 self.host.updatePeerHealth(nil)
             }
             completion()
@@ -538,7 +552,7 @@ final class OpenVpnController: EngineController {
             return .failure(request.id, OpenVpnReply.error(code, message: OpenVpnReply.shutdownUnconfirmed))
         }
         guard owned else { return .success(request.id) }
-        domainRoutes?.clear()
+        clearDomainRoutes()
         host.updatePeerHealth(nil)
         host.updateSession(owner: .none, phase: .standby, engineRunning: false)
         if let error = enterStandbyAndWait() {
@@ -558,7 +572,7 @@ final class OpenVpnController: EngineController {
             return .failure(request.id, OpenVpnReply.error(code, message: OpenVpnReply.shutdownUnconfirmed))
         }
         guard owned else { return .success(request.id) }
-        domainRoutes?.clear()
+        clearDomainRoutes()
         host.updatePeerHealth(nil)
         host.updateSession(owner: .openvpn, phase: .standby, engineRunning: false)
         if let error = enterStandbyAndWait() {
@@ -580,7 +594,7 @@ final class OpenVpnController: EngineController {
             return .failure(request.id, OpenVpnReply.error("storage_error"))
         }
         if wasRunning && owned {
-            domainRoutes?.clear()
+            clearDomainRoutes()
             host.updatePeerHealth(nil)
             host.updateSession(owner: .openvpn, phase: .standby, engineRunning: false)
             if enterStandbyAndWait() != nil {
@@ -753,6 +767,32 @@ final class OpenVpnController: EngineController {
                 lock.unlock()
                 return cleanUpFailedConnect(OpenVpnReply.error(code))
             }
+            // Split-tunnel domains, through the tunnel: best effort, within
+            // the lookup budget. The lookup stops once the request is
+            // cancelled or the session ends; a cancellation ends the attempt
+            // as Core's cancel path does.
+            if !arguments.protection.split.domains.isEmpty, let routes = domainRoutes {
+                var context = domainContext(arguments, generation: generation)
+                context.cancelled = { [weak self] in token.isRequested || self?.isCommitted(generation) != true }
+                let grew = routes.resolve(context, deadline: MonotonicClock.nowMs() + DirectResolver.lookupBudgetMs)
+                if token.isRequested && isCommitted(generation) {
+                    host.trace(area: "openvpn", event: "connect_failed", code: "connection_cancelled")
+                    return cleanUpFailedConnect(OpenVpnReply.error("connection_cancelled"))
+                }
+                if grew && isCommitted(generation) { client.reapplyTunnelSettings() }
+            }
+            // Core ended during the lookup: handleUnexpectedEnd returns the
+            // session to standby, so only the reply reports the failure.
+            lock.lock()
+            let ended = committedGeneration != generation
+            let lookupEndCode = pendingEnd?.generation == generation ? pendingEnd?.code : nil
+            if ended { pendingEnd = nil }
+            lock.unlock()
+            if ended {
+                let code = token.isRequested ? "connection_cancelled" : (lookupEndCode ?? "openvpn_connection_failed")
+                host.trace(area: "openvpn", event: "connect_failed", code: code)
+                return OpenVpnReply.error(code)
+            }
             startDomainRefresh(arguments, generation: generation)
             host.trace(area: "openvpn", event: "connect_succeeded", code: nil)
             return nil
@@ -781,7 +821,7 @@ final class OpenVpnController: EngineController {
         if let provider = provider, let wireGuard = provider.wireGuard, wireGuard.isEngineRunning {
             provider.stopController(wireGuard)
         }
-        domainRoutes?.clear()
+        clearDomainRoutes()
         lock.lock()
         committedGeneration = nil
         attempt = Attempt(arguments: arguments)
@@ -794,12 +834,6 @@ final class OpenVpnController: EngineController {
         lock.lock()
         diagnosticPhase = "handshake"
         lock.unlock()
-        // Split-tunnel domains: best effort, within the lookup budget, so
-        // that the first tunnel settings already carry their routes.
-        if !arguments.protection.split.domains.isEmpty, !cancellation.isRequested, let routes = domainRoutes {
-            _ = routes.resolve(arguments.domainContext,
-                               deadline: MonotonicClock.nowMs() + DirectResolver.lookupBudgetMs)
-        }
         return nil
     }
 
@@ -810,7 +844,7 @@ final class OpenVpnController: EngineController {
         if let code = stopCore() {
             log.error("openvpn stop_unconfirmed \(code, privacy: .public)")
         }
-        domainRoutes?.clear()
+        clearDomainRoutes()
         host.updatePeerHealth(nil)
         host.updateSession(owner: .openvpn, phase: .standby, engineRunning: false)
         if let standby = enterStandbyAndWait() {
@@ -819,9 +853,47 @@ final class OpenVpnController: EngineController {
         return error
     }
 
+    /// Whether session `generation` is still the committed one.
+    private func isCommitted(_ generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return committedGeneration == generation
+    }
+
+    /// Context of the split-tunnel domain resolution of session
+    /// `generation`: the names are asked through the packet bridge, one
+    /// exchange at a time, to the resolvers the tunnel carries.
+    private func domainContext(_ arguments: OpenVpnActivationArguments,
+                               generation: UInt64) -> SplitDomainRoutes.Context {
+        SplitDomainRoutes.Context(
+            policy: arguments.protection.split, ipv4Only: arguments.protection.ipv4Only,
+            vpnDns: arguments.dns, endpointHosts: [arguments.endpoint],
+            exchange: { [weak self] resolver, query, deadline -> [UInt8]? in
+                guard let self = self, let server = IpPrefix.parseHost(resolver) else { return nil }
+                self.lock.lock()
+                let source = self.committedGeneration == generation ? self.tunnelDnsSource : nil
+                let client = self.clientStorage
+                self.lock.unlock()
+                // The bridge waits without the controller lock.
+                let address: String? = server.ipv6 ? source?.ipv6 : source?.ipv4
+                let now = MonotonicClock.nowMs()
+                guard let address = address, let client = client, deadline > now else { return nil }
+                let timeout = UInt32(min(deadline - now, 5000))
+                guard let reply = client.exchangeTunnelDns(Data(query), source: address, resolver: resolver,
+                                                           timeoutMs: timeout) else { return nil }
+                return [UInt8](reply)
+            },
+            physicalInclusions: { [weak self] in
+                guard let self = self else { return false }
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                return self.committedGeneration == generation && self.tunnelDnsSource?.physicalInclusions == true
+            })
+    }
+
     private func startDomainRefresh(_ arguments: OpenVpnActivationArguments, generation: UInt64) {
         guard !arguments.protection.split.domains.isEmpty, let routes = domainRoutes else { return }
-        routes.startRefresh(arguments.domainContext) { [weak self] in
+        routes.startRefresh(domainContext(arguments, generation: generation)) { [weak self] in
             guard let self = self else { return }
             self.lock.lock()
             let current = self.committedGeneration == generation
@@ -867,6 +939,16 @@ final class OpenVpnController: EngineController {
             completion(false)
             return
         }
+        // Split-tunnel domains are asked from the tunnel addresses. Only in
+        // include mode, and only when the DNS may leave the tunnel (no tunnel
+        // resolver, or neither DNS protection nor block-outside-dns), may the
+        // physical resolvers add inclusions; they never add exclusions.
+        let physicalInclusions = protection.split.mode == .include &&
+            (dns.isEmpty || (!plan.strictDNS && !protection.dnsProtection))
+        lock.lock()
+        tunnelDnsSource = TunnelDnsSource(ipv4: plan.ipv4Address, ipv6: ipv6 != nil ? plan.ipv6Address : nil,
+                                          physicalInclusions: physicalInclusions)
+        lock.unlock()
         let addressing = TunnelAddressing(ipv4: ipv4, ipv6: ipv6, dns: dns, mtu: plan.mtu)
         let routePlan = RoutePlanner.tunnelPlan(protection, addressing: addressing,
                                                 learned: domainRoutes?.prefixes ?? [])
@@ -892,6 +974,8 @@ final class OpenVpnController: EngineController {
         if committedGeneration == generation {
             committedGeneration = nil
             attempt = nil
+            // A connect still in its domain lookup replies with this code.
+            pendingEnd = (code: code, generation: generation)
             diagnosticPhase = "cleanup"
             lock.unlock()
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -917,7 +1001,7 @@ final class OpenVpnController: EngineController {
         log.error("openvpn engine_stopped \(code, privacy: .public)")
         host.trace(area: "openvpn", event: "engine_stopped", code: code)
         if !superseded {
-            domainRoutes?.clear()
+            clearDomainRoutes()
             host.updatePeerHealth(nil)
             // The cache is kept: the application may reconnect.
             host.engineDidStopUnexpectedly(owner: .openvpn, error: OpenVpnReply.error(code))

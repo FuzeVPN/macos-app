@@ -190,12 +190,12 @@ func TestStampedRelayLifecycle(t *testing.T) {
 	if !stealthStamped() {
 		t.Skip("unstamped build: tools/build-engine.sh --test runs this")
 	}
-	useTestDevices(t, loopbackIndex(t), func(context.Context) bool { return false })
+	useTestDevices(t, func(context.Context) bool { return false })
 	if !strings.Contains(engineInfo(), `"xray":"26.11.9"`) {
 		t.Fatal("engine info does not report the verified Xray")
 	}
 	handle, port := stealthStart([]byte(stealthXHTTPFixture), 0)
-	if handle < 0 || port == 0 || stealthAlive(handle) != 1 {
+	if handle < 0 || port == 0 || lookupStealth(handle) == nil || stealthPathChanged(handle, loopbackIndex(t)) != codeOK {
 		t.Fatalf("the relay did not start: %d", handle)
 	}
 	if again, _ := stealthStart([]byte(stealthFixture), 0); again != codeBusy {
@@ -207,7 +207,7 @@ func TestStampedRelayLifecycle(t *testing.T) {
 		t.Fatalf("the relay endpoint was refused: %d", tunnel)
 	}
 	stopAll()
-	if stealthAlive(handle) != codeUnknownHandle || globalStealthDialer.target.Load() != nil {
+	if stealthPathChanged(handle, 0) != codeUnknownHandle || globalStealthDialer.target.Load() != nil {
 		t.Fatal("stop_all left the relay")
 	}
 	released, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})

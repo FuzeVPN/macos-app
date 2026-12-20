@@ -61,6 +61,14 @@ class OpenVpnBridge {
     return NetworkProtectionStatus.fromMap(value);
   }
 
+  /// macOS: the next prepare and connect calls are an automatic resume of
+  /// the interface (`automaticResume`), not a request of the user. While
+  /// FuzeVPN stays turned off outside the application, the runner refuses
+  /// them with `connection_cancelled` and starts nothing. Set by the
+  /// controller at the start of every connection command; never sent while
+  /// false, so never on Windows.
+  bool automaticResume = false;
+
   /// Arms the service-owned Windows network policy before any control-plane
   /// request or OpenVPN runtime operation. The native client promotes this
   /// policy to the real DCO interface once OpenVPN reports CONNECTED.
@@ -71,6 +79,7 @@ class OpenVpnBridge {
         'webRtcProtection': _webRtcProtection,
         'ipv4Only': _ipv4Only,
         ..._splitTunnel,
+        if (automaticResume) 'automaticResume': true,
       });
 
   /// Reuses the last native configuration without a control-plane request.
@@ -127,6 +136,7 @@ class OpenVpnBridge {
       'ipv4Only': _ipv4Only,
       ..._splitTunnel,
       ...?activation.serverAuthorization?.channelArguments,
+      if (automaticResume) 'automaticResume': true,
     });
     unroutedSplitTunnelRanges = unroutedSplitTunnelRangesFromReply(result);
   }

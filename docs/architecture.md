@@ -93,7 +93,7 @@ whose user info carries the string code.
 
 | Engine | Protocols | Build |
 | --- | --- | --- |
-| `libfuzeengine.a` (Go c-archive, `macos/engine`) | WireGuard and AmneziaWG with amneziawg-go 3.1 (plain WireGuard uses no obfuscation parameters), Stealth with Xray-core 26.11.9 and `xray-macos.patch`, tunnel and DNS probes | `tools/build-engine.sh`, Go 1.27.4, `-trimpath`, universal through `lipo` |
+| `libfuzeengine.a` (Go c-archive, `macos/engine`) | WireGuard and AmneziaWG with amneziawg-go 3.1 (plain WireGuard uses no obfuscation parameters), Stealth with Xray-core 26.11.9 and `xray-macos.patch`, the AmneziaWG tunnel check and the DNS questions the extension asks through the tunnel | `tools/build-engine.sh`, Go 1.27.4, `-trimpath`, universal through `lipo` |
 | OpenVPN 3 Core (`third_party/openvpn3-core`, FuzeVPN patches) | OpenVPN | Objective-C++ bridge `FZOpenVPNClient`, OpenSSL 3.5.10, Asio, LZ4, fmt; `tools/build-openvpn-deps.sh` |
 
 `tools/build-native.sh` builds both into `build/macos-native/{lib,include}`;
@@ -106,6 +106,30 @@ Traffic from the provider process (WireGuard and AmneziaWG UDP, OpenVPN, the
 Stealth relay connections) bypasses the tunnel by design of the Network
 Extension framework. The extension resolves endpoint names with its own DNS
 client against the resolvers of the physical network service.
+
+No provider socket can enter its own tunnel, not even one bound to the utun.
+The DNS questions the extension asks inside the tunnel (handshake prompting,
+the AmneziaWG tunnel check, split-tunnel domains) are therefore packets, not
+sockets: the Go engine hands each question to its device as if the system
+had sent it, from the tunnel address, and takes the reply out before it
+reaches the utun (`fuze_tunnel_solicit` for handshake prompting,
+`fuze_tunnel_dns_exchange` for split-tunnel domains; the AmneziaWG check runs
+inside the engine). For OpenVPN, the packet bridge does the same with packets
+the engine builds and matches (`fuze_dns_packet_build`,
+`fuze_dns_packet_reply`).
+
+Outer sockets pinned to the physical interface (OpenVPN, direct DNS, the
+Stealth relay's entry connections) follow the interface that the extension's
+`NWPathMonitor` reports. It reports every change of that interface or of its
+availability after the first path, including the return of an interface after
+a period without one. After a reported change or a wake, the Stealth relay
+pins its next entry connections to the new interface (none when no physical
+interface is known) and closes the open ones; the keepalives of the WireGuard
+rebind that follows, or the next datagram, make it redial its entry. A raw
+session ends with its connection and the next datagram opens another; with
+XHTTP, the HTTP/2 transport drops the closed connection and redials on its
+next request. The relay never stops by itself: an unreachable entry shows as
+missing WireGuard traffic, as for plain WireGuard.
 
 ## Protocol selection, preparation and Stealth
 
@@ -124,10 +148,16 @@ connect, reconnect or import request.
 
 The only private key stored by the extension is the **restore record**: the
 last successful connect request, kept while the kill switch is on so that a
-session restarted on demand after a crash or a reboot can reconnect by itself.
-It is a 0600 file in a 0700 directory of the extension's own, root-only
-container. It is deleted on an explicit disconnect, an identity reset, a
-profile deletion and an owner change. See
+session restarted without the application after a crash, a restart, a
+shutdown, a logout or a user switch can reconnect by itself. It is a 0600
+file in a 0700 directory of the extension's own, root-only container,
+excluded from backups. Beside it, `session-end.json` records how the last
+session ended (no secret), from which the extension decides whether a start
+without the application restores the session or is refused: a stop made
+outside the application in the same boot session, a disabled or removed
+configuration and the application's own Disconnect (a release mark saved in
+the configuration) all release the protection. The record is deleted on a
+release, an identity reset, a profile deletion and an owner change. See
 [network protection](network-protection.md#on-demand-restore).
 
 ## System extension lifecycle
@@ -186,8 +216,9 @@ service registers a macOS client. The device label is
 | Diagnostic reports | Collected and exported locally; never uploaded, no diagnostics session is bound to the account. |
 | Distribution | One installed application; no portable copy. |
 | Multiple users | `ownedByAnotherUser` is always false and releasing another account's runtime is unsupported; the VPN configuration is shared by all users of the Mac. |
-| Kill switch | `includeAllNetworks` with an on-demand rule instead of Windows Filtering Platform filters; see [network protection](network-protection.md). |
-| DNS and WebRTC protections | Route-based; guaranteed only together with the kill switch. |
-| Domain split tunnel | Domains resolved at connection and every 300 seconds, not DNS answer snooping. |
+| Kill switch | `includeAllNetworks` with an on-demand rule (with split tunnelling: `enforceRoutes` and a blocking standby) instead of Windows Filtering Platform filters; see [network protection](network-protection.md). |
+| DNS and WebRTC protections | Route-based; guaranteed only together with the kill switch, and with split tunnelling only while the extension runs (see [known limitations](network-protection.md#known-limitations)). |
+| Domain split tunnel | Domains resolved through the tunnel once it is up and every 300 seconds, not DNS answer snooping. |
+| AmneziaWG tunnel check | One DNS question to a tunnel resolver, through the tunnel; the HTTPS request to the API that Windows also accepts would need a provider socket inside its own tunnel. |
 | AmneziaWG with split tunnel | Refused, as on Windows. |
 | Keyboard shortcuts | Command instead of Control. |

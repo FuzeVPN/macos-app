@@ -18,7 +18,8 @@ import (
 )
 
 // loopbackIndex returns the index of the host's loopback interface, used
-// where the engine pins sockets to the tunnel interface.
+// where the engine pins sockets to an interface (the Stealth relay's entry
+// connections).
 func loopbackIndex(t *testing.T) uint32 {
 	t.Helper()
 	interfaces, err := net.Interfaces()
@@ -75,6 +76,7 @@ type testTUN struct {
 	channel   *tuntest.ChannelTUN
 	fail      chan struct{}
 	closed    chan struct{}
+	wake      chan struct{} // readInterrupter: one pending interruption
 	failOnce  sync.Once
 	closeOnce sync.Once
 }
@@ -83,10 +85,25 @@ func newTestTUN() *testTUN {
 	channel := tuntest.NewChannelTUN()
 	adapter := channel.TUN()
 	<-adapter.Events() // the device is brought up explicitly, after IpcSet
-	return &testTUN{Device: adapter, channel: channel, fail: make(chan struct{}), closed: make(chan struct{})}
+	return &testTUN{Device: adapter, channel: channel, fail: make(chan struct{}), closed: make(chan struct{}),
+		wake: make(chan struct{}, 1)}
 }
 
-var errTestTUNGone = errors.New("test utun removed")
+var (
+	errTestTUNGone = errors.New("test utun removed")
+	errTestWake    = errors.New("test read interrupted")
+)
+
+func (t *testTUN) interruptRead() error {
+	select {
+	case t.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (t *testTUN) resumeRead() error              { return nil }
+func (t *testTUN) readInterrupted(err error) bool { return errors.Is(err, errTestWake) }
 
 func (t *testTUN) Read(buffers [][]byte, sizes []int, offset int) (int, error) {
 	select {
@@ -94,6 +111,8 @@ func (t *testTUN) Read(buffers [][]byte, sizes []int, offset int) (int, error) {
 		return 0, errTestTUNGone
 	case <-t.closed:
 		return 0, os.ErrClosed
+	case <-t.wake:
+		return 0, errTestWake
 	case packet := <-t.channel.Outbound:
 		sizes[0] = copy(buffers[0][offset:], packet)
 		return 1, nil
@@ -128,21 +147,21 @@ func (discardBind) Send([][]byte, conn.Endpoint) error { return nil }
 
 // useTestDevices replaces the utun, the UDP bind and the AmneziaWG probe for
 // one test. Every opened device is reported on the returned channel.
-func useTestDevices(t *testing.T, index uint32, probe func(context.Context) bool) <-chan *testTUN {
+func useTestDevices(t *testing.T, probe func(context.Context) bool) <-chan *testTUN {
 	t.Helper()
 	opened := make(chan *testTUN, 16)
 	previousOpen, previousProbe, previousBind := openTunnelDevice, runProbe, newTunnelBind
 	newTunnelBind = newDiscardBind
-	openTunnelDevice = func(fd int32) (tun.Device, uint32, error) {
+	openTunnelDevice = func(fd int32) (tun.Device, error) {
 		if fd < 0 {
-			return nil, 0, errors.New("invalid descriptor")
+			return nil, errors.New("invalid descriptor")
 		}
 		device := newTestTUN()
 		opened <- device
-		return device, index, nil
+		return device, nil
 	}
-	runProbe = func(ctx context.Context, ifIndex uint32, addresses, servers []netip.Addr) bool {
-		if ifIndex != index || len(addresses) == 0 || len(servers) == 0 {
+	runProbe = func(ctx context.Context, tap exchanger, addresses, servers []netip.Addr) bool {
+		if tap == nil || len(addresses) == 0 || len(servers) == 0 {
 			return false
 		}
 		return probe(ctx)
