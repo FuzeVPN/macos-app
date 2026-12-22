@@ -391,10 +391,12 @@ final class WireGuardController: EngineController {
 
     // MARK: Settings helpers
 
-    /// Applies settings and waits; returns the NSError code on failure.
-    func applySettingsAndWait(_ settings: NEPacketTunnelNetworkSettings) -> Int? {
+    /// Applies settings and waits; returns the NSError code on failure
+    /// (ECANCELED when `isCurrent` refused them at their turn).
+    func applySettingsAndWait(_ settings: NEPacketTunnelNetworkSettings,
+                              ifCurrent isCurrent: @escaping () -> Bool = { true }) -> Int? {
         let slot = WireGuardWaitSlot<Int?>()
-        host.applyNetworkSettings(settings) { error in
+        host.applyNetworkSettings(settings, ifCurrent: isCurrent) { error in
             slot.fill(error.map { ($0 as NSError).code })
         }
         guard let result = slot.wait(timeout: WireGuardController.settingsTimeout) else {
@@ -419,20 +421,32 @@ final class WireGuardController: EngineController {
         Int(error.details?["os_error"]?.intValue ?? 0)
     }
 
-    /// Re-applies the tunnel settings after split domains learned addresses.
-    func reapplyTunnelSettings(generation expected: UInt64) {
+    /// Whether the tunnel of `expected` is still the one of the session.
+    private func isTunnelCurrent(generation expected: UInt64) -> Bool {
         lock.lock()
-        let addressing = tunnelAddressing
         let current = generation == expected && tunnelHandle >= 0
         lock.unlock()
-        guard current, let addressing = addressing, services.sessionPhase() == .tunnel else { return }
+        return current && services.sessionPhase() == .tunnel
+    }
+
+    /// Re-applies the tunnel settings after split domains learned addresses,
+    /// and waits. False when they are not in force. A tunnel that stops
+    /// meanwhile keeps the standby settings that follow it.
+    func reapplyTunnelSettings(generation expected: UInt64) -> Bool {
+        lock.lock()
+        let addressing = tunnelAddressing
+        lock.unlock()
+        guard let addressing = addressing, isTunnelCurrent(generation: expected) else { return false }
         let plan = RoutePlanner.tunnelPlan(services.options.current, addressing: addressing,
                                            learned: services.domainRoutes.prefixes)
-        host.applyNetworkSettings(RoutePlanner.networkSettings(plan)) { error in
-            if error != nil {
-                TunnelLog.wireguard.error("wireguard domain_routes_apply_failed")
-            }
+        let failure = applySettingsAndWait(RoutePlanner.networkSettings(plan), ifCurrent: { [weak self] in
+            self?.isTunnelCurrent(generation: expected) ?? false
+        })
+        guard let code = failure else { return true }
+        if code != Int(ECANCELED) {
+            TunnelLog.wireguard.error("wireguard domain_routes_apply_failed")
         }
+        return false
     }
 
     // MARK: Disconnect and suspend

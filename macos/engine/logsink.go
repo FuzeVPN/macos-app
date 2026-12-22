@@ -29,6 +29,7 @@ const (
 	logProbePassed      = "probe_passed"
 	logProbeDNSFailed   = "probe_dns_failed"
 	logTapWakeFailed    = "tap_wake_failed"
+	logSplitTableFull   = "split_table_full"
 
 	// Stealth relay.
 	logXrayError           = "xray_error"
@@ -43,7 +44,7 @@ const (
 var allLogCodes = []string{
 	logWGTunIO, logWGConfig, logWGStart, logWGBind, logWGSend, logWGHandshake, logWGEngineError,
 	logAWGInvalidConfig, logWGInvalidConfig, logTunOpenFailed, logProbePassed, logProbeDNSFailed,
-	logTapWakeFailed, logXrayError, logXrayWarning, logXrayDialRefused, logXrayBindFailed,
+	logTapWakeFailed, logSplitTableFull, logXrayError, logXrayWarning, logXrayDialRefused, logXrayBindFailed,
 	logXrayStopTimeout, logXrayVersionMismatch,
 }
 

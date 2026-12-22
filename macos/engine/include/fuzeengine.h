@@ -2,8 +2,9 @@
 //
 // C interface of libfuzeengine.a, the Go engine linked into the packet tunnel
 // system extension: AmneziaWG v3.1 and plain WireGuard over the provider's
-// utun (amneziawg-go), the Stealth relay (Xray-core), the tunnel checks and
-// the DNS questions asked through the tunnel itself.
+// utun (amneziawg-go), the Stealth relay (Xray-core), the tunnel checks, the
+// DNS questions asked through the tunnel itself and the gate of the
+// split-tunnel domains.
 //
 // This header is the contract. The Go sources include it in their cgo
 // preamble (types and constants; api_darwin.go defines the functions) and
@@ -20,7 +21,8 @@
 //   fuze_stop_all and fuze_tunnel_dns_exchange block for a bounded time (a
 //   tunnel start below one second, a relay start up to three port attempts,
 //   a relay stop up to two seconds, a DNS exchange up to five seconds): call
-//   them off the main thread. The others do not block.
+//   them off the main thread. So does fuze_split_next, up to five seconds.
+//   The others do not block.
 // - The engine never formats addresses, keys, profile text or system error
 //   strings into its log codes.
 
@@ -44,9 +46,14 @@ extern "C" {
 #define FUZE_E_ENGINE_STOPPED (-5)  // "engine_stopped": the device closed itself, or fuze_stop_all overtook a start
 #define FUZE_E_ENGINE_STATS (-6)    // "engine_stats": no complete statistics for the configured peer
 #define FUZE_E_NETWORK (-7)         // Stealth "network": no loopback port, dialer, Xray start; no DNS reply in time
-#define FUZE_E_BUSY (-8)            // a tunnel (or a Stealth relay) already exists; too many DNS questions in flight
-#define FUZE_E_UNKNOWN_HANDLE (-9)  // no live tunnel or relay has this handle
+#define FUZE_E_BUSY (-8)            // a tunnel or relay already exists; too many DNS questions in flight
+#define FUZE_E_UNKNOWN_HANDLE (-9)  // no live tunnel, relay or split gate has this handle
 #define FUZE_E_EXHAUSTED (-10)      // the handle counter reached INT32_MAX
+
+// Results of a batch of routes (fuze_split_done).
+#define FUZE_SPLIT_FAILED 0     // the routes are not in force
+#define FUZE_SPLIT_ROUTED 1     // the settings were applied with the routes
+#define FUZE_SPLIT_UNCHANGED 2  // the routes were in force already, or are not needed
 
 // Log levels passed to the log callback.
 #define FUZE_LOG_DEBUG 0
@@ -70,7 +77,8 @@ typedef struct {
 // Codes: wg_tun_io, wg_config, wg_start, wg_bind, wg_send, wg_handshake,
 // wg_engine_error (each at most once per device); awg_invalid_config,
 // wg_invalid_config, tun_open_failed, probe_passed, tap_wake_failed (once
-// per tunnel); probe_dns_failed (debug, at most once per second);
+// per tunnel); split_table_full (once per split gate); probe_dns_failed
+// (debug, at most once per second);
 // xray_error, xray_warning, xray_dial_refused (at most once per second);
 // xray_bind_failed, xray_stop_timeout, xray_version_mismatch.
 typedef void (*fuze_log_fn)(void *context, int32_t level, const char *code);
@@ -107,7 +115,10 @@ int32_t fuze_awg_start(int32_t tun_fd, const uint8_t *profile, size_t len);
 // Starts plain WireGuard (also behind the Stealth relay, with the endpoint
 // "127.0.0.1:<relay port>"). Profile: privateKey, addresses, dns,
 // serverPublicKey, endpoint (numeric "ip:port", IPv6 in brackets),
-// allowedIps, persistentKeepaliveSeconds. Same results as fuze_awg_start.
+// allowedIps, persistentKeepaliveSeconds, and split, the handle of
+// fuze_split_open, when the tunnel has split-tunnel domains: its packets then
+// pass through that gate, even after its close. Same results as
+// fuze_awg_start; FUZE_E_INVALID_CONFIG also when that gate is not open.
 int32_t fuze_wg_start(int32_t tun_fd, const uint8_t *profile, size_t len);
 
 // Reads the configured peer's statistics into `*out` (written on FUZE_OK
@@ -189,7 +200,70 @@ int32_t fuze_stealth_path_changed(int32_t handle, uint32_t bound_if_index);
 // handle is ignored.
 void fuze_stealth_stop(int32_t handle);
 
-// Stops every tunnel and relay (stopTunnel, sleep, provider teardown).
+// Opens the gate of the split-tunnel domains, in the place of the previous
+// one. A listed domain covers its subdomains; the gate finds their addresses
+// in the DNS answers of the VPN resolvers. Configuration (JSON):
+//  - "mode": "include" or "exclude";
+//  - "domains": lowercase, without a trailing dot;
+//  - "resolvers": the VPN resolvers, numeric;
+//  - "pool", include mode only: an IPv4 prefix (/16 to /18) of substitutes,
+//    which the first tunnel settings route into the tunnel;
+//  - "direct", include mode only: the prefixes whose addresses the answers
+//    keep.
+// In include mode the answers give substitutes of the pool, one for each real
+// address, and the gate translates the packets both ways: no address needs a
+// route of its own. A covered name gets no IPv6 address, and the answers do
+// not tell that it is an alias (CNAME) of another one. In exclude mode the
+// gate keeps an answer until its addresses are routed (fuze_split_next), one
+// second at most.
+// A tunnel of fuze_wg_start names the gate in its profile; for a tunnel whose
+// packets the engine does not carry (OpenVPN), see fuze_split_inbound.
+// Returns a handle, or FUZE_E_INVALID_CONFIG or FUZE_E_EXHAUSTED.
+int32_t fuze_split_open(const uint8_t *config, size_t len);
+
+// Tells the gate that the provider routes `address` (numeric text) itself:
+// into the tunnel in include mode, where connections to the real address are
+// then left alone (call it before the settings that route it); outside it in
+// exclude mode, where fuze_split_next no longer gives it (call it once the
+// settings are in force). Returns FUZE_OK, FUZE_E_INVALID_CONFIG or
+// FUZE_E_UNKNOWN_HANDLE.
+int32_t fuze_split_route(int32_t handle, const char *address);
+
+// For a tunnel whose packets the engine does not carry: shows the gate a
+// packet (1 to 65535 bytes) on its way to the system, or to the tunnel. The
+// gate may rewrite it in place and returns the length to pass on, 0 when the
+// packet stops here, or a FUZE_E_* code: do not pass the packet on. An
+// exclude gate may hand a packet to the system over later (fuze_split_take).
+// Never retains the buffer.
+int32_t fuze_split_inbound(int32_t handle, uint8_t *packet, size_t len);
+int32_t fuze_split_outbound(int32_t handle, uint8_t *packet, size_t len);
+
+// Exclude mode: waits at most `timeout_ms` (up to 5000) for addresses to
+// route outside the tunnel and writes them to `out` (at least 5120 bytes),
+// one numeric address per line, not NUL-terminated. Returns the length, 0
+// when none came or when fuze_split_take has packets, FUZE_E_INVALID_CONFIG
+// (also in include mode) or FUZE_E_UNKNOWN_HANDLE (closed: stop asking).
+// Apply the batch, then call fuze_split_done before the next call: a batch
+// without a result has failed. Until the first call, every answer passes.
+int32_t fuze_split_next(int32_t handle, uint8_t *out, size_t capacity, uint32_t timeout_ms);
+
+// Ends the last batch of fuze_split_next with a FUZE_SPLIT_* result and
+// delivers its answers. Returns FUZE_OK or FUZE_E_UNKNOWN_HANDLE.
+int32_t fuze_split_done(int32_t handle, int32_t result);
+
+// Copies the next packet the gate hands over after fuze_split_inbound to
+// `packet` (at least 65535 bytes), without waiting. Returns its length, 0
+// when there is none, FUZE_E_INVALID_CONFIG or FUZE_E_UNKNOWN_HANDLE. Keep
+// calling it while a batch is applied: an answer waits one second at most.
+int32_t fuze_split_take(int32_t handle, uint8_t *packet, size_t capacity);
+
+// Closes the gate: the answers it keeps are dropped and fuze_split_next
+// returns. A tunnel started with it goes on translating in include mode.
+// Idempotent; an unknown handle is ignored.
+void fuze_split_close(int32_t handle);
+
+// Stops every tunnel and relay and closes the split gate (stopTunnel, sleep,
+// provider teardown).
 void fuze_stop_all(void);
 
 #endif  // FUZEENGINE_CGO_PREAMBLE

@@ -62,8 +62,8 @@ This is the first macOS release line. It carries the features of the Windows
 - no in-app updater yet: new versions are published on the releases page;
 - diagnostic reports are collected and exported locally, not sent from the
   application;
-- domain-based split tunnelling resolves the listed domains when connecting and
-  every five minutes, instead of following each DNS answer;
+- domain-based split tunnelling follows the DNS answers as on Windows, but
+  reaches the included domains through substitute addresses, over IPv4 only;
 - the kill switch relies on the macOS VPN framework; see
   [network protection](docs/network-protection.md) for what it covers.
 

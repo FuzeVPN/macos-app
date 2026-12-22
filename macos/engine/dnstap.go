@@ -210,10 +210,12 @@ func (fileInterrupter) readInterrupted(err error) bool {
 	return errors.Is(err, os.ErrDeadlineExceeded)
 }
 
-// tapTUN puts a dnsTap between the device and the utun.
+// tapTUN puts a dnsTap, and the gate of the split-tunnel domains if there
+// is one, between the device and the utun.
 type tapTUN struct {
 	tun.Device
 	tap       *dnsTap
+	gate      splitGate
 	interrupt readInterrupter // nil: questions wait for the next system packet
 }
 
@@ -241,7 +243,8 @@ func newTapTUN(adapter tun.Device) *tapTUN {
 
 // Read serves queued questions first. The interruption never escapes: the
 // device closes itself on any other read error. The deadline is cleared
-// before the queue is checked again, so no wake is lost.
+// before the queue is checked again, so no wake is lost. A packet the gate
+// refuses gets the size 0, which the device skips.
 func (t *tapTUN) Read(buffers [][]byte, sizes []int, offset int) (int, error) {
 	for {
 		if t.tap.queued.Load() > 0 {
@@ -256,34 +259,49 @@ func (t *tapTUN) Read(buffers [][]byte, sizes []int, offset int) (int, error) {
 			}
 			continue
 		}
+		if t.gate != nil {
+			for index := range count {
+				sizes[index] = t.gate.outbound(buffers[index][offset:][:sizes[index]])
+			}
+		}
 		return count, err
 	}
 }
 
-// Write keeps the replies to pending questions from the utun. The device
-// reuses its buffer list: a new one is built on the first reply only. The
-// peer's received counter already includes the replies (amneziawg-go
-// counts before this Write).
+// The utun writes a 4-byte address family before the packet.
+const deliverHeadroom = 16
+
+// deliver writes a packet the gate hands over. Writes may run at the same
+// time; after the stop of the device they fail, which changes nothing.
+func (t *tapTUN) deliver(packet []byte) {
+	buffer := make([]byte, deliverHeadroom+len(packet))
+	copy(buffer[deliverHeadroom:], packet)
+	_, _ = t.Device.Write([][]byte{buffer}, deliverHeadroom)
+}
+
+// Write keeps the replies to pending questions, and what the gate holds or
+// refuses, from the utun. The device reuses its buffer list: a new one is
+// built on the first packet taken or cut only. The peer's received counter
+// already includes these packets (amneziawg-go counts before this Write).
 func (t *tapTUN) Write(buffers [][]byte, offset int) (int, error) {
-	if t.tap.pending.Load() == 0 {
+	if t.gate == nil && t.tap.pending.Load() == 0 {
 		return t.Device.Write(buffers, offset)
 	}
-	var kept [][]byte
-	taken := false
+	kept, changed := buffers, false
 	for index, buffer := range buffers {
-		if t.tap.offer(buffer[offset:]) {
-			if !taken {
-				kept = append(make([][]byte, 0, len(buffers)), buffers[:index]...)
-				taken = true
-			}
-			continue
+		packet := buffer[offset:]
+		length := len(packet)
+		if t.tap.offer(packet) {
+			length = 0
+		} else if t.gate != nil {
+			length = t.gate.inbound(packet, t.deliver)
 		}
-		if taken {
-			kept = append(kept, buffer)
+		if length != len(packet) && !changed {
+			kept, changed = append(make([][]byte, 0, len(buffers)), buffers[:index]...), true
 		}
-	}
-	if !taken {
-		return t.Device.Write(buffers, offset)
+		if changed && length > 0 {
+			kept = append(kept, buffer[:offset+length])
+		}
 	}
 	if len(kept) > 0 {
 		if _, err := t.Device.Write(kept, offset); err != nil {

@@ -234,33 +234,58 @@ refused, as on Windows.
 - **Address ranges** become the included or excluded routes of the tunnel
   settings, computed by the same subtraction and normalisation rules as the
   Windows service.
-- **Domains** are resolved by the extension once the tunnel is up, before the
-  connection request completes (A and AAAA records asked to the VPN DNS
-  servers through the tunnel, at most 32 addresses per domain and 1024 in
-  total), and resolved again every 300 seconds; the tunnel settings are
-  applied again, at connection and at each refresh, only when new addresses
-  were learned. In include mode, a listed domain uses the physical network
-  from the first tunnel settings until that first lookup ends. With OpenVPN
-  in include mode, when its DNS may leave the tunnel (no VPN DNS server, or
-  neither the DNS protection nor the server's `block-outside-dns`), the
-  resolvers of the physical network are asked too; their answers only ever
-  add included routes, never excluded ones. Windows instead follows each DNS
-  answer: on macOS, an address that a listed domain starts using between two
-  refreshes is routed like any other address until the next refresh.
-- DNS stays in the VPN in both modes (the VPN DNS servers answer every name),
-  except with OpenVPN in include mode when its DNS may leave the tunnel, as
-  above: the tunnel is then not the primary network service, and the
-  resolvers of the physical network answer.
-  Browsers with their own encrypted DNS, applications with their own resolver
+- **Domains** cover their subdomains, as on Windows: the extension follows the
+  answers of the VPN DNS servers, which cross the tunnel, and steers the
+  addresses before the application gets them. Each mode does it its own way,
+  because macOS can reset connections in progress whenever the routes of a
+  tunnel change:
+  - in **include** mode, the answers give the application substitute addresses
+    in `240.96.0.0/17`, a range that no network uses and that the first tunnel
+    settings route into the tunnel. The extension translates the packets
+    between the two. The routes never change, and a substitute leads nowhere
+    outside the tunnel, so a late extension does not send an included name to
+    the physical network. The answers hide the aliases (CNAME) of included
+    names, whose targets the system could ask to another resolver. Included
+    names have no IPv6 address and no HTTPS record; names whose address is in a
+    local network range keep it, and it is not tunnelled. Another site on an
+    IP address of a listed name itself uses the VPN too, because that address
+    is also routed (see below); a site that shares an address only with a
+    subdomain does not;
+  - in **exclude** mode, the extension keeps the answer, for one second at
+    most, while it adds its addresses to the excluded routes. These changes are
+    grouped and spaced (four in a row, then one per minute); a name whose
+    addresses get no route in time stays in the VPN and is excluded at one of
+    its next lookups. An address shared with other names (CDNs) is excluded
+    for them too.
+- The listed names themselves are also resolved once, before the connection
+  request completes (A and AAAA records asked to the VPN DNS servers through
+  the tunnel, at most 32 addresses per domain and 1024 in total), and their
+  addresses are routed for the applications that do not use the system
+  resolver.
+- DNS stays in the VPN in exclude mode. In include mode the tunnel is not the
+  primary network service: the listed domains and their subdomains are asked
+  to the VPN DNS servers only; the other names are asked to them too, but macOS
+  may turn to the resolvers of the physical network when they do not answer or
+  answer with an error, also with the kill switch. With OpenVPN in include mode
+  without listed domains, when neither the DNS protection nor the server's
+  `block-outside-dns` is on, the resolvers of the physical network answer.
+- Browsers with their own encrypted DNS, applications with their own resolver
   and encrypted-DNS configuration profiles do not use the VPN resolver: they
-  bypass domain split tunnelling and the ad blocker.
+  bypass the ad blocker, and domain split tunnelling covers them only for the
+  listed names, not their subdomains, at the addresses these names had when the
+  tunnel started. The extension answers that the VPN resolver offers no
+  encrypted endpoint and that the canary domain of Firefox does not exist, so
+  the browsers that decide by themselves keep the system resolver.
+- Connections opened before the VPN started, addresses an application still
+  remembers from before, and addresses a protocol hands over in its own data
+  (SIP, or passive FTP without `EPSV`) are not steered by a domain.
 - With the kill switch, split tunnelling uses route enforcement instead of
   `includeAllNetworks` (see [kill switch on](#kill-switch-on)). While the
   tunnel is down, the standby blocks everything except the excluded address
   ranges and the local network of exclude mode; domain exclusions apply once
   connected. If the extension itself stops, the traffic it would tunnel is
-  reachable until macOS restarts it: the listed ranges in include mode,
-  everything but the exclusions in exclude mode.
+  reachable until macOS restarts it: the listed ranges and domains in include
+  mode, everything but the exclusions in exclude mode.
 - There is no per-application split tunnelling, as on Windows.
 
 ## DNS and WebRTC protections
@@ -280,7 +305,7 @@ install.
 | --- | --- |
 | Restart of the Mac | Traffic sent before the extension starts at boot is not guaranteed to be blocked; macOS has no boot-time filter for VPN applications. |
 | Kill switch with split tunnelling | Blocking relies on the extension's network settings: while the extension is not running (a crash, its replacement by an update), traffic follows the normal routes until macOS restarts it on demand. Without split tunnelling, macOS drops that traffic itself. |
-| Forwarded traffic | Virtual machines in bridged mode reach the network directly and bypass the VPN. NAT-mode virtual machines follow the host's routes. Internet Sharing may not work while the kill switch is on. |
+| Forwarded traffic | Virtual machines in bridged mode reach the network directly and bypass the VPN. NAT-mode virtual machines follow the host's routes, but those that use the DNS of the Mac, like the clients of Internet Sharing, probably cannot reach included domains: macOS is not expected to forward packets to their substitute addresses. Internet Sharing may not work while the kill switch is on. |
 | Apple device services | AirDrop, Continuity, Sidecar and Internet Sharing may not work while the kill switch is on. |
 | Traffic macOS always exempts | With the kill switch and no split tunnelling (`includeAllNetworks`), macOS still keeps out of the tunnel network control traffic such as DHCP, captive portal negotiation, cellular-only services, companion devices such as an Apple Watch and, from macOS 14.4, communication with devices connected over USB or Wi-Fi, for example Xcode with an iPhone. Under `enforceRoutes` (with split tunnelling, or without the kill switch), the device-communication exemption does not apply: that traffic follows the tunnel's routes. |
 | System Settings | macOS always lets the user disconnect the VPN from System Settings, the VPN menu or `scutil`; FuzeVPN treats it as an explicit Disconnect (see [turning FuzeVPN off outside the application](#turning-fuzevpn-off-outside-the-application)). Connecting from there works only with the kill switch and when no Disconnect came first; otherwise connect in the application. macOS may show the refused start. |

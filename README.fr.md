@@ -68,8 +68,9 @@ sources Windows 1.4.7, avec ces différences :
   sur la page des versions ;
 - les rapports de diagnostic sont collectés et exportés localement, sans envoi
   depuis l’application ;
-- le tunnel fractionné par domaine résout les domaines listés à la connexion
-  puis toutes les cinq minutes, au lieu de suivre chaque réponse DNS ;
+- le tunnel fractionné par domaine suit les réponses DNS comme sous Windows,
+  mais atteint les domaines inclus par des adresses de substitution, en IPv4
+  seulement ;
 - le kill switch repose sur le framework VPN de macOS ; la page
   [protection réseau](docs/network-protection.md) précise ce qu’il couvre.
 

@@ -19,6 +19,8 @@
 //    the engine (fuzeengine.h) is handed to Core as if the system had sent
 //    it, and its reply is taken out of the packet path before the packet
 //    flow;
+//  * the gate of the split-tunnel domains (fuzeengine.h): with one, every
+//    packet passes through it in both directions, except those exchanges;
 //  * peer health and unexpected-end notifications.
 //
 // Every C++ exception is caught here: none crosses into Swift. Secrets (the
@@ -197,7 +199,8 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
     explicit PacketBridge(NEPacketTunnelFlow *flow)
         : flow_(flow),
           queue_(dispatch_queue_create("com.fuzevpn.mac.tunnel.openvpn.bridge", DISPATCH_QUEUE_SERIAL)),
-          buffer_(kBridgeBufferBytes) {}
+          buffer_(kBridgeBufferBytes),
+          outbound_(kBridgeBufferBytes) {}
 
     ~PacketBridge() { Detach(); }
 
@@ -205,6 +208,9 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
     PacketBridge &operator=(const PacketBridge &) = delete;
 
     void SetDropIpv6(bool drop) { drop_ipv6_.store(drop); }
+
+    // Gate of the split-tunnel domains, negative for none.
+    void SetSplitGate(int32_t gate) { split_gate_.store(gate); }
 
     // New socketpair for Core; Core owns (and closes) the returned end.
     int Attach() {
@@ -295,6 +301,7 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
             return false;
         }
         const bool drop_ipv6 = drop_ipv6_.load();
+        const int32_t gate = split_gate_.load();
         const NSUInteger count = MIN(packets.count, protocols.count);
         for (NSUInteger index = 0; index < count; ++index) {
             NSData *packet = packets[index];
@@ -309,7 +316,14 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
             } else {
                 continue;
             }
-            (void)SendLocked(packet.bytes, length, protocol);
+            if (gate < 0) {
+                (void)SendLocked(packet.bytes, length, protocol);
+                continue;
+            }
+            // The gate may rewrite the packet: it works on a copy.
+            std::memcpy(outbound_.data(), packet.bytes, length);
+            const int32_t passed = fuze_split_outbound(gate, outbound_.data(), length);
+            if (passed > 0) (void)SendLocked(outbound_.data(), static_cast<size_t>(passed), protocol);
         }
         return true;
     }
@@ -350,6 +364,7 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
     void DrainCore(int descriptor) {
         @autoreleasepool {
             const bool drop_ipv6 = drop_ipv6_.load();
+            const int32_t gate = split_gate_.load();
             NSMutableArray<NSData *> *packets = [NSMutableArray arrayWithCapacity:kWriteBatch];
             NSMutableArray<NSNumber *> *protocols = [NSMutableArray arrayWithCapacity:kWriteBatch];
             bool closed = false;
@@ -369,8 +384,8 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
                 uint32_t prefix = 0;
                 std::memcpy(&prefix, buffer_.data(), sizeof(prefix));
                 const uint32_t family = ntohl(prefix);
-                const uint8_t *packet = buffer_.data() + kPrefixBytes;
-                const size_t length = static_cast<size_t>(received) - kPrefixBytes;
+                uint8_t *packet = buffer_.data() + kPrefixBytes;
+                size_t length = static_cast<size_t>(received) - kPrefixBytes;
                 const unsigned version = packet[0] >> 4;
                 int protocol = 0;
                 if (family == AF_INET && version == 4) {
@@ -382,6 +397,13 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
                 }
                 // The reply to the provider's own question stays here.
                 if (exchange_armed_.load(std::memory_order_acquire) && TakeDnsReply(packet, length)) continue;
+                if (gate >= 0) {
+                    // Rewritten in place, stopped, or kept until its route is
+                    // set (SplitDomainRoutes.follow delivers it then).
+                    const int32_t passed = fuze_split_inbound(gate, packet, length);
+                    if (passed <= 0) continue;
+                    length = static_cast<size_t>(passed);
+                }
                 [packets addObject:[NSData dataWithBytes:packet length:length]];
                 [protocols addObject:@(protocol)];
                 if (packets.count >= kWriteBatch) {
@@ -454,7 +476,10 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
     // Bridge queue only.
     std::vector<uint8_t> buffer_;
     std::atomic<bool> drop_ipv6_{true};
+    std::atomic<int32_t> split_gate_{-1};
     std::mutex mutex_;
+    // Under `mutex_`: a packet on its way to Core that the gate may rewrite.
+    std::vector<uint8_t> outbound_;
     int fd_ = -1;
     dispatch_source_t source_ = nil;
     bool reading_ = false;
@@ -648,6 +673,8 @@ class BridgePlatform final : public fuzevpn::ovpn::Platform {
         return bridge_->ExchangeDns(question, length, protocol, timeout_ms, reply);
     }
 
+    void SetSplitGate(int32_t gate) { bridge_->SetSplitGate(gate); }
+
     void DetachPacketBridge() override { bridge_->Detach(); }
 
     void PeerHealthChanged(bool healthy) override {
@@ -816,11 +843,16 @@ class BridgePlatform final : public fuzevpn::ovpn::Platform {
     }
 }
 
-- (void)reapplyTunnelSettings {
+- (BOOL)reapplyTunnelSettings {
     try {
-        _engine->ReapplySettings();
+        return _engine->ReapplySettings() ? YES : NO;
     } catch (...) {
+        return NO;
     }
+}
+
+- (void)useSplitGate:(int32_t)handle {
+    _platform->SetSplitGate(handle);
 }
 
 - (NSData *)exchangeTunnelDns:(NSData *)query

@@ -82,7 +82,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
             interfaceName: { [unowned self] in self.pathObserver.current.interfaceName })
         self.resolver = resolver
         relay = ApiRelay(physicalInterface: { [unowned self] in self.pathObserver.physicalInterface })
-        domainRoutes = SplitDomainRoutes(resolver: resolver)
+        domainRoutes = SplitDomainRoutes()
         openVpn = OpenVpnController(host: self)
         wireGuard = WireGuardController(host: self, services: WireGuardServices(
             trace: localTrace,
@@ -166,18 +166,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
         return PacketTunnelProvider.interfaceName(of: fd)
     }
 
-    func applyNetworkSettings(_ settings: NEPacketTunnelNetworkSettings?, completion: @escaping (Error?) -> Void) {
+    func applyNetworkSettings(_ settings: NEPacketTunnelNetworkSettings?, ifCurrent isCurrent: @escaping () -> Bool,
+                              completion: @escaping (Error?) -> Void) {
+        // Now, so that a standby asked from here on is applied after these
+        // settings; and at their turn, after a standby that comes before.
+        forgetStandbyPlan()
+        applySerialized(settings, ifCurrent: { [weak self] in
+            guard isCurrent() else { return false }
+            self?.forgetStandbyPlan()
+            return true
+        }, completion: completion)
+    }
+
+    private func forgetStandbyPlan() {
         stateLock.lock()
         lastStandbyPlan = nil
         stateLock.unlock()
-        applySerialized(settings, completion: completion)
     }
 
     /// Applies settings one at a time; completions run on NE's queue.
     private func applySerialized(_ settings: NEPacketTunnelNetworkSettings?,
+                                 ifCurrent isCurrent: @escaping () -> Bool,
                                  completion: @escaping (Error?) -> Void) {
         settingsQueue.async { [weak self] in
-            guard let self = self else {
+            guard let self = self, isCurrent() else {
                 completion(NSError(domain: TunnelIPC.errorDomain, code: Int(ECANCELED)))
                 return
             }
@@ -212,7 +224,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
             completion(nil)
             return
         }
-        applySerialized(RoutePlanner.networkSettings(plan)) { [weak self] error in
+        applySerialized(RoutePlanner.networkSettings(plan), ifCurrent: { true }) { [weak self] error in
             guard let self = self else {
                 completion(TunnelError("tunnel_failure"))
                 return

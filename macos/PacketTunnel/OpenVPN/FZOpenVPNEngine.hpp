@@ -197,9 +197,9 @@ class Engine {
     // Core reconnect(0) of the running session (network change, wake).
     void ReconnectTransport();
     // Re-applies the settings of the established tunnel (split-tunnel
-    // domains learned new addresses). A refused update keeps the previous
-    // settings.
-    void ReapplySettings();
+    // domains learned new addresses) and waits. False without a tunnel, or
+    // when the update was refused: the previous settings stay.
+    bool ReapplySettings();
     std::uint64_t Generation() const;
     EngineDiagnostics Diagnostics() const;
 

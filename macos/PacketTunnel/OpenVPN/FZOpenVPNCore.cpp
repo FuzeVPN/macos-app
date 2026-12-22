@@ -820,13 +820,14 @@ void Engine::ReconnectTransport() {
     if (impl_->client && impl_->committed.load() && !impl_->stopping.load()) impl_->client->reconnect(0);
 }
 
-void Engine::ReapplySettings() {
+bool Engine::ReapplySettings() {
     std::lock_guard<std::mutex> lock(impl_->settings_mutex);
-    if (!impl_->established) return;
+    if (!impl_->established) return false;
     try {
         // A refused update keeps the previous settings (and routes).
-        impl_->platform.ApplyTunnelSettings(impl_->applied_plan, impl_->context);
+        return impl_->platform.ApplyTunnelSettings(impl_->applied_plan, impl_->context);
     } catch (...) {
+        return false;
     }
 }
 

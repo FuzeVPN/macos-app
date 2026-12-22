@@ -258,7 +258,72 @@ enum FuzeEngine {
         fuze_stealth_stop(handle)
     }
 
-    /// Stops every engine instance (provider teardown safety net).
+    // MARK: Split-tunnel domains (fuze_split_*, used by SplitDomainRoutes)
+
+    /// Result of a batch of routes (`FUZE_SPLIT_*`).
+    enum SplitResult: Int32 {
+        case failed = 0
+        case routed = 1
+        case unchanged = 2
+    }
+
+    /// Longest wait of `splitNext`.
+    static let maximumSplitWaitMs: UInt32 = 5000
+    /// Room for any batch of `splitNext`.
+    private static let splitBatchBytes = 5120
+    /// Room for any packet of `splitTake`.
+    static let maximumPacketBytes = 65535
+
+    /// Opens the gate of the split-tunnel domains in the place of the
+    /// previous one. Handle >= 0 or a FuzeCode.
+    static func splitOpen(_ configuration: [UInt8]) -> Int32 {
+        configuration.withUnsafeBufferPointer { buffer -> Int32 in
+            guard let base = buffer.baseAddress else { return FuzeCode.invalidConfig }
+            return fuze_split_open(base, buffer.count)
+        }
+    }
+
+    /// Tells the gate that the provider routes `address`: before these
+    /// settings in include mode, once they are in force in exclude mode.
+    static func splitRoute(_ handle: Int32, address: String) {
+        _ = address.withCString { fuze_split_route(handle, $0) }
+    }
+
+    /// Exclude mode: waits (at most 5 s) for addresses to route; empty when
+    /// none came or when `splitTake` has packets, nil once the gate is closed.
+    static func splitNext(_ handle: Int32) -> [String]? {
+        var text = [UInt8](repeating: 0, count: splitBatchBytes)
+        let length = text.withUnsafeMutableBufferPointer { buffer -> Int32 in
+            guard let base = buffer.baseAddress else { return FuzeCode.invalidConfig }
+            return fuze_split_next(handle, base, buffer.count, maximumSplitWaitMs)
+        }
+        guard length >= 0, Int(length) <= text.count else { return nil }
+        return String(decoding: text[0..<Int(length)], as: UTF8.self).split(separator: "\n").map(String.init)
+    }
+
+    /// Ends the last batch of `splitNext` and lets its answers go.
+    static func splitDone(_ handle: Int32, result: SplitResult) {
+        _ = fuze_split_done(handle, result.rawValue)
+    }
+
+    /// The next packet the gate hands over (OpenVPN only), or nil. `buffer`
+    /// holds `maximumPacketBytes`.
+    static func splitTake(_ handle: Int32, buffer: inout [UInt8]) -> Data? {
+        let length = buffer.withUnsafeMutableBufferPointer { packet -> Int32 in
+            guard let base = packet.baseAddress else { return FuzeCode.invalidConfig }
+            return fuze_split_take(handle, base, packet.count)
+        }
+        guard length > 0, Int(length) <= buffer.count else { return nil }
+        return Data(buffer[0..<Int(length)])
+    }
+
+    /// Closes the gate (idempotent).
+    static func splitClose(_ handle: Int32) {
+        fuze_split_close(handle)
+    }
+
+    /// Stops every engine instance and closes the split gate (provider
+    /// teardown safety net).
     static func stopAll() {
         fuze_stop_all()
     }
