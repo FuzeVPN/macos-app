@@ -186,7 +186,8 @@ oldest and newest supported macOS), install the notarized DMG into
 - kill switch on: blocked standby, reconnection after `sudo killall -9`
   of the extension process, restart of the Mac, explicit disconnect restoring
   access; kill switch off: nothing blocked after a failed connection;
-- split tunnelling in include and exclude mode with ranges and domains,
+- split tunnelling in include and exclude mode with ranges, domains and
+  subdomains (see [porting status](porting-status.md)),
   **Local network access**, **IPv4 only**;
 - the replacement of the previous version's extension, and
   **Uninstall network extension**.

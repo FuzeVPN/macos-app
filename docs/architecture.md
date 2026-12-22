@@ -113,10 +113,20 @@ the AmneziaWG tunnel check, split-tunnel domains) are therefore packets, not
 sockets: the Go engine hands each question to its device as if the system
 had sent it, from the tunnel address, and takes the reply out before it
 reaches the utun (`fuze_tunnel_solicit` for handshake prompting,
-`fuze_tunnel_dns_exchange` for split-tunnel domains; the AmneziaWG check runs
-inside the engine). For OpenVPN, the packet bridge does the same with packets
-the engine builds and matches (`fuze_dns_packet_build`,
+`fuze_tunnel_dns_exchange` for the listed split-tunnel names; the AmneziaWG
+check runs inside the engine). For OpenVPN, the packet bridge does the same
+with packets the engine builds and matches (`fuze_dns_packet_build`,
 `fuze_dns_packet_reply`).
+
+The packets of a tunnel with split-tunnel domains pass through a gate of the
+Go engine (`fuze_split_*`), inside the engine for WireGuard and Stealth, from
+the packet bridge for OpenVPN. It reads the answers of the VPN resolvers. In
+include mode it replaces the addresses of a listed domain and its subdomains by
+substitutes of a pool that the first tunnel settings route into the tunnel,
+hides the aliases, and translates the packets both ways (`splitmap.go`). In exclude mode it keeps the
+answer until the provider has applied the routes of its addresses
+(`splithold.go`, `SplitDomainRoutes.follow`). See
+[split tunnelling](network-protection.md#split-tunnelling).
 
 Outer sockets pinned to the physical interface (OpenVPN, direct DNS, the
 Stealth relay's entry connections) follow the interface that the extension's
@@ -218,7 +228,7 @@ service registers a macOS client. The device label is
 | Multiple users | `ownedByAnotherUser` is always false and releasing another account's runtime is unsupported; the VPN configuration is shared by all users of the Mac. |
 | Kill switch | `includeAllNetworks` with an on-demand rule (with split tunnelling: `enforceRoutes` and a blocking standby) instead of Windows Filtering Platform filters; see [network protection](network-protection.md). |
 | DNS and WebRTC protections | Route-based; guaranteed only together with the kill switch, and with split tunnelling only while the extension runs (see [known limitations](network-protection.md#known-limitations)). |
-| Domain split tunnel | Domains resolved through the tunnel once it is up and every 300 seconds, not DNS answer snooping. |
+| Domain split tunnel | Subdomains are covered as on Windows. Included names are reached through substitute addresses in `240.96.0.0/17`, over IPv4 only; new excluded addresses are routed in spaced batches, because macOS can reset connections when routes change. |
 | AmneziaWG tunnel check | One DNS question to a tunnel resolver, through the tunnel; the HTTPS request to the API that Windows also accepts would need a provider socket inside its own tunnel. |
 | AmneziaWG with split tunnel | Refused, as on Windows. |
 | Keyboard shortcuts | Command instead of Control. |

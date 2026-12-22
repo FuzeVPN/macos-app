@@ -509,9 +509,10 @@ struct JSONWriter {
 }
 
 enum EngineProfile {
-    /// go-engine spec 6.1 (exactly 7 members).
+    /// go-engine spec 6.1 (7 members, and `split` for a tunnel with
+    /// split-tunnel domains: the handle of their gate).
     static func wireGuard(privateKey: [UInt8], addresses: [String], dns: [String], serverPublicKey: String,
-                          endpoint: String, allowedIps: [String], keepalive: Int64) -> [UInt8] {
+                          endpoint: String, allowedIps: [String], keepalive: Int64, split: Int32?) -> [UInt8] {
         var json = JSONWriter()
         json.begin()
         json.secret("privateKey", privateKey)
@@ -521,6 +522,7 @@ enum EngineProfile {
         json.string("endpoint", endpoint)
         json.strings("allowedIps", allowedIps)
         json.number("persistentKeepaliveSeconds", keepalive)
+        if let split = split { json.number("split", Int64(split)) }
         return json.finish()
     }
 

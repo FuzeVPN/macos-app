@@ -179,6 +179,81 @@ func fuze_stealth_stop(handle C.int32_t) {
 	stealthStop(int32(handle))
 }
 
+//export fuze_split_open
+func fuze_split_open(config *C.uint8_t, length C.size_t) C.int32_t {
+	return C.int32_t(splitOpen(copyProfile(config, length)))
+}
+
+//export fuze_split_route
+func fuze_split_route(handle C.int32_t, address *C.char) C.int32_t {
+	if address == nil {
+		return C.int32_t(codeInvalidConfig)
+	}
+	return C.int32_t(splitRoute(int32(handle), cText(address)))
+}
+
+// packetView is the caller's packet, rewritten in place and never retained.
+func packetView(packet *C.uint8_t, length C.size_t) []byte {
+	if packet == nil || length == 0 || length > 0xffff {
+		return nil
+	}
+	return unsafe.Slice((*byte)(unsafe.Pointer(packet)), int(length))
+}
+
+//export fuze_split_inbound
+func fuze_split_inbound(handle C.int32_t, packet *C.uint8_t, length C.size_t) C.int32_t {
+	view := packetView(packet, length)
+	if view == nil {
+		return C.int32_t(codeInvalidConfig)
+	}
+	return C.int32_t(splitInbound(int32(handle), view))
+}
+
+//export fuze_split_outbound
+func fuze_split_outbound(handle C.int32_t, packet *C.uint8_t, length C.size_t) C.int32_t {
+	view := packetView(packet, length)
+	if view == nil {
+		return C.int32_t(codeInvalidConfig)
+	}
+	return C.int32_t(splitOutbound(int32(handle), view))
+}
+
+//export fuze_split_next
+func fuze_split_next(handle C.int32_t, out *C.uint8_t, capacity C.size_t, timeoutMs C.uint32_t) C.int32_t {
+	if out == nil || capacity < splitBatchCapacity {
+		return C.int32_t(codeInvalidConfig)
+	}
+	text, code := splitNext(int32(handle), time.Duration(timeoutMs)*time.Millisecond)
+	if code != codeOK {
+		return C.int32_t(code)
+	}
+	copyOut(out, capacity, []byte(text))
+	return C.int32_t(len(text))
+}
+
+//export fuze_split_done
+func fuze_split_done(handle, result C.int32_t) C.int32_t {
+	return C.int32_t(splitDone(int32(handle), int32(result)))
+}
+
+//export fuze_split_take
+func fuze_split_take(handle C.int32_t, packet *C.uint8_t, capacity C.size_t) C.int32_t {
+	if packet == nil || capacity < 0xffff {
+		return C.int32_t(codeInvalidConfig)
+	}
+	taken, code := splitTake(int32(handle))
+	if code != codeOK {
+		return C.int32_t(code)
+	}
+	copyOut(packet, capacity, taken)
+	return C.int32_t(len(taken))
+}
+
+//export fuze_split_close
+func fuze_split_close(handle C.int32_t) {
+	splitClose(int32(handle))
+}
+
 //export fuze_stop_all
 func fuze_stop_all() {
 	stopAll()

@@ -114,8 +114,8 @@ func TestHeaderPrototypesMatchTheExports(t *testing.T) {
 		declared[match[2]] = normalizeC(match[1], false) + " " + match[2] + "(" + strings.Join(params, ", ") + ")"
 	}
 	exported, _ := exportedSignatures(t)
-	if len(exported) != 16 {
-		t.Fatalf("expected 16 exports, found %d", len(exported))
+	if len(exported) != 24 {
+		t.Fatalf("expected 24 exports, found %d", len(exported))
 	}
 	if !maps.Equal(declared, exported) {
 		for name, signature := range exported {
@@ -140,6 +140,7 @@ func TestHeaderConstantsMatchTheEngine(t *testing.T) {
 		"FUZE_E_TUN": codeTun, "FUZE_E_ENGINE_START": codeEngineStart, "FUZE_E_ENGINE_STOPPED": codeEngineStopped,
 		"FUZE_E_ENGINE_STATS": codeEngineStats, "FUZE_E_NETWORK": codeNetwork, "FUZE_E_BUSY": codeBusy,
 		"FUZE_E_UNKNOWN_HANDLE": codeUnknownHandle, "FUZE_E_EXHAUSTED": codeExhausted,
+		"FUZE_SPLIT_FAILED": splitFailed, "FUZE_SPLIT_ROUTED": splitRouted, "FUZE_SPLIT_UNCHANGED": splitUnchanged,
 		"FUZE_LOG_DEBUG": logDebug, "FUZE_LOG_INFO": logInfo, "FUZE_LOG_WARN": logWarn, "FUZE_LOG_ERROR": logError,
 	}
 	defined := map[string]int32{}
@@ -153,7 +154,7 @@ func TestHeaderConstantsMatchTheEngine(t *testing.T) {
 	if !maps.Equal(defined, expected) {
 		t.Fatalf("header constants %v, want %v", defined, expected)
 	}
-	if len(codeNames) != len(expected)-5 {
+	if len(codeNames) != len(expected)-8 {
 		t.Fatal("a return code has no diagnostic name")
 	}
 }

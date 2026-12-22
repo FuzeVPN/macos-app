@@ -24,7 +24,7 @@ func verifies(t *testing.T, packet []byte) {
 		src, dst = packet[8:24], packet[24:40]
 	}
 	udp := packet[header:]
-	if internetChecksum(udp, pseudoHeaderSum(src, dst, len(udp))) != 0 {
+	if internetChecksum(udp, pseudoHeaderSum(src, dst, protocolUDP, len(udp))) != 0 {
 		t.Fatal("bad UDP checksum")
 	}
 }

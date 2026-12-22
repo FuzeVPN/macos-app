@@ -83,6 +83,7 @@ type tunnelConfig struct {
 	endpoint   netip.AddrPort
 	allowedIPs []netip.Prefix
 	keepalive  uint16
+	split      *int32 // handle of the gate of the split-tunnel domains, nil without any
 }
 
 // wipe clears the secret keys once the engine holds its own copy.
@@ -193,6 +194,7 @@ type wireGuardProfile struct {
 	Endpoint                   string   `json:"endpoint"`
 	AllowedIPs                 []string `json:"allowedIps"`
 	PersistentKeepaliveSeconds *int     `json:"persistentKeepaliveSeconds"`
+	Split                      *int32   `json:"split"`
 }
 
 var amneziaWGHeader = regexp.MustCompile(`^(0|[1-9][0-9]{0,9})$`)
@@ -295,7 +297,7 @@ func decodeWireGuard(data []byte) (*tunnelConfig, error) {
 	config := &tunnelConfig{
 		kind: kindWireGuard, privateKey: p.PrivateKey, peerKey: p.ServerPublicKey,
 		addresses: addresses, resolvers: resolvers, endpoint: endpoint, allowedIPs: routes,
-		keepalive: uint16(*p.PersistentKeepaliveSeconds),
+		keepalive: uint16(*p.PersistentKeepaliveSeconds), split: p.Split,
 	}
 	return config, nil
 }

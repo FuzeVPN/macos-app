@@ -23,10 +23,14 @@ protocol TunnelHost: AnyObject {
     /// Name of the utun interface ("utunN") once settings are applied.
     func utunInterfaceName() -> String?
 
-    /// Applies tunnel network settings; nil removes them. The completion runs
-    /// on an arbitrary queue.
+    /// Applies tunnel network settings; nil removes them. Settings are
+    /// applied one after the other: `isCurrent` is asked when their turn
+    /// comes, on another queue, and settings that a change of the session
+    /// overtook are not applied (ECANCELED). The completion runs on an
+    /// arbitrary queue.
     func applyNetworkSettings(
         _ settings: NEPacketTunnelNetworkSettings?,
+        ifCurrent isCurrent: @escaping () -> Bool,
         completion: @escaping (Error?) -> Void
     )
 

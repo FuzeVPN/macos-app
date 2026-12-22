@@ -143,8 +143,15 @@ typedef uint32_t (^FZOpenVPNInterfaceIndexProvider)(void);
 - (void)reconnectTransport;
 
 /// Re-applies the settings of the established tunnel through the settings
-/// handler (split-tunnel domains learned new addresses).
-- (void)reapplyTunnelSettings;
+/// handler (split-tunnel domains learned new addresses) and waits. NO when no
+/// tunnel is established or when the update was refused.
+- (BOOL)reapplyTunnelSettings;
+
+/// Gate of the split-tunnel domains (`fuze_split_open`) through which every
+/// packet of the tunnel passes, -1 for none. Called by the settings handler,
+/// before the first packet of these settings. The packets of a closed gate
+/// are dropped.
+- (void)useSplitGate:(int32_t)handle NS_SWIFT_NAME(useSplitGate(_:));
 
 /// Sends one DNS message (`query`, 12 to 512 bytes) from the tunnel address
 /// `source` to port 53 of `resolver` (numeric, same family) into the tunnel,

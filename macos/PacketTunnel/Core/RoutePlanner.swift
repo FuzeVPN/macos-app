@@ -11,6 +11,10 @@
 //  * the LAN list is the fixed LocalNetworkPrefixes table, honoured only in
 //    exclusion mode;
 //  * with IPv4 only, IPv6 is claimed and dropped (no exclusion applies).
+//
+// Included domains (SplitDomainRoutes): the applications reach the addresses
+// of a listed domain and its subdomains through substitutes of `splitPool`,
+// routed into the tunnel by the first settings.
 
 import Foundation
 import NetworkExtension
@@ -29,6 +33,8 @@ struct RoutePlan: Equatable {
     var ipv6: FamilyRoutePlan?
     /// nil = no DNS settings (system resolvers untouched).
     var dnsServers: [String]?
+    /// Names asked to these resolvers; "" stands for every name.
+    var matchDomains: [String] = [""]
     var mtu: Int
 
     /// Tunnel addresses as "address/length" (diagnostics).
@@ -61,6 +67,17 @@ enum RoutePlanner {
     static let amneziaWgMtu = 1280
     /// Remote address shown by the system; the real endpoint is never exposed.
     static let tunnelRemoteAddress = "127.0.0.1"
+    /// Substitutes of the addresses of the included domains. Reserved by
+    /// RFC 1112 and used by no network, so a substitute reaches nothing
+    /// outside the tunnel. Not 198.18.0.0/15 nor 100.64.0.0/10: browsers
+    /// count them as loopback or local addresses, and ask the user before a
+    /// web site may reach them.
+    static let splitPool = IpPrefix.make("240.96.0.0/17")
+
+    /// The names of an include policy are answered with substitutes.
+    static func substitutes(_ split: SplitTunnelPolicy) -> Bool {
+        split.mode == .include && !split.domains.isEmpty
+    }
 
     private static func family(_ prefixes: [IpPrefix], ipv6: Bool) -> [IpPrefix] {
         prefixes.filter { $0.ipv6 == ipv6 }
@@ -130,7 +147,9 @@ enum RoutePlanner {
             // The provider's own sockets bypass the tunnel, so the endpoint
             // stays inside the included ranges: other applications' traffic to
             // the server address is tunnelled instead of leaking.
-            ipv4Included = IpPrefix.normalize(family(split.prefixes, ipv6: false) + family(learned, ipv6: false))
+            let pool = substitutes(split) ? [splitPool] : []
+            ipv4Included = IpPrefix.normalize(
+                family(split.prefixes, ipv6: false) + family(learned, ipv6: false) + pool)
             for dns in family(vpnDns, ipv6: false) where !ipv4Included.contains(dns) {
                 ipv4Included.append(dns)
             }
@@ -170,7 +189,12 @@ enum RoutePlanner {
                 )
             }
         }
-        return RoutePlan(ipv4: ipv4, ipv6: ipv6, dnsServers: addressing.dns, mtu: addressing.mtu)
+        var plan = RoutePlan(ipv4: ipv4, ipv6: ipv6, dnsServers: addressing.dns, mtu: addressing.mtu)
+        // The system asks the resolvers with the most specific match only:
+        // with "" alone, the physical ones match as well, and one of them
+        // would give the real addresses when a VPN resolver is late.
+        if substitutes(split) { plan.matchDomains = split.domains + [""] }
+        return plan
     }
 
     // MARK: Conversion
@@ -209,8 +233,9 @@ enum RoutePlanner {
         }
         if let servers = plan.dnsServers, !servers.isEmpty {
             let dns = NEDNSSettings(servers: servers)
-            // Every query goes to these resolvers, whatever the domain.
-            dns.matchDomains = [""]
+            dns.matchDomains = plan.matchDomains
+            // Listed domains are not search domains.
+            if plan.matchDomains != [""] { dns.matchDomainsNoSearch = true }
             settings.dnsSettings = dns
         }
         settings.mtu = NSNumber(value: plan.mtu)

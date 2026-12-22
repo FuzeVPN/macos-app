@@ -7,10 +7,8 @@
 // the physical service read from SCDynamicStore, every socket bound to the
 // physical interface (IP_BOUND_IF / IPV6_BOUND_IF). Public resolvers are
 // used only when the physical ones cannot be read (network-protection spec
-// 5.10). Split-tunnel domains are asked through the tunnel instead
-// (SplitDomainRoutes); this client resolves them only for OpenVPN in
-// include mode when its DNS may leave the tunnel, and those answers only
-// add inclusions.
+// 5.10). Split-tunnel domains are never asked here, but through the tunnel
+// (SplitDomainRoutes).
 
 import Darwin
 import Foundation
@@ -50,14 +48,6 @@ final class DirectResolver {
     func resolveEndpoint(host: String, ipv4Only: Bool, connectionDeadline: UInt64) -> [String]? {
         resolve(host: host, publicOnly: false, ipv4Only: ipv4Only,
                 connectionDeadline: connectionDeadline, maximumAddresses: BootstrapDNS.maximumAddresses)
-    }
-
-    /// Split-tunnel domain on the physical network (OpenVPN include mode
-    /// only, additional inclusions): at most `maximumAddresses`
-    /// endpoint-class addresses.
-    func resolveDomain(_ name: String, ipv4Only: Bool, deadline: UInt64, maximumAddresses: Int) -> [String] {
-        resolve(host: name, publicOnly: false, ipv4Only: ipv4Only, connectionDeadline: deadline,
-                maximumAddresses: maximumAddresses) ?? []
     }
 
     /// ResolveDirectAddresses: A and AAAA from the first server that answers

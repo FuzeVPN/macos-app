@@ -73,8 +73,8 @@ confirm.
        dropped in standby;
      - the captive portal sheet still authenticates in that standby;
      - re-applying the tunnel settings (standby to tunnel, tunnel back to
-       standby after an engine failure or a reconnect, the 300-second domain
-       refresh) sends nothing in the clear on the physical interface;
+       standby after an engine failure or a reconnect, a batch of excluded
+       domains) sends nothing in the clear on the physical interface;
      - after the extension is killed, once and then repeatedly until macOS
        throttles its restarts, the time and the traffic that leave in the
        clear before on-demand restores the standby are measured and stay
@@ -95,15 +95,40 @@ confirm.
    - The extension's own DNS questions go through the tunnel and their
      replies never reach the system, with the kill switch on and off: the
      AmneziaWG check passes, handshake prompting starts a WireGuard
-     handshake, and split-tunnel domains are learned for WireGuard, Stealth
-     and OpenVPN. The unified log shows no `tap_wake_failed`, and `tcpdump`
-     on the physical interface shows no lookup of a listed domain, except
-     for OpenVPN in include mode when its DNS may leave the tunnel.
+     handshake, and the listed split-tunnel names are learned for WireGuard,
+     Stealth and OpenVPN. The unified log shows no `tap_wake_failed`, and
+     `tcpdump` on the physical interface shows no lookup of a listed domain or
+     of a subdomain, also while the VPN resolvers do not answer.
    - With split-tunnel domains, a connection applies the tunnel settings a
-     second time once the domains are learned (in include mode, the domains
-     use the physical network until then). That second application drops no
-     established connection and sends nothing in the clear, and cancelling
-     during the lookup ends the attempt with `connection_cancelled`.
+     second time once the listed names are learned. That second application
+     drops no established connection and sends nothing in the clear, and
+     cancelling during the lookup ends the attempt with
+     `connection_cancelled`.
+   - Included domains, for WireGuard, Stealth and OpenVPN (with and without
+     **DNS protection**), kill switch on and off:
+     - macOS accepts the route of `240.96.0.0/17` and sends its traffic into
+       the tunnel (`netstat -rn -f inet`, `route -n get 240.96.0.1`). Without
+       this, included names are unreachable, but nothing leaks;
+     - `scutil --dns` shows a resolver for each listed domain, with the VPN
+       DNS servers only, and none of the domains among the search domains;
+     - `dscacheutil -q host -a name <subdomain>` and
+       `dns-sd -G v4v6 <subdomain>` give addresses of that range and no IPv6
+       address, also for a subdomain that is an alias (CNAME) and for one
+       looked up just before connecting. (`dig` without `@<VPN DNS server>`
+       asks the physical network.) A page, a download, `ping`, HTTP/3 and an
+       SSH session work with a subdomain;
+     - `tcpdump` on the physical interface shows no packet to the real address
+       of a subdomain, on the first connection either;
+     - Chrome, Safari and Firefox open a subdomain without a local network
+       permission prompt;
+     - whether a virtual machine in NAT mode that uses the DNS of the Mac
+       reaches a listed name and a subdomain (it probably does not);
+     - after the VPN stops, or restarts without split tunnelling, the names
+       work again within a minute.
+   - Excluded domains: the first connection to a new subdomain already uses the
+     physical interface, the answer is not delayed by more than a second, a
+     fifth new subdomain within a minute stays in the VPN, and the connections
+     that a change of routes resets are counted.
    - On-demand reconnection works after a restart, after a shutdown, before
      login, across logout and across a fast user switch: the unified log
      shows the stop reason (`provider stop_reason`) and the record is
@@ -240,8 +265,8 @@ confirm.
 - With the kill switch and a split tunnel in either mode, protection is
   route-based (`includeAllNetworks` ignores the tunnel's routes). If the
   extension itself stops, traffic can leave outside the tunnel until
-  on-demand restarts it: the listed ranges in include mode, all other
-  traffic in exclude mode.
+  on-demand restarts it: the listed ranges and domains in include mode, all
+  other traffic in exclude mode.
 - The AmneziaWG tunnel check is one DNS question through the tunnel. Windows
   also accepts an HTTPS request to the API, which on macOS would need a
   provider socket inside the provider's own tunnel.

@@ -12,9 +12,9 @@ import (
 )
 
 // Process-wide engine state behind the C API (api_darwin.go). Handles are
-// never recycled: one counter for tunnels and relays, starting at 0. At
-// most one tunnel and one relay exist at a time (one utun per provider,
-// one process-wide Xray dialer).
+// never recycled: one counter for tunnels, relays and split-tunnel gates,
+// starting at 0. At most one of each exists at a time (one utun per
+// provider, one process-wide Xray dialer, one session).
 var engine struct {
 	sync.Mutex
 	nextHandle int32
@@ -29,6 +29,9 @@ var engine struct {
 	stealth         *stealthInstance
 	stealthHandle   int32
 	stealthStarting bool
+
+	split       splitGate
+	splitHandle int32
 }
 
 // Versions reported by fuze_engine_info. go.mod pins the same modules
@@ -91,6 +94,15 @@ func tunnelStart(kind tunnelKind, fd int32, data []byte) int32 {
 			return codeInvalidConfig
 		}
 	}
+	// A tunnel with split-tunnel domains never starts without its gate.
+	var gate splitGate
+	if config.split != nil {
+		if gate = engine.split; gate == nil || engine.splitHandle != *config.split {
+			engine.Unlock()
+			logCode(logWarn, invalidLog)
+			return codeInvalidConfig
+		}
+	}
 	if exhaustedLocked() {
 		engine.Unlock()
 		return codeExhausted
@@ -99,7 +111,7 @@ func tunnelStart(kind tunnelKind, fd int32, data []byte) int32 {
 	epoch := engine.epoch
 	engine.Unlock()
 
-	t, code := openTunnel(config, fd)
+	t, code := openTunnel(config, fd, gate)
 
 	engine.Lock()
 	engine.tunnelStarting = false
@@ -260,14 +272,118 @@ func stealthStop(handle int32) {
 	instance.stop()
 }
 
-// stopAll stops the tunnel, then the relay, and makes any start in
-// progress stop what it opens.
+// splitOpen opens the gate of the split-tunnel domains (splitdns.go) in the
+// place of the previous one. A WireGuard tunnel whose profile names it keeps
+// it after its close.
+func splitOpen(data []byte) int32 {
+	gate, err := newSplitGate(data)
+	if err != nil {
+		return codeInvalidConfig
+	}
+	engine.Lock()
+	handle, previous := registerLocked(), engine.split
+	if handle >= 0 {
+		engine.split, engine.splitHandle = gate, handle
+	}
+	engine.Unlock()
+	if handle >= 0 && previous != nil {
+		previous.close()
+	}
+	return handle
+}
+
+func lookupSplit(handle int32) splitGate {
+	engine.Lock()
+	defer engine.Unlock()
+	if engine.split != nil && engine.splitHandle == handle {
+		return engine.split
+	}
+	return nil
+}
+
+func splitRoute(handle int32, text string) int32 {
+	address, err := netip.ParseAddr(text)
+	if err != nil || address.Zone() != "" {
+		return codeInvalidConfig
+	}
+	gate := lookupSplit(handle)
+	if gate == nil {
+		return codeUnknownHandle
+	}
+	gate.route(address)
+	return codeOK
+}
+
+// splitInbound is fuze_split_inbound. The packets an exclude gate hands over
+// later come out of splitTake.
+func splitInbound(handle int32, packet []byte) int32 {
+	gate := lookupSplit(handle)
+	if gate == nil {
+		return codeUnknownHandle
+	}
+	var later func(packet []byte)
+	if hold, ok := gate.(*splitHold); ok {
+		later = hold.release
+	}
+	return int32(gate.inbound(packet, later))
+}
+
+func splitOutbound(handle int32, packet []byte) int32 {
+	gate := lookupSplit(handle)
+	if gate == nil {
+		return codeUnknownHandle
+	}
+	return int32(gate.outbound(packet))
+}
+
+func splitNext(handle int32, timeout time.Duration) (string, int32) {
+	gate := lookupSplit(handle)
+	if gate == nil {
+		return "", codeUnknownHandle
+	}
+	return gate.next(min(timeout, splitMaxNext))
+}
+
+func splitDone(handle, result int32) int32 {
+	gate := lookupSplit(handle)
+	if gate == nil {
+		return codeUnknownHandle
+	}
+	gate.done(result)
+	return codeOK
+}
+
+func splitTake(handle int32) ([]byte, int32) {
+	gate := lookupSplit(handle)
+	if gate == nil {
+		return nil, codeUnknownHandle
+	}
+	return gate.take(), codeOK
+}
+
+func splitClose(handle int32) {
+	engine.Lock()
+	gate := engine.split
+	if gate == nil || engine.splitHandle != handle {
+		engine.Unlock()
+		return
+	}
+	engine.split = nil
+	engine.Unlock()
+	gate.close()
+}
+
+// stopAll stops the tunnel, then the relay, closes the split-tunnel gate,
+// and makes any start in progress stop what it opens.
 func stopAll() {
 	engine.Lock()
 	engine.epoch++
-	t, instance := engine.tunnel, engine.stealth
-	engine.tunnel, engine.stealth = nil, nil
+	t, instance, gate := engine.tunnel, engine.stealth, engine.split
+	engine.tunnel, engine.stealth, engine.split = nil, nil, nil
 	engine.Unlock()
+	if gate != nil {
+		gate.close()
+	}
 	if t != nil {
 		t.stop()
 	}

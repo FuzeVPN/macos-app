@@ -7,18 +7,28 @@ import (
 	"net/netip"
 )
 
-// IPv4 and IPv6 UDP datagrams of the in-tunnel DNS questions (dnstap.go).
-// Only what those questions need: they carry no IP options, no IPv6
-// extension headers and no fragments; the parser skips IPv4 options and
-// refuses the rest. Replies are authenticated by the tunnel itself, so their
-// UDP checksum is not verified.
+// IPv4 and IPv6 datagrams of the DNS traffic in the tunnel: the engine's own
+// questions (dnstap.go) and the answers of split-tunnel domains
+// (splitdns.go). Only what they need: no IPv6 extension headers and no
+// fragments; the parsers skip IPv4 options and refuse the rest. Replies are
+// authenticated by the tunnel itself, so their checksum is not verified.
 
 const (
 	ipv4HeaderLength = 20
 	ipv6HeaderLength = 40
 	udpHeaderLength  = 8
+	tcpHeaderLength  = 20
+	icmpHeaderLength = 8
+	tcpFIN           = 0x01
+	tcpSYN           = 0x02
+	tcpRST           = 0x04
+	protocolICMP     = 1
+	protocolTCP      = 6
 	protocolUDP      = 17
-	dnsPort          = 53
+	protocolFragment = 44 // IPv6 fragment header
+
+	fragmentHeaderLength = 8
+	dnsPort              = 53
 )
 
 // buildUDPPacket returns the packet carrying payload from source to
@@ -61,7 +71,7 @@ func buildUDPPacket(source, destination netip.AddrPort, payload []byte) ([]byte,
 	binary.BigEndian.PutUint16(udp[2:], destination.Port())
 	binary.BigEndian.PutUint16(udp[4:], uint16(length))
 	copy(udp[udpHeaderLength:], payload)
-	sum := internetChecksum(udp, pseudoHeaderSum(from, to, length))
+	sum := internetChecksum(udp, pseudoHeaderSum(from, to, protocolUDP, length))
 	if sum == 0 {
 		sum = 0xffff
 	}
@@ -114,6 +124,130 @@ func parseUDPPacket(packet []byte) (source, destination netip.AddrPort, payload 
 	return source, destination, udp[udpHeaderLength:length], true
 }
 
+// ipPacket is a view of an IPv4 or IPv6 packet, cut to its length. header is
+// the offset of what follows the IP header.
+type ipPacket struct {
+	data     []byte
+	header   int
+	protocol byte
+	fragment bool // part of a datagram
+	first    bool // carries the start of the datagram
+}
+
+func parseIPPacket(packet []byte) (p ipPacket, ok bool) {
+	if len(packet) == 0 {
+		return
+	}
+	switch packet[0] >> 4 {
+	case 4:
+		if len(packet) < ipv4HeaderLength {
+			return
+		}
+		header, total := int(packet[0]&0x0f)*4, int(binary.BigEndian.Uint16(packet[2:]))
+		if header < ipv4HeaderLength || total < header || total > len(packet) {
+			return
+		}
+		flags := binary.BigEndian.Uint16(packet[6:])
+		return ipPacket{data: packet[:total], header: header, protocol: packet[9],
+			fragment: flags&0x3fff != 0, first: flags&0x1fff == 0}, true
+	case 6:
+		if len(packet) < ipv6HeaderLength {
+			return
+		}
+		total := ipv6HeaderLength + int(binary.BigEndian.Uint16(packet[4:]))
+		if total > len(packet) {
+			return
+		}
+		fragment := packet[6] == protocolFragment
+		return ipPacket{data: packet[:total], header: ipv6HeaderLength, protocol: packet[6],
+			fragment: fragment, first: !fragment}, true
+	}
+	return
+}
+
+func (p ipPacket) ipv4() bool { return p.data[0]>>4 == 4 }
+
+// addresses are the source and destination fields of the header.
+func (p ipPacket) addresses() (source, destination []byte) {
+	if p.ipv4() {
+		return p.data[12:16], p.data[16:20]
+	}
+	return p.data[8:24], p.data[24:40]
+}
+
+// transport is what follows the IP header.
+func (p ipPacket) transport() []byte { return p.data[p.header:] }
+
+// checksumField locates the TCP or UDP checksum in the transport header; ok
+// is false when the packet is too short for it, field nil when the protocol
+// has none that covers the addresses, or when the field is in another
+// fragment.
+func (p ipPacket) checksumField() (field []byte, ok bool) {
+	transport := p.transport()
+	switch {
+	case !p.first:
+		return nil, true
+	case p.protocol == protocolTCP:
+		if len(transport) < tcpHeaderLength {
+			return nil, false
+		}
+		return transport[16:18], true
+	case p.protocol == protocolUDP:
+		if len(transport) < udpHeaderLength {
+			return nil, false
+		}
+		return transport[6:8], true
+	}
+	return nil, true
+}
+
+// seal computes the TCP or UDP checksum of an unfragmented packet again
+// after a change of its payload.
+func (p ipPacket) seal() {
+	field, ok := p.checksumField()
+	if !ok || field == nil {
+		return
+	}
+	source, destination := p.addresses()
+	transport := p.transport()
+	field[0], field[1] = 0, 0
+	sum := internetChecksum(transport, pseudoHeaderSum(source, destination, int(p.protocol), len(transport)))
+	if sum == 0 && p.protocol == protocolUDP {
+		sum = 0xffff
+	}
+	binary.BigEndian.PutUint16(field, sum)
+}
+
+// replaceAddress writes address over one of the address fields of an IPv4
+// packet and updates the checksums that cover it. False: the packet is too
+// short to be updated.
+func (p ipPacket) replaceAddress(field []byte, address [4]byte) bool {
+	checksum, ok := p.checksumField()
+	if !ok {
+		return false
+	}
+	previous := [4]byte(field)
+	copy(field, address[:])
+	updateChecksum(p.data[10:12], previous[:], address[:])
+	if checksum == nil || p.protocol == protocolUDP && checksum[0]|checksum[1] == 0 {
+		return true // UDP without a checksum stays so
+	}
+	updateChecksum(checksum, previous[:], address[:])
+	if p.protocol == protocolUDP && checksum[0]|checksum[1] == 0 {
+		checksum[0], checksum[1] = 0xff, 0xff
+	}
+	return true
+}
+
+// updateChecksum replaces previous by current under a checksum (RFC 1624).
+func updateChecksum(checksum, previous, current []byte) {
+	sum := uint64(^binary.BigEndian.Uint16(checksum))
+	for i := 0; i+1 < len(previous); i += 2 {
+		sum += uint64(^binary.BigEndian.Uint16(previous[i:])) + uint64(binary.BigEndian.Uint16(current[i:]))
+	}
+	binary.BigEndian.PutUint16(checksum, internetChecksum(nil, sum))
+}
+
 func internetChecksum(data []byte, initial uint64) uint16 {
 	sum := initial
 	for len(data) >= 2 {
@@ -129,14 +263,14 @@ func internetChecksum(data []byte, initial uint64) uint16 {
 	return ^uint16(sum)
 }
 
-func pseudoHeaderSum(source, destination []byte, length int) uint64 {
+func pseudoHeaderSum(source, destination []byte, protocol, length int) uint64 {
 	var sum uint64
 	for _, address := range [][]byte{source, destination} {
 		for i := 0; i+1 < len(address); i += 2 {
 			sum += uint64(binary.BigEndian.Uint16(address[i:]))
 		}
 	}
-	return sum + protocolUDP + uint64(length)
+	return sum + uint64(protocol) + uint64(length)
 }
 
 // dnsQueryPacket is fuze_dns_packet_build: the packet of one DNS question

@@ -267,7 +267,7 @@ for name in sorted(set(re.findall(r"\b(fuze_[a-z_]+)\s*\(", text))):
     print(name)
 PY
 )
-[[ ${#exports[@]} -eq 16 ]] || fuze_die "unexpected function list in fuzeengine.h"
+[[ ${#exports[@]} -eq 24 ]] || fuze_die "unexpected function list in fuzeengine.h"
 cat > "$work/link-check.c" <<'C'
 #include "fuzeengine.h"
 int main(void) {
@@ -277,6 +277,9 @@ int main(void) {
     (void *)fuze_tunnel_path_changed, (void *)fuze_tunnel_stop, (void *)fuze_stealth_start,
     (void *)fuze_stealth_path_changed, (void *)fuze_stealth_stop, (void *)fuze_stop_all,
     (void *)fuze_tunnel_dns_exchange, (void *)fuze_dns_packet_build, (void *)fuze_dns_packet_reply,
+    (void *)fuze_split_open, (void *)fuze_split_route, (void *)fuze_split_inbound,
+    (void *)fuze_split_outbound, (void *)fuze_split_next, (void *)fuze_split_done,
+    (void *)fuze_split_take, (void *)fuze_split_close,
   };
   return functions[0] == 0;
 }

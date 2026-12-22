@@ -273,9 +273,12 @@ extension WireGuardController {
             if candidates.isEmpty { return .ipv4Unavailable }
         }
 
-        // Split-tunnel domains are asked to the VPN resolvers through the
-        // tunnel once it is up: the provider's own sockets cannot enter it,
-        // so each question goes through the engine of the current handle.
+        // Split-tunnel domains: the engine's gate watches the answers of the
+        // VPN resolvers from the first packet on, for every candidate.
+        if !services.domainRoutes.open(protection.split, resolvers: effectiveDns) { return .serviceFailure }
+        // The listed names are asked to the VPN resolvers through the tunnel
+        // once it is up: the provider's own sockets cannot enter it, so each
+        // question goes through the engine of the current handle.
         let endpointHosts = stealth.map { [$0.transport.address] } ??
             candidates.compactMap { WireGuardEndpoint.parse($0)?.host }
         let domainContext = SplitDomainRoutes.Context(
@@ -333,11 +336,10 @@ extension WireGuardController {
         }
         if !connected { return failure == .none ? .handshakeFailure : failure }
 
-        // Split-tunnel domains, before the session is announced: in include
-        // mode a domain uses the physical network until this lookup ends.
-        // Best effort, inside the connection budget less the cleanup reserve
-        // (with no time left, the first refresh learns them); a cancellation
-        // during the lookup ends the attempt.
+        // The listed names, before the session is announced, for the
+        // applications that do not ask the system's resolver. Best effort,
+        // inside the connection budget less the cleanup reserve; a
+        // cancellation during the lookup ends the attempt.
         if !protection.split.domains.isEmpty {
             if cancellation.isRequested { return .connectionCancelled }
             let lookupDeadline = min(MonotonicClock.nowMs() + DirectResolver.lookupBudgetMs, attemptsDeadline)
@@ -345,15 +347,14 @@ extension WireGuardController {
                 let token = cancellation
                 var connecting = domainContext
                 connecting.cancelled = { token.isRequested }
-                let grew = services.domainRoutes.resolve(connecting, deadline: lookupDeadline)
-                if cancellation.isRequested { return .connectionCancelled }
-                if grew {
+                services.domainRoutes.resolve(connecting, deadline: lookupDeadline, apply: {
                     let domainPlan = RoutePlanner.tunnelPlan(protection, addressing: addressing,
                                                              learned: services.domainRoutes.prefixes)
-                    if applySettingsAndWait(RoutePlanner.networkSettings(domainPlan)) != nil {
-                        TunnelLog.wireguard.error("wireguard domain_routes_apply_failed")
-                    }
-                }
+                    guard applySettingsAndWait(RoutePlanner.networkSettings(domainPlan)) != nil else { return true }
+                    TunnelLog.wireguard.error("wireguard domain_routes_apply_failed")
+                    return false
+                })
+                if cancellation.isRequested { return .connectionCancelled }
             }
         }
 
@@ -375,11 +376,9 @@ extension WireGuardController {
         host.updateSession(owner: owner, phase: .tunnel, engineRunning: true)
         host.updatePeerHealth(true)
         startRuntime()
-        if !protection.split.domains.isEmpty {
-            services.domainRoutes.startRefresh(domainContext) { [weak self] in
-                self?.reapplyTunnelSettings(generation: expected)
-            }
-        }
+        services.domainRoutes.follow(domainContext, apply: { [weak self] in
+            self?.reapplyTunnelSettings(generation: expected) ?? false
+        })
         return .none
     }
 
@@ -429,10 +428,18 @@ extension WireGuardController {
             failure = .connectionCancelled
             return finish(.failed)
         }
+        // Never without the gate of the split-tunnel domains; the engine
+        // refuses one that was closed meanwhile.
+        let gate = services.domainRoutes.gate
+        if gate == nil && SplitDomainRoutes.needsGate(configuration.protection.split) {
+            failure = .serviceFailure
+            return finish(.failed)
+        }
         var profile = EngineProfile.wireGuard(
             privateKey: secret.privateKey, addresses: configuration.engineAddresses, dns: effectiveDns,
             serverPublicKey: configuration.serverPublicKey, endpoint: candidate,
-            allowedIps: configuration.engineAllowedIps, keepalive: keepalive)
+            allowedIps: configuration.engineAllowedIps, keepalive: keepalive,
+            split: gate)
         let startBegan = MonotonicClock.nowMs()
         let handle = FuzeEngine.startWireGuard(fileDescriptor: descriptor, profile: &profile)
         serviceStartMs = MonotonicClock.nowMs() &- startBegan

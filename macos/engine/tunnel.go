@@ -90,13 +90,15 @@ type tunnel struct {
 
 // openTunnel runs steps 2 to 7 of the start sequence for a validated
 // profile: utun, bind, configured device, Up, AmneziaWG probe, watcher.
-func openTunnel(config *tunnelConfig, fd int32) (*tunnel, int32) {
+// gate, when not nil, is the gate of the split-tunnel domains.
+func openTunnel(config *tunnelConfig, fd int32, gate splitGate) (*tunnel, int32) {
 	adapter, err := openTunnelDevice(fd)
 	if err != nil {
 		logCode(logError, logTunOpenFailed)
 		return nil, codeTun
 	}
 	tapped := newTapTUN(adapter)
+	tapped.gate = gate
 	bind := &endpointBind{Bind: newTunnelBind(), endpoint: config.endpoint.String()}
 	uapi := config.uapi()
 	dev, err := newConfiguredDevice(tapped, bind, uapi, newDeviceLogger())
