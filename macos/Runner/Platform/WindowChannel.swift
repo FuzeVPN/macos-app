@@ -4,11 +4,13 @@
 // Methods: isLaunchAtStartupEnabled, setLaunchAtStartup, getDeviceName,
 // physicalNetworkId, show, quit, setTrayAvailable, showNotification,
 // beginSessionEndCleanup, endSessionEndCleanup, releaseRuntimeAsAdministrator,
-// plus the macOS-only uninstallNetworkExtension, notificationAuthorization
-// and requestNotificationAuthorization.
-// Native -> Dart: closeRequested, networkAvailable, systemResumed. Never
-// sessionEnding: the macOS interface is never a portable copy whose VPN must
-// be stopped before logout (the system extension outlives it).
+// plus the macOS-only networkExtensionError, uninstallNetworkExtension,
+// windowPresentation, setMenuTitles, clearNotification,
+// notificationAuthorization and requestNotificationAuthorization.
+// Native -> Dart: closeRequested, networkAvailable, systemResumed, and the
+// macOS-only openSettings and windowPresentation. Never sessionEnding: the
+// macOS interface is never a portable copy whose VPN must be stopped before
+// logout (the system extension outlives it).
 
 import FlutterMacOS
 import Foundation
@@ -44,8 +46,8 @@ final class WindowChannel {
     }
 
     /// Main thread. Fire and forget, like the Windows NotifyDart.
-    func notify(_ method: String) {
-        channel.invokeMethod(method, arguments: nil)
+    func notify(_ method: String, arguments: Any? = nil) {
+        channel.invokeMethod(method, arguments: arguments)
     }
 
     private static func invalidArgument(_ result: FlutterResult) {
@@ -72,9 +74,12 @@ final class WindowChannel {
                 Self.invalidArgument(result)
                 return
             }
-            if LaunchAtLogin.set(enabled) {
+            switch LaunchAtLogin.set(enabled) {
+            case .applied:
                 result(nil)
-            } else {
+            case .approvalRequired:
+                result(FlutterError(code: "startup_approval_required", message: nil, details: nil))
+            case .failed:
                 result(FlutterError(code: "startup_update_failed", message: nil, details: nil))
             }
 
@@ -97,7 +102,11 @@ final class WindowChannel {
         case "quit":
             // Reply first, then terminate (Windows posts a message).
             result(nil)
-            AppLifecycle.shared.quit()
+            if StandardValue.bool(arguments?["finishingDisconnect"]) == true {
+                AppLifecycle.shared.quitAfterDisconnect()
+            } else {
+                AppLifecycle.shared.quit()
+            }
 
         case "setTrayAvailable":
             guard let available = StandardValue.bool(arguments?["available"]) else {
@@ -134,15 +143,34 @@ final class WindowChannel {
             // another account to release.
             result(["status": "unsupported"])
 
+        case "networkExtensionError":
+            SystemExtensionActivator.shared.settledError { code in result(code) }
+
+        case "windowPresentation":
+            result(AppLifecycle.shared.followPresentation())
+
+        case "setMenuTitles":
+            guard let titles = call.arguments as? [String: String],
+                  titles.values.allSatisfy({ Self.boundedText($0) != nil }) else {
+                Self.invalidArgument(result)
+                return
+            }
+            AppLifecycle.shared.setMenuTitles(titles)
+            result(nil)
+
         case "uninstallNetworkExtension":
             let reply = OnceResult(result)
-            TunnelController.shared.uninstall { error in
-                if let error = error {
-                    reply.failure(error)
-                } else {
-                    reply.success(nil)
+            TunnelController.shared.uninstall { outcome in
+                switch outcome {
+                case .success(.done): reply.success(nil)
+                case .success(.afterRestart): reply.success("restart_required")
+                case .failure(let error): reply.failure(error)
                 }
             }
+
+        case "clearNotification":
+            NotificationPresenter.shared.clear()
+            result(nil)
 
         case "notificationAuthorization":
             NotificationPresenter.shared.authorization { status in result(status) }

@@ -7,6 +7,8 @@
 #include <sys/kern_control.h>
 #include <sys/socket.h>
 #include <sys/sys_domain.h>
+#include <unistd.h>
+#include <net/if.h>
 #include <net/if_utun.h>
 
 #ifndef UTUN_OPT_IFNAME
@@ -45,4 +47,19 @@ int32_t fz_utun_name(int32_t fd, char *name, uint32_t capacity) {
     }
     name[capacity - 1] = '\0';
     return 0;
+}
+
+int32_t fz_interface_mtu(uint32_t index) {
+    struct ifreq request;
+    memset(&request, 0, sizeof(request));
+    if (index == 0 || if_indextoname(index, request.ifr_name) == NULL) {
+        return -1;
+    }
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    int result = ioctl(fd, SIOCGIFMTU, &request);
+    close(fd);
+    return result == 0 && request.ifr_mtu > 0 ? request.ifr_mtu : -1;
 }

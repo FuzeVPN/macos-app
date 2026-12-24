@@ -91,6 +91,8 @@ void main() {
         for (final entry in catalog.entries.where(
           (entry) => !entry.key.startsWith('@country:'),
         )) {
+          // "Undo" in Finnish is written like the name of the country.
+          if (code == 'fi' && entry.key == 'Annuler la saisie') continue;
           expect(
             countryNames,
             isNot(contains(entry.value)),

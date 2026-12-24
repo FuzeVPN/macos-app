@@ -84,12 +84,12 @@ class _DisconnectedSnapshot extends _Snapshot {
 }
 
 class _UiController extends AppController {
-  _UiController(_Snapshot snapshot)
+  _UiController(_Snapshot snapshot, {fixtures.ProbeWireGuard? wireguard})
     : super(
         api: fixtures.ProbeApi(),
         store: fixtures.ProbeStore(),
         window: fixtures.ProbeWindow(),
-        wireguard: fixtures.ProbeWireGuard(),
+        wireguard: wireguard ?? fixtures.ProbeWireGuard(),
         openVpn: fixtures.ProbeOpenVpn(),
         diagnosticsBridge: snapshot,
       ) {
@@ -858,6 +858,49 @@ void main() {
     expect(app.profile, isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  for (final section in [AppSection.help, AppSection.connection]) {
+    testWidgets('a confirmed end of the disconnection is done with the '
+        '${section.name} page behind it', (tester) async {
+      tester.view.physicalSize = const Size(1280, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final wg = _CleanupWireGuard()
+        ..connected = true
+        ..protectionActive = true;
+      final app = _UiController(_Snapshot()..cleanup = true, wireguard: wg)
+        ..isInitialized = true
+        ..profile = fixtures.account
+        ..section = AppSection.help
+        ..activeProtocol = VpnProtocol.wireGuard;
+      addTearDown(app.dispose);
+      await tester.runAsync(app.runUserDiagnostic);
+      expect(app.canRepairDiagnosticCleanup, isTrue);
+      await tester.pumpWidget(FuzeVpnApp(controller: app));
+      await tester.pumpAndSettle();
+      final repair = find.widgetWithText(
+        OutlinedButton,
+        'Terminer la déconnexion',
+      );
+      await tester.ensureVisible(repair);
+      await tester.tap(repair);
+      await tester.pumpAndSettle();
+
+      // From the menu bar, under the dialog.
+      app.selectSection(section);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.widgetWithText(FilledButton, 'Terminer la déconnexion'),
+      );
+      await tester.pump();
+      await tester.runAsync(pumpEventQueue);
+      // The new report waits for its last part at most this long.
+      await tester.pump(const Duration(seconds: 5));
+      expect(wg.disconnectCalls, 1);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets('diagnostic controls fit supported sizes, themes and languages', (
     tester,

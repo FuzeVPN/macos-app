@@ -2,8 +2,9 @@
 
 ## Prerequisites
 
-- A Mac with macOS 14 or later (Apple silicon or Intel). The application
-  itself runs on macOS 13 or later.
+- A Mac (Apple silicon or Intel) with macOS 14.5 or later, which Xcode 16.0
+  needs, or macOS 15.3 or later for Xcode 16.4. The application itself runs on
+  macOS 13 or later.
 - Xcode 16.0 or later, opened once (`sudo xcodebuild -runFirstLaunch`) with
   its licence accepted. CI and releases use Xcode 16.4 (build 16F6), the
   version in `tools/dependency-pins.json`. A full Xcode is required: the
@@ -15,7 +16,7 @@
   the build outputs.
 
 Everything else is downloaded by the bootstrap, at the versions and hashes of
-`tools/dependency-pins.json`: Flutter 3.47.9 (Dart 3.13.7), Go 1.27.4 for the
+`tools/dependency-pins.json`: Flutter 3.47.9 (Dart 3.13.7), Go 1.27.5 for the
 host architecture and the locked Dart packages. The OpenVPN 3 Core native
 dependencies are built from source by `tools/build-openvpn-deps.sh`.
 
@@ -30,8 +31,8 @@ The bootstrap:
 
 1. checks Xcode (`tools/check-xcode.sh`; `--exact-xcode` requires the pinned
    version and build);
-2. downloads `go1.27.4.darwin-<arch>.tar.gz`, verifies its SHA-256 and unpacks
-   it into `.toolchain/go1.27.4`;
+2. downloads `go1.27.5.darwin-<arch>.tar.gz`, verifies its SHA-256 and unpacks
+   it into `.toolchain/go1.27.5`;
 3. clones Flutter at tag 3.47.9 into `.toolchain/flutter`, then refuses any
    other commit than `c197ca5199e9ee5661e865596c9c07294dfab51c`, modified
    tracked files, or an engine revision other than the pinned one. An
@@ -119,7 +120,8 @@ native engines, runs `flutter build macos --release`, verifies the bundle
 (`tools/check-bundle.sh`: identifiers, embedded system extension, universal
 architectures, macOS 13.0 deployment target) and writes
 `dist/macos/<version>/` with the application, a DMG and `SHA256SUMS`. An
-existing output directory is never overwritten. Other options:
+existing output directory is never overwritten: the script stops before it
+builds anything, so move or delete the directory first. Other options:
 `--build-name`, `--build-number`, `--no-dmg`, `--offline`, and `--` followed
 by arguments for `flutter build macos` (for example
 `--dart-define=FUZEVPN_BROWSER_CLIENT_ID=<id>`).
@@ -142,15 +144,17 @@ open macos/Runner.xcworkspace
 ```
 
 Setting `FUZE_OPENVPN = NO` in `macos/Configs/Signing.local.xcconfig` builds
-the extension without OpenVPN 3 Core and its dependencies.
+the extension without OpenVPN 3 Core and its dependencies. `tools/build-macos.sh`
+refuses it for a Developer ID build, and `tools/check-bundle.sh --signed` refuses
+a signed application built that way.
 
 ### The Xcode project is generated
 
 `macos/Runner.xcodeproj/project.pbxproj` is written by
 `tools/xcode/generate_project.py`, which discovers the Swift, C and
 Objective-C++ sources under `macos/Runner`, `macos/Shared`,
-`macos/PacketTunnel` and `macos/RunnerTests`. After adding, moving or deleting
-a source file, run:
+`macos/PacketTunnel`, `macos/RunnerTests` and `macos/TunnelTests`. After
+adding, moving or deleting a source file, run:
 
 ```sh
 python3 tools/xcode/generate_project.py
@@ -164,7 +168,11 @@ Do not edit the project in Xcode's target editor; put build settings in the
 ## Running the network extension
 
 An unsigned build compiles and starts, but macOS refuses to activate its
-system extension, so no tunnel can start. To test tunnels:
+system extension, so no tunnel can start. It has no Keychain access either
+(`errSecMissingEntitlement`): signing in, the settings and the identities of
+the VPN cannot be saved, and only the look of the window, the menus and the
+menu bar extra can be checked with it. To test anything else, tunnels
+included:
 
 1. Create `macos/Configs/Signing.local.xcconfig` from
    `Signing.local.xcconfig.example` (it is ignored by Git). For daily work
@@ -189,9 +197,11 @@ system extension, so no tunnel can start. To test tunnels:
 FuzeVPN replaces the active extension when the bundled one has another
 version or build number (`CFBundleShortVersionString` or `CFBundleVersion`);
 the same version and build keep the running extension and its tunnel
-session. Give each test build a new build number
-(`tools/build-macos.sh --build-number <n>`) so that its extension is
-installed. `systemextensionsctl list` shows the active and waiting versions.
+session. Give each test build a new build number so that its extension is
+installed: `flutter build macos --debug --build-number <n>` for a development
+build, or `tools/build-macos.sh --signed --build-number <n>` for a Developer ID
+one, after deleting the `dist/macos/<version>` of the previous one.
+`systemextensionsctl list` shows the active and waiting versions.
 `systemextensionsctl developer on` lifts the Applications folder requirement
 but needs System Integrity Protection disabled; use it only on a dedicated
 test Mac. [Network protection](network-protection.md#recovering-the-network-without-the-application)
@@ -208,9 +218,11 @@ flutter test --no-pub
 
 The Flutter tests run the shared suite in Windows mode by default
 (`test/flutter_test_config.dart`); the macOS-mode tests set
-`PlatformFeatures.debugOverride` themselves, so the whole suite runs on any
-host. To keep the tests away from your own profile, run them with a temporary
-profile:
+`PlatformFeatures.debugOverride` themselves, so the whole suite runs on Windows
+as well as on macOS. On another host, the tests of internationalized names in
+`test/split_tunnel_test.dart` fail: `lib/core/system_idna.dart` needs the ICU
+library of one of these two systems. To keep the tests away from your own
+profile, run them with a temporary profile:
 
 ```sh
 profile="$(mktemp -d)"; mkdir -p "$profile/temp"
@@ -218,9 +230,10 @@ LOCALAPPDATA="$profile" TMPDIR="$profile/temp/" flutter test --no-pub
 ```
 
 `test/dependency_lock_test.dart` checks the pins, the Go module requirements,
-the workflows (actions pinned by commit, the Flutter clone) and, once built,
-the native dependency versions (`FUZEVPN_REQUIRE_NATIVE_DEPENDENCIES` names
-the triplet that must exist).
+the workflows (actions pinned by commit, the Flutter clone, the checks of the
+native dependencies and of the modified copies of upstream code) and, once
+built, the native dependency versions (`FUZEVPN_REQUIRE_NATIVE_DEPENDENCIES`
+names the triplet that must exist).
 
 Go engine:
 
@@ -237,12 +250,45 @@ The plain `go test` uses the unpatched Xray-core module; the engine that is
 linked, and its Xray contract tests, need the patched copy that
 `tools/build-engine.sh` stages and verifies.
 
-Without a Mac, the Flutter checks above, the `CGO_ENABLED=0` `go vet` loop for
-both darwin architectures and `python3 tools/xcode/generate_project.py --check`
-run on any host; the CI of a pull request runs the rest.
+Build, signing and notarization scripts, with stand-ins for Apple's tools, so
+without a certificate, on macOS or Linux:
 
-Swift unit tests (`macos/RunnerTests`, hosted in the application; they cover
-the wire format of `macos/Shared/TunnelIPC.swift`):
+```sh
+bash tools/tests/release-scripts-test.sh
+```
+
+It checks what the scripts ask of `codesign`, `notarytool` and the others, and
+when they stop. What Apple's tools and macOS then accept is checked on a Mac
+([porting status](porting-status.md#to-validate-on-a-mac)).
+
+Without a Mac, the Flutter checks above (the tests on Windows only), the
+`CGO_ENABLED=0` `go vet` loop for both darwin architectures and
+`python3 tools/xcode/generate_project.py --check` still run; the CI of a pull
+request runs the rest.
+
+Native unit tests, in two targets of the `Runner` scheme:
+
+- `macos/RunnerTests`, hosted in the application, covers the messages and
+  policies of `macos/Shared/TunnelIPC.swift` (wire format, routing mode,
+  restore, recovery and stop policies) and the code of the application in
+  `macos/Runner`: the activation and removal of the system extension, the
+  session plan, the on-demand rule, the stops made outside the application and
+  the end of a session, the VPN identities of several accounts, the reader of
+  the native trace, the kill switch check of the diagnostic, the window and
+  the menu bar;
+- `macos/TunnelTests` has no host application. It compiles every source of
+  `macos/PacketTunnel` except `main.swift` into the test bundle, with the
+  settings of the extension and its native engines. A Swift test therefore
+  calls the extension's internal code without an import, and an Objective-C++
+  test includes its C++ headers. It covers the routes of each phase, the
+  packet drain of the standby, the split tunnel policy, the server
+  authorization, the restore record and the session ledger, the cancellation
+  of a connect, the API relay, the names resolved outside the tunnel, the
+  changes of the physical network, the health of a WireGuard peer, the native
+  trace and the session checks of the diagnostic, the OpenVPN activation
+  contract and the server checks of the OpenVPN profile. What needs a running
+  extension (network settings, packets, sockets outside the tunnel) is tested
+  on a signed build.
 
 ```sh
 flutter build macos --config-only --debug --no-pub
@@ -252,7 +298,12 @@ xcodebuild test -workspace macos/Runner.xcworkspace -scheme Runner \
 ```
 
 The host application enforces a single instance, so the tests run in one
-process (`-parallel-testing-enabled NO`); quit any running FuzeVPN first.
+process (`-parallel-testing-enabled NO`); quit any running FuzeVPN first. Add
+`-only-testing:TunnelTests` or `-only-testing:RunnerTests` to run one target.
+
+`tools/test-openvpn-core.sh`, after the native build, runs TLS handshakes of
+the vendored OpenVPN 3 Core: it must refuse a server certificate without the
+TLS server role or for another name.
 
 Bundle checks of a build: `tools/check-bundle.sh <FuzeVPN.app>`, with
 `--signed --team <Team ID>` for a Developer ID build and `--notarized` after
@@ -267,20 +318,26 @@ tag and each manual run; changes to the documentation alone are skipped
 
 | Job | Runner | Checks |
 | --- | --- | --- |
-| Build scripts, pins and Xcode project | `ubuntu-latest` | `bash -n` of every script, the pins JSON and `tools/engine-notices/review.json`, `py_compile` of `tools/engine-notices.py` and a syntax check of it as Python 3.9, `generate_project.py --check` |
-| Flutter, analysis and translations | `macos-15` | pinned Flutter, `flutter analyze`, catalog check, reviewed-translation import check (PowerShell 7), Flutter tests |
+| Build scripts, pins and Xcode project | `ubuntu-latest` | `bash -n` of every script, the pins JSON and `tools/engine-notices/review.json`, a syntax check of the Python tools as Python 3.9, `tools/tests/release-scripts-test.sh`, the vendored OpenVPN 3 Core against its upstream commit and patches (`verify.ps1`), `generate_project.py --check` |
+| Flutter, analysis and translations | `macos-15` | pinned Flutter, the `tray_manager` fork against its upstream archive, `flutter analyze`, catalog check, reviewed-translation import check (PowerShell 7), Flutter tests |
 | Go engine | `macos-15` (arm64), `macos-15-intel` (amd64) | pinned Go, `go mod verify`, `go vet`, `go test -race`, `go vet` without cgo for both darwin architectures, `tools/build-engine.sh --test-only` (patched Xray-core) |
-| Unsigned universal application and Swift tests | `macos-15` | pinned Xcode, native engines, native dependency lock test, `tools/build-macos.sh --unsigned`, RunnerTests, unsigned DMG artifact (not for pull requests from forks) |
+| Unsigned universal application and Swift tests | `macos-15` | pinned Xcode, native engines, native dependency lock test for both architectures, `tools/test-openvpn-core.sh`, `tools/build-macos.sh --unsigned`, RunnerTests and TunnelTests, unsigned DMG artifact (not for pull requests from forks) |
 
 Standard GitHub-hosted runners are free for a public repository.
 [CI costs](ci-costs.md) explains how to run the checks by hand and what would
 change if the repository became private again.
 
-`.github/workflows/codeql.yml` analyses the workflows and the first-party C
-code. Every action is pinned to a full commit SHA with its version in a
-comment, and Dependabot proposes action updates after a seven-day cooldown;
-Dart packages and Go modules receive security updates only
-(`.github/dependabot.yml`).
+`.github/workflows/codeql.yml` analyses the workflows, the first-party C code
+and the Go engine, and once a week the Swift code too.
+`.github/workflows/vulnerabilities.yml` runs `govulncheck` on the engine every
+week and when a Go pin changes: it fails when the engine reaches a function of
+the Go standard library or of a module with a published vulnerability. Update
+the pin it names; it does not belong to Source checks, so an advisory does not
+block another change.
+
+Every action is pinned to a full commit SHA with its version in a comment, and
+Dependabot proposes action updates after a seven-day cooldown; Dart packages
+and Go modules receive security updates only (`.github/dependabot.yml`).
 
 Public CI cannot test a tunnel: an unsigned build cannot activate the system
 extension and hosted runners have no user to approve it. Tunnel tests run on a
@@ -305,7 +362,9 @@ explains the update:
 - **Xcode**: `xcode.version`, `xcode.build` and `xcode.path` (the image of the
   `macos-15` runner must provide it), and the Xcode version in
   `third_party/openvpn3-core/FUZEVPN-PINNED-VERSION.txt` and
-  `THIRD_PARTY_NOTICES.md`.
+  `THIRD_PARTY_NOTICES.md`. A new Xcode may need a newer macOS: correct the
+  prerequisites here, in both READMEs and in `docs/releasing.md`
+  ([Apple's table](https://developer.apple.com/support/xcode/)).
 - **Go modules and Xray-core**: `macos/engine/go.mod` and `go.sum`,
   `go_modules` and `xray` in the pins, the patched-file digests checked by
   `tools/build-engine.sh`, the amneziawg-go and Xray-core rows and the
@@ -379,7 +438,9 @@ explains the update:
 - **OpenVPN dependencies**: the vcpkg baseline and the overlays in
   `third_party/openvpn3-core`, `openvpn_dependencies` in the pins, and the
   versions in `third_party/openvpn3-core/FUZEVPN-PINNED-VERSION.txt` and
-  `THIRD_PARTY_NOTICES.md`.
+  `THIRD_PARTY_NOTICES.md`. Then run
+  `third_party/openvpn3-core/fuzevpn-patches/verify.ps1` (PowerShell) and
+  `tools/test-openvpn-core.sh`, which CI runs too.
 
 Then `git grep` the old version numbers and update every remaining mention
 (the READMEs, `docs/development.md`, `docs/architecture.md`,

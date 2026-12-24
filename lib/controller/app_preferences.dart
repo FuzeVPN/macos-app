@@ -46,6 +46,11 @@ class AppPreferences {
   bool autoConnectOnLaunch = false;
   bool windowsNotificationsEnabled = true;
 
+  /// macOS: the user refused the notifications of FuzeVPN, or turned them
+  /// off in System Settings. The choice above is kept, for when they are
+  /// allowed again.
+  bool notificationsRefused = false;
+
   /// macOS: whether FuzeVPN keeps its menu bar extra. Without it, closing
   /// the window asks to quit, as when the menu bar refuses the icon.
   bool menuBarIconVisible = true;
@@ -200,14 +205,8 @@ class AppPreferences {
           stage: 'preferences_notifications',
         ) !=
         'false';
-    if (PlatformFeatures.trayVisibilitySetting) {
-      menuBarIconVisible =
-          await traceOptionalLoad<String?>(
-            _store.menuBarIcon(),
-            stage: 'preferences_menu_bar_icon',
-          ) !=
-          'false';
-    }
+    unawaited(refreshNotificationPermission());
+    await loadMenuBarIcon();
     favoriteLocationIds = {
       ...?await traceOptionalLoad<List<String>>(
         _store.favoriteLocationIds(),
@@ -220,6 +219,19 @@ class AppPreferences {
         stage: 'preferences_recent_locations',
       ),
     ];
+  }
+
+  /// macOS: read once more by [load], but first before the menu bar icon is
+  /// created: an icon the user hid never appears, not even for a moment. An
+  /// unreadable or late answer keeps the icon, the way back to the window.
+  Future<void> loadMenuBarIcon() async {
+    if (!PlatformFeatures.trayVisibilitySetting) return;
+    menuBarIconVisible =
+        await traceOptionalLoad<String?>(
+          _store.menuBarIcon().timeout(const Duration(seconds: 2)),
+          stage: 'preferences_menu_bar_icon',
+        ) !=
+        'false';
   }
 
   /// The interface language, read once the connectivity listener runs.
@@ -414,19 +426,53 @@ class AppPreferences {
     }
   }
 
+  /// macOS: the login item exists, but only the user can allow it, in the
+  /// pane of System Settings that the runner has just opened.
+  static const launchApprovalRequiredMessage =
+      'Autorisez FuzeVPN à s’ouvrir automatiquement dans Réglages Système > Général > Ouverture et extensions.';
+
+  int _launchWrites = 0;
+
   Future<void> setLaunchWithWindows(bool value) async {
     final previous = launchWithWindows;
     launchWithWindows = value;
     experienceSettingsError = null;
+    _launchWrites++;
     _notify();
     try {
       await _window.setLaunchAtStartup(value);
-    } catch (_) {
+    } catch (error) {
       launchWithWindows = previous;
       experienceSettingsError =
-          'Le lancement avec Windows n’a pas pu être modifié.';
+          error is PlatformException &&
+              error.code == 'startup_approval_required'
+          ? launchApprovalRequiredMessage
+          : PlatformFeatures.isMacOS
+          ? 'Le lancement à l’ouverture de session n’a pas pu être modifié.'
+          : 'Le lancement avec Windows n’a pas pu être modifié.';
       _notify();
+    } finally {
+      _launchWrites--;
     }
+  }
+
+  /// Reads the login item again: the system settings can turn it on or off
+  /// without FuzeVPN.
+  Future<void> refreshLaunchWithWindows() async {
+    if (_launchWrites > 0) return;
+    final bool enabled;
+    try {
+      enabled = await _window.isLaunchAtStartupEnabled();
+    } catch (_) {
+      return;
+    }
+    if (_isDisposed() || _launchWrites > 0) return;
+    final approved =
+        enabled && experienceSettingsError == launchApprovalRequiredMessage;
+    if (enabled == launchWithWindows && !approved) return;
+    launchWithWindows = enabled;
+    if (approved) experienceSettingsError = null;
+    _notify();
   }
 
   /// Returns whether the new value was saved.
@@ -474,6 +520,35 @@ class AppPreferences {
       experienceSettingsError =
           'La préférence de notification n’a pas pu être enregistrée.';
       _notify();
+      return;
     }
+    if (!value || !PlatformFeatures.notificationCenter) return;
+    final permission = await _window.requestNotificationPermission();
+    // Turned off again while macOS was asking.
+    if (_isDisposed() || !windowsNotificationsEnabled) return;
+    notificationsRefused = permission == NotificationPermission.denied;
+    if (notificationsRefused) {
+      experienceSettingsError = notificationsRefusedMessage;
+    }
+    _notify();
+  }
+
+  /// macOS: only System Settings can allow the notifications again.
+  static const notificationsRefusedMessage =
+      'Autorisez les notifications de FuzeVPN dans Réglages Système > Notifications.';
+
+  /// macOS: reads the permission again: System Settings can change it without
+  /// FuzeVPN.
+  Future<void> refreshNotificationPermission() async {
+    if (!PlatformFeatures.notificationCenter) return;
+    final permission = await _window.notificationPermission();
+    if (_isDisposed()) return;
+    final refused = permission == NotificationPermission.denied;
+    if (refused == notificationsRefused) return;
+    notificationsRefused = refused;
+    if (!refused && experienceSettingsError == notificationsRefusedMessage) {
+      experienceSettingsError = null;
+    }
+    _notify();
   }
 }

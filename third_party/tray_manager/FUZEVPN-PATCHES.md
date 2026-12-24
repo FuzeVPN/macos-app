@@ -19,10 +19,13 @@ the same MIT license. No new package is introduced.
   (or `-Download`, which fetches the archive above into a new temporary
   directory) refuses an archive with another hash, then checks that this
   directory differs from upstream only as listed in "Files" (line endings
-  ignored). CTest runs it with `-Download` (test `tray_manager_fork`, x64
-  builds, `windows/runner/CMakeLists.txt`), and so does the native x64 job of
-  `.github/workflows/ci.yml`: both need HTTPS access to pub.dev. Run it after
-  any change to this directory.
+  ignored). It runs with Windows PowerShell 5.1 and with PowerShell 7 on
+  Windows, macOS and Linux. In the FuzeVPN for macOS repository, the Flutter
+  job of `.github/workflows/ci.yml` runs it on the archive that
+  `tools/bootstrap-macos.sh` downloads and verifies
+  (`.toolchain/downloads/tray_manager-0.5.3.tar.gz`). The FuzeVPN for Windows
+  repository runs it in CTest (test `tray_manager_fork`). Run it after any
+  change to this directory.
 
 The root pubspec overrides this package with this directory, so clean builds do
 not depend on modifications to a generated symlink or a downloaded package cache.
@@ -50,11 +53,10 @@ not depend on modifications to a generated symlink or a downloaded package cache
 - Restore a visible window and notify Dart when Explorer recovery fails.
 - Preserve icon ownership across failed replacements and release menu resources.
 - Add a pure notification-state helper, `windows/tray_icon_state.h`, tested
-  with simulated Windows calls by the repository's
-  `windows/tests/tray_icon_state_test.cpp` and
-  `windows/tests/tray_icon_recovery_test.cpp` (CTest `tray_icon` and
-  `tray_icon_recovery`; paths from the repository root, not from this
-  directory).
+  with simulated Windows calls by `windows/tests/tray_icon_state_test.cpp`
+  and `windows/tests/tray_icon_recovery_test.cpp` of the FuzeVPN for Windows
+  repository (CTest `tray_icon` and `tray_icon_recovery`; paths from the root
+  of that repository).
 - Dart: listeners are notified from a copy of the listener list, so a listener
   that adds or removes listeners during a callback no longer throws a
   concurrent modification error.
@@ -67,8 +69,8 @@ not depend on modifications to a generated symlink or a downloaded package cache
   transient refusal no longer declares a displayed icon unavailable and
   freezes its state. Dart hears `onTrayIconUnavailable` and
   `onTrayIconAvailable` once per change of availability. Helpers:
-  `UpdateIcon`, `RetryDelayMs` (tested by the repository's
-  `windows/tests/tray_icon_recovery_test.cpp`).
+  `UpdateIcon`, `RetryDelayMs` (tested by
+  `windows/tests/tray_icon_recovery_test.cpp` of the Windows repository).
 - Audit 1.3.1 (state badge): new `setIconBadge` method (`none`, `protected`,
   `pending`, `blocked`, `alert`) drawing a coloured disc over the icon set by
   `setIcon`, kept across restorations. Helpers: `ParseBadge`, `BadgeColor`,
@@ -89,8 +91,8 @@ not depend on modifications to a generated symlink or a downloaded package cache
   messages that other FuzeVPN code handles on the same window, and every
   other message stay filtered. Nothing changes for a process that is not
   elevated. Helper: `AllowRegisteredMessage`, which refuses any message
-  outside the `RegisterWindowMessage` range (tested by the repository's
-  `windows/tests/tray_icon_recovery_test.cpp`).
+  outside the `RegisterWindowMessage` range (tested by
+  `windows/tests/tray_icon_recovery_test.cpp` of the Windows repository).
   Accepted residual: in an elevated session, a lower-integrity process of the
   same user can post these two messages too. The worst it can do is show the
   main window (left click), open the tray menu at the cursor (right click) or

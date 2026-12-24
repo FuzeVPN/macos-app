@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -8,10 +9,14 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/main.dart';
 
 import 'connection_ux_test.dart' show ConnectionUxController;
+import 'support/audit_fixtures.dart' as fixtures;
+import 'support/desktop_platforms.dart';
+import 'support/device_server.dart';
 
 const _frankfurt1 = Location(
   id: 'de-1',
@@ -85,6 +90,22 @@ class _HierarchyController extends ConnectionUxController {
   void publish(List<Location> next) {
     locations = next;
     notifyListeners();
+  }
+}
+
+class _Store extends fixtures.ProbeStore {
+  // Read on macOS only. An unmocked channel never answers in fake time.
+  @override
+  Future<String?> menuBarIcon() async => null;
+}
+
+class _SlowStop extends fixtures.ProbeWireGuard {
+  final gate = Completer<void>();
+
+  @override
+  Future<void> disconnect() async {
+    await gate.future;
+    await super.disconnect();
   }
 }
 
@@ -316,6 +337,260 @@ void main() {
       expect(controller.selectedLocation, _paris);
     },
   );
+
+  for (final section in [AppSection.connection, AppSection.settings]) {
+    testWidgets(
+      'a confirmed change is applied when the page became ${section.name}',
+      (tester) async {
+        withHostPlatform(HostPlatform.macos);
+        final controller = _HierarchyController()
+          ..confirmationRequired = true
+          ..vpnStatus = VpnStatus.connected
+          ..activeProtocol = VpnProtocol.wireGuard
+          ..tunnelLocationId = _frankfurt1.id;
+        await _pump(tester, controller);
+        await _tap(tester, 'location-select-country-FR');
+        // From the menu bar or the application menu, under the dialog.
+        controller.selectSection(section);
+        await tester.pumpAndSettle();
+        expect(find.text('Changer de serveur ?'), findsOneWidget);
+        await tester.tap(
+          find.widgetWithText(FilledButton, 'Changer de serveur'),
+        );
+        await tester.pumpAndSettle();
+        expect(controller.confirmations, 1);
+        expect(controller.selectedLocation, _paris);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'a change confirmed after a disconnection only chooses the server',
+    (tester) async {
+      withHostPlatform(HostPlatform.macos);
+      final controller = _HierarchyController()
+        ..confirmationRequired = true
+        ..vpnStatus = VpnStatus.connected
+        ..activeProtocol = VpnProtocol.wireGuard
+        ..tunnelLocationId = _frankfurt1.id;
+      await _pump(tester, controller);
+      await _tap(tester, 'location-select-country-FR');
+      // Disconnect in the menu bar, under the dialog.
+      controller
+        ..vpnStatus = VpnStatus.disconnected
+        ..tunnelLocationId = null
+        ..confirmationRequired = false
+        ..publish(controller.locations);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Changer de serveur'));
+      await tester.pumpAndSettle();
+      expect(controller.confirmations, 0);
+      expect(controller.vpnStatus, VpnStatus.disconnected);
+      expect(controller.selectedLocation, _paris);
+    },
+  );
+
+  desktopPlatforms(() {
+    for (final stops in [true, false]) {
+      testWidgets('a change confirmed while the VPN stops waits for its end '
+          '(${stops ? 'stopped' : 'stop refused'})', (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(1080, 680);
+        addTearDown(tester.view.reset);
+        final wireGuard = _SlowStop();
+        final app = fixtures.makeController(store: _Store(), wg: wireGuard);
+        await app.initialize();
+        await app.quickConnect();
+        expect(app.vpnStatus, VpnStatus.connected);
+        expect(app.tunnelLocationId, fixtures.source.id);
+        app.selectSection(AppSection.locations);
+        await tester.pumpWidget(FuzeVpnApp(controller: app));
+        await tester.pump();
+        for (final key in [
+          'location-open-country-DE',
+          'location-select-city-DE-target',
+        ]) {
+          await tester.ensureVisible(_key(key));
+          await tester.pump(const Duration(seconds: 1));
+          await tester.tap(_key(key));
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(find.text('Changer de serveur ?'), findsOneWidget);
+
+        // Disconnect in the menu bar, under the dialog.
+        final stopping = app.disconnectVpn();
+        await tester.pump();
+        expect(app.vpnStatus, VpnStatus.disconnecting);
+        await tester.tap(
+          find.widgetWithText(FilledButton, 'Changer de serveur'),
+        );
+        await tester.pump(const Duration(seconds: 1));
+        wireGuard
+          ..failDisconnect = !stops
+          ..gate.complete();
+        for (var tick = 0; tick < 20; tick++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        await stopping;
+
+        expect(wireGuard.connectCalls, 1);
+        if (stops) {
+          expect(app.vpnStatus, VpnStatus.disconnected);
+          expect(app.selectedLocation, fixtures.target);
+        } else {
+          expect(app.vpnStatus, VpnStatus.connected);
+          expect(app.errorMessage, contains('Réessayez la déconnexion.'));
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 1));
+        app.dispose();
+      });
+    }
+  });
+
+  desktopPlatforms(() {
+    testWidgets('a change confirmed during an automatic attempt follows it', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1080, 680);
+      addTearDown(tester.view.reset);
+      final lab = DeviceLab();
+      lab.store.preference = 'wireguard';
+      final app = lab.open();
+      Future<void> elapse(int seconds) async {
+        for (var tick = 0; tick < seconds * 2; tick++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+      }
+
+      unawaited(app.initialize());
+      await elapse(5);
+      unawaited(app.quickConnect());
+      await elapse(5);
+      expect(app.vpnStatus, VpnStatus.connected, reason: app.errorMessage);
+      expect(app.tunnelLocationId, serverA.id);
+      app.selectSection(AppSection.locations);
+      await tester.pumpWidget(FuzeVpnApp(controller: app));
+      await elapse(13);
+      for (final key in [
+        'location-open-country-DE',
+        'location-select-city-DE-target',
+      ]) {
+        await tester.ensureVisible(_key(key));
+        await tester.pump(const Duration(seconds: 1));
+        await tester.tap(_key(key));
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(find.text('Changer de serveur ?'), findsOneWidget);
+
+      // The tunnel is lost under the dialog, and an attempt runs.
+      lab.bridge
+        ..connected = false
+        ..resumeGate = Completer<void>();
+      await elapse(30);
+      expect(lab.bridge.attempts.last, startsWith('resume'));
+      await tester.tap(find.widgetWithText(FilledButton, 'Changer de serveur'));
+      await tester.pump(const Duration(seconds: 1));
+      lab.bridge.resumeGate!.complete();
+      await elapse(10);
+      expect(app.vpnStatus, VpnStatus.connected);
+      expect(app.tunnelLocationId, serverB.id);
+      expect(app.selectedLocation?.id, serverB.id);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 1));
+      lab.close();
+    });
+  });
+
+  testWidgets('countries are sorted and found without their accents', (
+    tester,
+  ) async {
+    Location server(String id, String city, String country) => Location(
+      id: id,
+      city: city,
+      countryCode: country,
+      displayName: '$city 1',
+    );
+    final controller = _HierarchyController()
+      ..locations = [
+        server('us', 'New York', 'US'),
+        server('fr', 'Paris', 'FR'),
+        server('eg', 'Le Caire', 'EG'),
+        server('es', 'Málaga', 'ES'),
+        server('de', 'Berlin', 'DE'),
+      ];
+    await _pump(tester, controller);
+    final tops = [
+      for (final code in ['DE', 'EG', 'ES', 'US', 'FR'])
+        tester.getTopLeft(_key('location-open-country-$code')).dy,
+    ];
+    expect(tops, [...tops]..sort());
+
+    for (final (query, id) in [
+      ('etats', 'us'),
+      ('ÉGYPTE', 'eg'),
+      ('malaga', 'es'),
+    ]) {
+      await tester.enterText(_key('location-search'), query);
+      await tester.pumpAndSettle();
+      expect(_key('location-server-$id'), findsOneWidget, reason: query);
+      expect(_key('location-server-fr'), findsNothing, reason: query);
+    }
+  });
+
+  testWidgets('a server row is read once, with its star as a separate button', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final controller = _HierarchyController()
+      ..recentLocationIds = [_frankfurt2.id];
+    await _pump(tester, controller);
+    await tester.enterText(_key('location-search'), 'Frankfurt');
+    await tester.pumpAndSettle();
+    expect(find.text('Récent'), findsWidgets);
+    expect(
+      find.bySemanticsLabel('Frankfurt 1, Frankfurt, Allemagne, Sélectionné'),
+      findsOneWidget,
+    );
+    expect(
+      find.bySemanticsLabel('Frankfurt 2, Frankfurt, Allemagne, Récent'),
+      findsOneWidget,
+    );
+    final star = find.descendant(
+      of: _key('location-server-de-2'),
+      matching: find.byType(IconButton),
+    );
+    expect(
+      tester.getSemantics(star),
+      isSemantics(isButton: true, hasTapAction: true, label: ''),
+    );
+    await tester.tap(star);
+    await tester.pumpAndSettle();
+    expect(controller.favoriteLocationIds, {_frankfurt2.id});
+    expect(controller.requested, isEmpty);
+    semantics.dispose();
+  });
+
+  testWidgets('a server that cannot be chosen says why', (tester) async {
+    final semantics = tester.ensureSemantics();
+    final controller = _HierarchyController()
+      ..protocolPreference = VpnProtocolPreference.openVpn
+      ..vpnProtocol = VpnProtocol.openVpn
+      ..openVpnRuntimeAvailable = true;
+    await _pump(tester, controller);
+    await tester.enterText(_key('location-search'), 'Paris');
+    await tester.pumpAndSettle();
+    expect(
+      find.bySemanticsLabel(
+        'Paris 1, Paris, France, '
+        'Aucun serveur compatible avec le protocole choisi.',
+      ),
+      findsOneWidget,
+    );
+    semantics.dispose();
+  });
 
   testWidgets(
     'search reaches another country directly and clearing restores navigation',

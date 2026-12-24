@@ -95,6 +95,31 @@ class ProbeStore extends SecureStore {
     removedDeviceAccountValue = null;
   }
 
+  ({String accountId, String deviceId})? owner;
+  @override
+  Future<({String accountId, String deviceId})?> deviceOwner() async => owner;
+  @override
+  Future<void> saveDeviceOwner({
+    required String accountId,
+    required String deviceId,
+  }) async => owner = (accountId: accountId, deviceId: deviceId);
+  @override
+  Future<void> clearDeviceOwner() async => owner = null;
+  final otherOwners = <String, String>{};
+  @override
+  Future<String?> changeDeviceOwner(
+    String accountId, {
+    required bool keepOthers,
+  }) async {
+    if (owner case final previous?) {
+      otherOwners[previous.accountId] = previous.deviceId;
+    }
+    final device = otherOwners.remove(accountId);
+    owner = device == null ? null : (accountId: accountId, deviceId: device);
+    if (!keepOthers) otherOwners.clear();
+    return device;
+  }
+
   @override
   Future<bool> ipv4Only() async => false;
 

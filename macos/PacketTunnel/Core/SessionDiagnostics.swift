@@ -12,6 +12,55 @@ import Foundation
 import NetworkExtension
 import SystemConfiguration
 
+/// What the checks of the report conclude from the observations of the
+/// provider.
+enum SessionCheck: String {
+    case passed
+    case failed
+    case skipped
+    case unknown
+
+    /// The tunnel, and whether its server still answers. The application
+    /// counts the session as connected on the same terms: an OpenVPN session
+    /// unless Core says otherwise, the WireGuard family once its peer answers.
+    static func connection(owner: TunnelOwner, tunnel: Bool, peerHealthy: Bool?) -> SessionCheck {
+        guard tunnel else { return owner == .none ? .skipped : .failed }
+        guard let healthy = peerHealthy else { return owner.isWireGuardFamily ? .unknown : .passed }
+        return healthy ? .passed : .failed
+    }
+
+    /// The system's primary IPv4 interface `primary` is the tunnel's. An
+    /// include policy routes only its ranges, which this check cannot see.
+    static func routing(primary: String?, tunnel: String?, includeSplit: Bool) -> SessionCheck {
+        if includeSplit { return .skipped }
+        guard let primary = primary, let tunnel = tunnel else { return .unknown }
+        return primary == tunnel ? .passed : .failed
+    }
+
+    /// The main resolvers `system` of macOS include every tunnel resolver.
+    /// With an include policy the tunnel is not the primary interface: macOS
+    /// may keep its resolvers beside the main ones, which proves nothing.
+    static func dns(expected: [String], system: [String]?, includeSplit: Bool) -> SessionCheck {
+        guard !expected.isEmpty else { return .failed }
+        guard let system = system else { return .unknown }
+        let configured = system.compactMap { IpPrefix.parseHost($0) }
+        for text in expected {
+            guard let wanted = IpPrefix.parseHost(text) else { return .unknown }
+            if !configured.contains(where: { $0.ipv6 == wanted.ipv6 && $0.bytes == wanted.bytes }) {
+                return includeSplit ? .skipped : .failed
+            }
+        }
+        return .passed
+    }
+
+    /// The tunnel settings as a whole.
+    static func configuration(ipv4: SessionCheck, ipv6: SessionCheck, routing: SessionCheck, dns: SessionCheck,
+                              hasResolvers: Bool) -> SessionCheck {
+        if [ipv4, ipv6, routing, dns].contains(.failed) { return .failed }
+        return ipv4 == .passed && hasResolvers ? .passed : .unknown
+    }
+}
+
 extension PacketTunnelProvider {
     /// Report vocabularies (lib/core/diagnostics_models.dart).
     private static let reportStages: Set<String> = [
@@ -37,18 +86,12 @@ extension PacketTunnelProvider {
     private static let maximumBytes: Int64 = 9_007_199_254_740_991
     private static let maximumChecks = 64
 
-    private enum CheckResult: String {
-        case passed
-        case failed
-        case skipped
-        case unknown
-    }
-
     func sessionSnapshot() -> JSONValue {
         stateLock.lock()
         let currentOwner = owner
         let currentPhase = phase
         let running = engineRunning
+        let healthy = peerHealthy
         let dns = appliedDns
         let ipv4 = appliedIpv4
         let ipv6 = appliedIpv6
@@ -137,53 +180,52 @@ extension PacketTunnelProvider {
         if !families.isEmpty { snapshot["ip_families"] = .array(families) }
 
         // Checks.
-        var checks: [(String, CheckResult)] = []
-        checks.append(("service_availability", CheckResult.passed))
-        let killSwitch: CheckResult
+        var checks: [(String, SessionCheck)] = []
+        checks.append(("service_availability", SessionCheck.passed))
+        let killSwitch: SessionCheck
         if protection.killSwitch {
             killSwitch = killSwitchHeld ? .passed : .failed
         } else {
             killSwitch = .skipped
         }
         checks.append(("kill_switch", killSwitch))
-        let connection: CheckResult
-        if tunnel {
-            connection = .passed
-        } else {
-            connection = currentOwner == .none ? .skipped : .failed
-        }
-        checks.append(("tunnel_connection", connection))
-        checks.append(("cleanup", CheckResult.skipped))
-        if snapshot["handshake_age_ms"] != nil { checks.append(("handshake", CheckResult.passed)) }
+        checks.append(("tunnel_connection",
+                       SessionCheck.connection(owner: currentOwner, tunnel: tunnel, peerHealthy: healthy)))
+        checks.append(("cleanup", SessionCheck.skipped))
+        if snapshot["handshake_age_ms"] != nil { checks.append(("handshake", SessionCheck.passed)) }
         if tunnel {
             let utunName = utunInterfaceName()
             let present = utunName.map { PacketTunnelProvider.interfaceAddresses($0) }
             let ipv4Result = PacketTunnelProvider.addressCheck(expected: tunnelIpv4, present: present)
-            var ipv6Result = CheckResult.skipped
+            var ipv6Result = SessionCheck.skipped
             if !protection.ipv4Only && !tunnelIpv6.isEmpty {
                 ipv6Result = PacketTunnelProvider.addressCheck(expected: tunnelIpv6, present: present)
             }
-            let routing = PacketTunnelProvider.routingCheck(utunName: utunName, includeSplit: protection.split.mode == .include)
-            let dnsResult = PacketTunnelProvider.dnsCheck(expected: dns)
-            var configured = CheckResult.unknown
-            if [ipv4Result, ipv6Result, routing, dnsResult].contains(CheckResult.failed) {
-                configured = .failed
-            } else if ipv4Result == .passed && !dns.isEmpty {
-                configured = .passed
-            }
-            checks.append(("tunnel_configuration", configured))
+            let includeSplit = protection.split.mode == .include
+            let routing = SessionCheck.routing(
+                primary: PacketTunnelProvider.dynamicStoreValue("State:/Network/Global/IPv4")?["PrimaryInterface"]
+                    as? String,
+                tunnel: utunName, includeSplit: includeSplit)
+            let dnsResult = SessionCheck.dns(
+                expected: dns,
+                system: PacketTunnelProvider.dynamicStoreValue("State:/Network/Global/DNS")?["ServerAddresses"]
+                    as? [String],
+                includeSplit: includeSplit)
+            checks.append(("tunnel_configuration", SessionCheck.configuration(
+                ipv4: ipv4Result, ipv6: ipv6Result, routing: routing, dns: dnsResult,
+                hasResolvers: !dns.isEmpty)))
             checks.append(("ipv4", ipv4Result))
             checks.append(("ipv6", ipv6Result))
             checks.append(("routing", routing))
             checks.append(("dns", dnsResult))
         } else {
             for id in ["tunnel_configuration", "ipv4", "ipv6", "routing", "dns"] {
-                checks.append((id, CheckResult.skipped))
+                checks.append((id, SessionCheck.skipped))
             }
         }
-        let driver: CheckResult = utunFileDescriptor() != nil ? .passed : .failed
+        let driver: SessionCheck = utunFileDescriptor() != nil ? .passed : .failed
         checks.append(("driver_availability", driver))
-        checks.append(("permissions", CheckResult.passed))
+        checks.append(("permissions", SessionCheck.passed))
 
         // The controller's own checks replace the provider's for the same id.
         var encoded: [String: JSONValue] = [:]
@@ -242,7 +284,7 @@ extension PacketTunnelProvider {
         return result
     }
 
-    private static func addressCheck(expected: [String], present: [IpPrefix]?) -> CheckResult {
+    private static func addressCheck(expected: [String], present: [IpPrefix]?) -> SessionCheck {
         guard !expected.isEmpty else { return .skipped }
         guard let present = present else { return .unknown }
         for text in expected {
@@ -257,27 +299,5 @@ extension PacketTunnelProvider {
             return nil
         }
         return SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any]
-    }
-
-    /// Full tunnel: the system's primary IPv4 interface is the utun. An
-    /// include policy routes only its ranges, which this check cannot see.
-    private static func routingCheck(utunName: String?, includeSplit: Bool) -> CheckResult {
-        guard !includeSplit, let name = utunName else { return .unknown }
-        guard let global = dynamicStoreValue("State:/Network/Global/IPv4"),
-              let primary = global["PrimaryInterface"] as? String else { return .unknown }
-        return primary == name ? .passed : .failed
-    }
-
-    /// The system resolvers include every tunnel resolver.
-    private static func dnsCheck(expected: [String]) -> CheckResult {
-        guard !expected.isEmpty else { return .failed }
-        guard let global = dynamicStoreValue("State:/Network/Global/DNS"),
-              let servers = global["ServerAddresses"] as? [String] else { return .unknown }
-        let configured = servers.compactMap { IpPrefix.parseHost($0) }
-        for text in expected {
-            guard let wanted = IpPrefix.parseHost(text) else { return .unknown }
-            if !configured.contains(where: { $0.ipv6 == wanted.ipv6 && $0.bytes == wanted.bytes }) { return .failed }
-        }
-        return .passed
     }
 }

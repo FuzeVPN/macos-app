@@ -3,8 +3,9 @@
 // VPN menu, scutil) stays off like after an explicit Disconnect; the window
 // follows a session that on-demand or System Settings starts or restores
 // without it; a blocked window loads the account through the extension's
-// relay and replaces a missing resume by a full connect. Every scenario
-// also runs in Windows mode, whose behaviour stays as it was.
+// relay and replaces a missing resume by a full connect; the automatic
+// reconnect outlasts an outage and leaves the extension its own work. Every
+// scenario also runs in Windows mode, whose behaviour stays as it was.
 // Synthetic values only; the native runner has its own tests.
 
 import 'dart:async';
@@ -12,6 +13,9 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
+import 'package:fuzevpn_macos/core/diagnostic_log.dart';
+import 'package:fuzevpn_macos/core/diagnostics_controller.dart';
+import 'package:fuzevpn_macos/core/diagnostics_models.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/native_tunnel_errors.dart';
 import 'package:fuzevpn_macos/core/openvpn_bridge.dart';
@@ -56,7 +60,69 @@ class _SystemWireGuard extends fixtures.ProbeWireGuard {
   /// connect reaches the runner.
   bool stopBeforeConnect = false;
 
+  /// What the next disconnect answers once the session has stopped.
+  PlatformException? disconnectError;
+
+  @override
+  Future<void> disconnect() async {
+    await super.disconnect();
+    final error = disconnectError;
+    disconnectError = null;
+    if (error != null) throw error;
+  }
+
+  /// The runner erases no identity under a session that it did not stop.
+  @override
+  Future<void> resetIdentity() async {
+    if (failDisconnect) throw PlatformException(code: 'permission_denied');
+    await super.resetIdentity();
+  }
+
+  /// The network leads nowhere: every resume and every connection fails.
+  bool outage = false;
+
+  /// The extension ends during the next connect, and its session with it.
+  bool crashDuringConnect = false;
+
+  /// Every prepare fails.
+  bool prepareFails = false;
+
+  /// The extension answers nothing.
+  bool hung = false;
+
+  @override
+  Future<bool> isConnected() async {
+    if (hung) throw PlatformException(code: 'runtime_unresponsive');
+    return super.isConnected();
+  }
+
+  @override
+  Future<bool> isNetworkProtectionActive() async {
+    if (hung) throw PlatformException(code: 'runtime_unresponsive');
+    return super.isNetworkProtectionActive();
+  }
+
+  /// Holds the running resume until it completes.
+  Completer<void>? reconnectGate;
+
   bool get reportsLatch => latched && !connected && !protectionActive;
+
+  /// Another macOS account disconnected the session that this window showed:
+  /// the runner refuses to resume it, and reports no stop.
+  bool endedByAnotherAccount = false;
+
+  /// The runner's answer to an automatic request about the session of
+  /// another account ([ownedByAnotherUser]). One of the user takes it over.
+  void _admit({required bool automatic}) {
+    if (automatic && ownedByAnotherUser && (connected || protectionActive)) {
+      throw PlatformException(code: 'runtime_owned_by_another_user');
+    }
+    if (automatic && endedByAnotherAccount) {
+      throw PlatformException(code: connectionCancelledCode);
+    }
+    ownedByAnotherUser = false;
+    endedByAnotherAccount = false;
+  }
 
   /// System Settings, the VPN menu or scutil turned FuzeVPN off.
   void stopOutsideApp() {
@@ -81,23 +147,38 @@ class _SystemWireGuard extends fixtures.ProbeWireGuard {
     appliedKillSwitch = killSwitch;
   }
 
+  /// The kill switch of the session of another account.
+  bool sessionKillSwitch = true;
+
   @override
   Future<void> prepareNetworkProtection() async {
     prepares.add(automaticResume);
+    _admit(automatic: automaticResume);
     if (automaticResume && latched) {
       // The runner refuses to undo the stop, and the system's restart of
       // the session ends with it.
       protectionActive = false;
       throw PlatformException(code: connectionCancelledCode);
     }
+    if (prepareFails) throw PlatformException(code: 'tunnel_start_failed');
     latched = false;
     prepareCalls++;
     protectionActive = true;
+    onPrepare?.call();
   }
 
   @override
   Future<bool> reconnect() async {
     reconnectCalls++;
+    // The macOS runner reconnects into a session only. The Windows service
+    // resumes from the configuration it kept.
+    if (endedByAnotherAccount ||
+        (PlatformFeatures.isMacOS && !connected && !protectionActive)) {
+      return false;
+    }
+    _admit(automatic: true);
+    await reconnectGate?.future;
+    if (outage) throw PlatformException(code: 'wireguard_connection_timeout');
     if (!cacheAvailable) return false;
     latched = false;
     connected = true;
@@ -108,6 +189,7 @@ class _SystemWireGuard extends fixtures.ProbeWireGuard {
   @override
   Future<void> connect(DeviceConfiguration configuration) async {
     connects.add(automaticResume);
+    _admit(automatic: automaticResume);
     if (stopBeforeConnect) {
       stopBeforeConnect = false;
       stopOutsideApp();
@@ -117,11 +199,19 @@ class _SystemWireGuard extends fixtures.ProbeWireGuard {
       throw PlatformException(code: connectionCancelledCode);
     }
     latched = false;
+    if (crashDuringConnect) {
+      crashDuringConnect = false;
+      connected = false;
+      protectionActive = false;
+      throw PlatformException(code: 'tunnel_start_failed');
+    }
+    if (outage) throw PlatformException(code: 'wireguard_connection_timeout');
     await super.connect(configuration);
   }
 
   @override
   Future<NetworkProtectionStatus> networkProtectionStatus() async {
+    if (hung) throw PlatformException(code: 'runtime_unresponsive');
     if (standbyFlashes > 0) {
       standbyFlashes--;
       return NetworkProtectionStatus(
@@ -133,12 +223,13 @@ class _SystemWireGuard extends fixtures.ProbeWireGuard {
     final active = connected || protectionActive;
     return NetworkProtectionStatus(
       active: active,
-      killSwitch: appliedKillSwitch,
+      killSwitch: ownedByAnotherUser ? sessionKillSwitch : appliedKillSwitch,
       phase: connected
           ? 'tunnel'
           : active
           ? 'prepared'
           : 'inactive',
+      ownedByAnotherUser: active && ownedByAnotherUser,
       stoppedOutsideApp: reportsLatch,
     );
   }
@@ -152,19 +243,40 @@ class _SystemOpenVpn extends fixtures.ProbeOpenVpn {
   final _SystemWireGuard peer;
   final prepares = <bool>[];
 
+  /// The extension answers nothing to this family.
+  bool hung = false;
+
+  void _answer() {
+    if (hung) throw PlatformException(code: 'runtime_unresponsive');
+  }
+
+  @override
+  Future<bool> isConnected() async {
+    _answer();
+    return super.isConnected();
+  }
+
+  @override
+  Future<bool> isNetworkProtectionActive() async {
+    _answer();
+    return super.isNetworkProtectionActive();
+  }
+
   @override
   Future<void> prepareNetworkProtection() async {
     prepares.add(automaticResume);
   }
 
   @override
-  Future<NetworkProtectionStatus> networkProtectionStatus() async =>
-      NetworkProtectionStatus(
-        active: protectionActive,
-        killSwitch: appliedKillSwitch,
-        phase: protectionActive ? 'prepared' : 'inactive',
-        stoppedOutsideApp: peer.reportsLatch && !protectionActive,
-      );
+  Future<NetworkProtectionStatus> networkProtectionStatus() async {
+    _answer();
+    return NetworkProtectionStatus(
+      active: protectionActive,
+      killSwitch: appliedKillSwitch,
+      phase: protectionActive ? 'prepared' : 'inactive',
+      stoppedOutsideApp: peer.reportsLatch && !protectionActive,
+    );
+  }
 }
 
 /// The OpenVPN side of the runner during a server-side location change.
@@ -272,6 +384,14 @@ class _Store extends fixtures.ProbeStore {
 
   final bool automaticReconnectSetting;
 
+  /// The saved session cannot be erased.
+  bool failClearToken = false;
+
+  @override
+  Future<void> clearToken() async {
+    if (failClearToken) throw PlatformException(code: 'secure_store_error');
+  }
+
   @override
   Future<SecuritySettings> securitySettings() async => SecuritySettings(
     killSwitch: killSwitchSetting,
@@ -306,11 +426,55 @@ class _TrayWindow extends WindowBridge {
   }) async => notifications.add('$title|$message');
 }
 
+/// Answers what macOS said of the network extension at launch.
+class _ExtensionWindow extends fixtures.ProbeWindow {
+  _ExtensionWindow(this.extensionError);
+
+  final String? extensionError;
+
+  @override
+  Future<String?> networkExtensionError() async =>
+      PlatformFeatures.networkExtension ? extensionError : null;
+}
+
+/// Counts the failures that would each become an automatic report.
+class _Diagnostics extends DiagnosticsController {
+  _Diagnostics({super.now});
+
+  int reports = 0;
+
+  @override
+  void recordTerminalError(
+    DiagnosticError error, {
+    String protocol = 'unknown',
+    String state = 'error',
+    bool terminal = true,
+  }) {
+    if (terminal) reports++;
+    super.recordTerminalError(
+      error,
+      protocol: protocol,
+      state: state,
+      terminal: terminal,
+    );
+  }
+}
+
+/// Nobody is signed in to FuzeVPN.
+class _SignedOutStore extends _Store {
+  _SignedOutStore() : super(automaticReconnectSetting: true, killSwitch: true);
+
+  @override
+  Future<String?> token() async => null;
+}
+
 typedef _Harness = ({
   AppController app,
+  _Store store,
   _SystemWireGuard wireGuard,
   _SystemOpenVpn openVpn,
   fixtures.ProbeApi api,
+  fixtures.ProbeWindow window,
 });
 
 Future<_Harness> _start({
@@ -322,28 +486,49 @@ Future<_Harness> _start({
   bool latched = false,
   bool autoConnect = false,
   bool stopBeforeConnect = false,
+  bool ofAnotherAccount = false,
+  bool sessionKillSwitch = true,
+  bool signedIn = true,
+  String? extensionError,
+  DiagnosticsController? diagnostics,
+  DateTime Function()? now,
 }) async {
   final wireGuard = _SystemWireGuard()
     ..connected = connected
     ..protectionActive = connected || standby
     ..cacheAvailable = cacheAvailable
     ..latched = latched
-    ..stopBeforeConnect = stopBeforeConnect;
+    ..stopBeforeConnect = stopBeforeConnect
+    ..ownedByAnotherUser = ofAnotherAccount;
   final openVpn = _SystemOpenVpn(wireGuard);
   final api = fixtures.ProbeApi();
+  final window = _ExtensionWindow(extensionError);
+  final store = signedIn
+      ? (_Store(
+          automaticReconnectSetting: automaticReconnect,
+          killSwitch: killSwitch,
+        )..autoConnect = autoConnect)
+      : _SignedOutStore();
   final app = AppController(
     api: api,
-    store: _Store(
-      automaticReconnectSetting: automaticReconnect,
-      killSwitch: killSwitch,
-    )..autoConnect = autoConnect,
-    window: fixtures.ProbeWindow(),
+    store: store,
+    window: window,
     wireguard: wireGuard,
     openVpn: openVpn,
     updates: _NoUpdates(),
+    diagnostics: diagnostics,
+    now: now,
   );
+  if (ofAnotherAccount) wireGuard.sessionKillSwitch = sessionKillSwitch;
   await app.initialize();
-  return (app: app, wireGuard: wireGuard, openVpn: openVpn, api: api);
+  return (
+    app: app,
+    store: store,
+    wireGuard: wireGuard,
+    openVpn: openVpn,
+    api: api,
+    window: window,
+  );
 }
 
 /// Lets fake time pass one second at a time: monitor ticks and automatic
@@ -369,8 +554,370 @@ Future<void> _runCommand(WidgetTester tester, Future<void> command) async {
   expect(done, isTrue);
 }
 
+/// Answers the menu bar plugin for the current test only.
+void _mockTray() {
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  const channel = MethodChannel('tray_manager');
+  messenger.setMockMethodCallHandler(channel, (_) async => null);
+  addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+}
+
 void main() {
-  desktopPlatforms(_tests);
+  desktopPlatforms(() {
+    _tests();
+    _reconnectTests();
+  });
+}
+
+void _reconnectTests() {
+  for (final killSwitch in [true, false]) {
+    final mode = 'kill switch ${killSwitch ? 'on' : 'off'}';
+
+    testWidgets('an outage longer than the quick attempts ends without the '
+        'user ($mode)', (tester) async {
+      final h = await _start(connected: true, killSwitch: killSwitch);
+      h.wireGuard
+        ..outage = true
+        ..connected = false
+        ..protectionActive = killSwitch;
+      await _elapse(tester, _allReconnectDelays);
+      expect(h.wireGuard.reconnectCalls, 5);
+      final resting = killSwitch ? VpnStatus.blocked : VpnStatus.error;
+      expect(h.app.vpnStatus, resting);
+
+      // Two more attempts, five minutes apart, during the outage.
+      await _elapse(tester, const Duration(minutes: 9));
+      expect(h.app.vpnStatus, resting);
+      if (PlatformFeatures.isMacOS) {
+        expect(h.wireGuard.reconnectCalls, 7);
+        h.wireGuard.outage = false;
+        await _elapse(tester, const Duration(minutes: 5));
+        expect(h.wireGuard.reconnectCalls, 8);
+        expect(h.app.vpnStatus, VpnStatus.connected);
+        expect(h.app.errorMessage, isNull);
+        await _elapse(tester, const Duration(minutes: 11));
+        expect(h.wireGuard.reconnectCalls, 8);
+      } else {
+        // Windows waits for a connectivity hint or the user.
+        expect(h.wireGuard.reconnectCalls, 5);
+      }
+      h.app.dispose();
+    });
+  }
+
+  for (final killSwitch in [true, false]) {
+    testWidgets('a diagnostic names the failure for as long as the outage '
+        'lasts (kill switch ${killSwitch ? 'on' : 'off'})', (tester) async {
+      final diagnostics = _Diagnostics(now: tester.binding.clock.now);
+      final h = await _start(
+        connected: true,
+        killSwitch: killSwitch,
+        diagnostics: diagnostics,
+        now: tester.binding.clock.now,
+      );
+      Object? error() => diagnostics.prepareManualReport()!.json['error'];
+      h.wireGuard
+        ..outage = true
+        ..connected = false
+        ..protectionActive = killSwitch;
+      await _elapse(tester, _allReconnectDelays);
+      final reported = error();
+      expect(reported, isNotNull);
+
+      await _elapse(tester, const Duration(minutes: 70));
+      expect(h.app.vpnStatus, killSwitch ? VpnStatus.blocked : VpnStatus.error);
+      expect(diagnostics.reports, 1);
+      if (PlatformFeatures.isMacOS) {
+        expect(error(), reported);
+        h.wireGuard.outage = false;
+        await _elapse(tester, const Duration(minutes: 5));
+        expect(h.app.vpnStatus, VpnStatus.connected);
+        await _elapse(tester, const Duration(minutes: 61));
+      }
+      // No attempt failed within the last hour.
+      expect(error(), isNull);
+      h.app.dispose();
+    });
+  }
+
+  testWidgets('Disconnect ends the attempts of a long outage between two of '
+      'them, without the kill switch too', (tester) async {
+    // On Windows, nothing is left to stop once they have ended by themselves.
+    if (!PlatformFeatures.endlessReconnect) return;
+    for (final wait in [const Duration(seconds: 10), _allReconnectDelays]) {
+      final h = await _start(connected: true, killSwitch: false);
+      h.wireGuard
+        ..outage = true
+        ..connected = false
+        ..protectionActive = false;
+      await _elapse(tester, wait);
+      expect(h.app.isConnectionBusy, isFalse);
+      expect(h.app.requiresExplicitDisconnect, isFalse);
+      expect(h.app.canDisconnectVpn, isTrue);
+      expect(h.app.reconnectsByItself, isTrue);
+
+      await _runCommand(tester, h.app.disconnectVpn());
+      expect(h.app.vpnStatus, VpnStatus.disconnected);
+      expect(h.app.errorMessage, isNull);
+      expect(h.app.canDisconnectVpn, isFalse);
+      expect(h.app.reconnectsByItself, isFalse);
+      final connects = h.wireGuard.connects.length;
+      final reconnects = h.wireGuard.reconnectCalls;
+      h.wireGuard.outage = false;
+      await _elapse(tester, const Duration(seconds: 15));
+      await h.window.listener!(WindowsConnectivityEvent.networkAvailable);
+      await _elapse(tester, const Duration(minutes: 11));
+      expect(h.app.vpnStatus, VpnStatus.disconnected);
+      expect(h.wireGuard.connects, hasLength(connects));
+      expect(h.wireGuard.reconnectCalls, reconnects);
+      h.app.dispose();
+    }
+  });
+
+  testWidgets('Disconnect ends the attempts of a long outage', (tester) async {
+    final h = await _start(connected: true);
+    h.wireGuard
+      ..outage = true
+      ..connected = false;
+    await _elapse(tester, _allReconnectDelays);
+    expect(h.app.vpnStatus, VpnStatus.blocked);
+
+    await _runCommand(tester, h.app.toggleConnection());
+    expect(h.app.vpnStatus, VpnStatus.disconnected);
+    final reconnects = h.wireGuard.reconnectCalls;
+    final prepares = h.wireGuard.prepares.length;
+    await _elapse(tester, const Duration(minutes: 11));
+    expect(h.wireGuard.reconnectCalls, reconnects);
+    expect(h.wireGuard.prepares, hasLength(prepares));
+    expect(h.app.vpnStatus, VpnStatus.disconnected);
+    h.app.dispose();
+  });
+
+  testWidgets('the attempts of a long outage repeat no notification', (
+    tester,
+  ) async {
+    _mockTray();
+    final h = await _start(connected: true);
+    final window = _TrayWindow();
+    final tray = TrayController(h.app, window: window);
+    await tray.initialize();
+    await tester.pump();
+    h.wireGuard
+      ..outage = true
+      ..connected = false;
+    await _elapse(tester, _allReconnectDelays);
+    expect(h.wireGuard.reconnectCalls, 5);
+    // Each quick attempt that fails is told, after the interruption itself.
+    expect(window.notifications, hasLength(6));
+    expect(window.notifications.skip(1).toSet(), hasLength(1));
+    window.notifications.clear();
+
+    await _elapse(tester, const Duration(minutes: 11));
+    expect(h.wireGuard.reconnectCalls, PlatformFeatures.isMacOS ? 7 : 5);
+    expect(window.notifications, isEmpty);
+
+    if (PlatformFeatures.isMacOS) {
+      h.wireGuard.outage = false;
+      await _elapse(tester, const Duration(minutes: 5));
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      expect(window.notifications, hasLength(1));
+    }
+    tray.dispose();
+    h.app.dispose();
+  });
+
+  testWidgets('a wake leaves alone a tunnel that still runs', (tester) async {
+    final h = await _start(connected: true, now: tester.binding.clock.now);
+    await _elapse(tester, const Duration(seconds: 15));
+    await h.window.listener!(WindowsConnectivityEvent.systemResumed);
+    await _elapse(tester, const Duration(seconds: 4));
+
+    // On Windows a tunnel is always rebuilt after a sleep.
+    expect(h.wireGuard.reconnectCalls, PlatformFeatures.isMacOS ? 0 : 1);
+    expect(h.app.vpnStatus, VpnStatus.connected);
+    h.app.dispose();
+  });
+
+  testWidgets('a wake reconnects a tunnel that is down', (tester) async {
+    final h = await _start(
+      connected: true,
+      killSwitch: false,
+      now: tester.binding.clock.now,
+    );
+    await _elapse(tester, const Duration(seconds: 13));
+    h.wireGuard
+      ..connected = false
+      ..protectionActive = false;
+    await h.window.listener!(WindowsConnectivityEvent.systemResumed);
+    // Sooner than the two reads of the health monitor.
+    await _elapse(tester, const Duration(seconds: 2));
+    expect(h.wireGuard.reconnectCalls, 1);
+    expect(h.app.vpnStatus, VpnStatus.connected);
+    h.app.dispose();
+  });
+
+  testWidgets('a network hint just after a stop outside the application does '
+      'not undo it', (tester) async {
+    final h = await _start(connected: true, now: tester.binding.clock.now);
+    await _elapse(tester, const Duration(seconds: 13));
+    // The session ended. The runner has not reported the stop yet.
+    h.wireGuard
+      ..connected = false
+      ..protectionActive = false;
+    await tester.pump(const Duration(milliseconds: 500));
+    await h.window.listener!(WindowsConnectivityEvent.networkAvailable);
+    await _elapse(tester, const Duration(seconds: 4));
+
+    if (PlatformFeatures.systemVpnControls) {
+      expect(h.wireGuard.prepares, isEmpty);
+      h.wireGuard.latched = true;
+      await _elapse(tester, _allReconnectDelays);
+      expect(h.wireGuard.prepares, isEmpty);
+      expect(h.wireGuard.reconnectCalls, 0);
+      expect(h.app.vpnStatus, VpnStatus.disconnected);
+      expect(h.app.stoppedOutsideApp, isTrue);
+      expect(h.app.errorMessage, isNull);
+    } else {
+      expect(h.wireGuard.reconnectCalls, 1);
+      expect(h.app.vpnStatus, VpnStatus.connected);
+    }
+    h.app.dispose();
+  });
+
+  for (final reported in [true, false]) {
+    testWidgets('an attempt that finds its kill-switch session gone waits '
+        '${reported ? 'for the stop to be reported' : 'for on-demand, then '
+                  'reconnects'}', (tester) async {
+      final h = await _start(connected: true);
+      h.wireGuard.connected = false;
+      await _elapse(tester, _dropConfirmed);
+      expect(h.app.vpnStatus, VpnStatus.blocked);
+      // The standby ends between the last read of the monitor and the
+      // attempt.
+      await _elapse(tester, _second);
+      h.wireGuard.protectionActive = false;
+      await _elapse(tester, _second);
+
+      if (!PlatformFeatures.systemVpnControls) {
+        expect(h.wireGuard.reconnectCalls, 1);
+        expect(h.app.vpnStatus, VpnStatus.connected);
+        h.app.dispose();
+        return;
+      }
+      expect(h.wireGuard.prepares, isEmpty);
+      expect(h.app.vpnStatus, VpnStatus.disconnected);
+      expect(h.app.errorMessage, 'La connexion VPN s’est interrompue.');
+      expect(h.app.requiresExplicitDisconnect, isFalse);
+      h.wireGuard.latched = reported;
+      await _elapse(tester, const Duration(seconds: 20));
+      if (reported) {
+        await _elapse(tester, _allReconnectDelays);
+        expect(h.wireGuard.prepares, isEmpty);
+        expect(h.wireGuard.reconnectCalls, 0);
+        expect(h.app.vpnStatus, VpnStatus.disconnected);
+        expect(h.app.stoppedOutsideApp, isTrue);
+      } else {
+        expect(h.wireGuard.prepares, [true]);
+        expect(h.wireGuard.reconnectCalls, 1);
+        expect(h.app.vpnStatus, VpnStatus.connected);
+      }
+      h.app.dispose();
+    });
+  }
+
+  testWidgets('a session the extension resumed before the attempt is kept', (
+    tester,
+  ) async {
+    final h = await _start(connected: true);
+    h.wireGuard.connected = false;
+    await _elapse(tester, _dropConfirmed);
+    expect(h.app.vpnStatus, VpnStatus.blocked);
+    await _elapse(tester, _second);
+    h.wireGuard.connected = true;
+    await _elapse(tester, _second);
+
+    expect(h.app.vpnStatus, VpnStatus.connected);
+    expect(h.app.errorMessage, isNull);
+    if (PlatformFeatures.systemVpnControls) {
+      expect(h.wireGuard.prepares, isEmpty);
+      expect(h.wireGuard.reconnectCalls, 0);
+    } else {
+      expect(h.wireGuard.reconnectCalls, 1);
+    }
+    await _elapse(tester, _allReconnectDelays);
+    expect(h.wireGuard.reconnectCalls, PlatformFeatures.isMacOS ? 0 : 1);
+    h.app.dispose();
+  });
+
+  testWidgets('a session the extension resumes during the prepare of the '
+      'attempt is kept', (tester) async {
+    final h = await _start(connected: true);
+    h.wireGuard
+      ..connected = false
+      ..onPrepare = () => h.wireGuard.connected = true;
+    await _elapse(tester, _dropConfirmed);
+    await _elapse(tester, const Duration(seconds: 3));
+
+    expect(h.wireGuard.prepares, [PlatformFeatures.systemVpnControls]);
+    expect(h.wireGuard.reconnectCalls, PlatformFeatures.isMacOS ? 0 : 1);
+    expect(h.app.vpnStatus, VpnStatus.connected);
+    expect(h.app.activeProtocol, VpnProtocol.wireGuard);
+    expect(h.app.isConnectionBusy, isFalse);
+    h.app.dispose();
+  });
+
+  for (final event in WindowsConnectivityEvent.values) {
+    testWidgets('a hint during the last quick attempt is not lost '
+        '(${event.name})', (tester) async {
+      final h = await _start(connected: true, now: tester.binding.clock.now);
+      h.wireGuard
+        ..outage = true
+        ..connected = false;
+      while (h.wireGuard.reconnectCalls < 4) {
+        await _elapse(tester, _second);
+      }
+      final gate = h.wireGuard.reconnectGate = Completer<void>();
+      while (h.wireGuard.reconnectCalls < 5) {
+        await _elapse(tester, _second);
+      }
+      await h.window.listener!(event);
+      await _elapse(tester, _second);
+      gate.complete();
+      await tester.pump();
+      expect(h.app.vpnStatus, VpnStatus.blocked);
+
+      h.wireGuard
+        ..reconnectGate = null
+        ..outage = false;
+      await _elapse(tester, const Duration(seconds: 3));
+      expect(h.wireGuard.reconnectCalls, 6);
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      h.app.dispose();
+    });
+  }
+
+  testWidgets('a network hint during an earlier attempt keeps the pace', (
+    tester,
+  ) async {
+    final h = await _start(connected: true, now: tester.binding.clock.now);
+    final gate = Completer<void>();
+    h.wireGuard
+      ..outage = true
+      ..connected = false
+      ..reconnectGate = gate;
+    while (h.wireGuard.reconnectCalls < 1) {
+      await _elapse(tester, _second);
+    }
+    await h.window.listener!(WindowsConnectivityEvent.networkAvailable);
+    gate.complete();
+    await tester.pump();
+    await _elapse(tester, const Duration(seconds: 5));
+    expect(h.wireGuard.reconnectCalls, 1);
+    await _elapse(tester, _second);
+    expect(h.wireGuard.reconnectCalls, 2);
+    h.app.dispose();
+  });
 }
 
 void _tests() {
@@ -379,6 +926,10 @@ void _tests() {
   ) async {
     final h = await _start(connected: true);
     expect(h.app.vpnStatus, VpnStatus.connected);
+    int traced() => DiagnosticLog.recentLines
+        .where((line) => line.contains(' event=stopped_outside_app'))
+        .length;
+    final before = traced();
 
     h.wireGuard.stopOutsideApp();
     await _elapse(tester, _dropConfirmed);
@@ -397,14 +948,83 @@ void _tests() {
       expect(h.wireGuard.connectCalls, 0);
       expect(h.app.vpnStatus, VpnStatus.disconnected);
       expect(h.app.stoppedOutsideApp, isTrue);
+      expect(traced(), before + 1);
     } else {
       // Windows has no such stop: the interruption is reconnected.
+      expect(traced(), before);
       expect(h.app.stoppedOutsideApp, isFalse);
       await _elapse(tester, const Duration(seconds: 4));
       expect(h.wireGuard.reconnectCalls, 1);
       expect(h.wireGuard.prepares, [false]);
       expect(h.app.vpnStatus, VpnStatus.connected);
     }
+    h.app.dispose();
+  });
+
+  testWidgets('a Disconnect that macOS did not save says how to get the '
+      'network back', (tester) async {
+    for (final saved in [true, false]) {
+      final h = await _start(connected: true);
+      if (!saved) {
+        h.wireGuard.disconnectError = PlatformException(
+          code: 'network_protection_failed',
+          details: {'stage': 'on_demand_disable', 'os_error': 5},
+        );
+      }
+      await _runCommand(tester, h.app.disconnectVpn());
+
+      expect(h.wireGuard.connected, isFalse);
+      expect(h.app.vpnStatus, VpnStatus.disconnected);
+      expect(
+        h.app.errorMessage,
+        !saved && PlatformFeatures.systemVpnControls
+            ? allOf(contains('kill switch'), contains('Réglages Système > VPN'))
+            : isNull,
+      );
+      h.app.dispose();
+    }
+  });
+
+  testWidgets('a sign-out or a removal that macOS did not save says it too', (
+    tester,
+  ) async {
+    for (final removal in [null, false, true]) {
+      final h = await _start(connected: true);
+      h.wireGuard.disconnectError = PlatformException(
+        code: 'network_protection_failed',
+        details: {'stage': 'on_demand_disable', 'os_error': 5},
+      );
+      await _runCommand(tester, switch (removal) {
+        null => h.app.signOut(),
+        false => h.app.revokeDevice(h.app.devices.single),
+        true => h.app.signOutAndForgetDevice(),
+      });
+
+      expect(h.app.vpnStatus, VpnStatus.disconnected);
+      expect(h.app.profile, removal == false ? isNotNull : isNull);
+      final notice = PlatformFeatures.systemVpnControls
+          ? contains('Réglages Système > VPN')
+          : isNull;
+      expect(h.app.errorMessage, notice);
+      expect(h.app.killSwitchReleaseNotice, notice);
+      h.app.dispose();
+    }
+  });
+
+  testWidgets('a kill switch saved off by a later stop is not mentioned any '
+      'more', (tester) async {
+    final h = await _start(connected: true);
+    h.wireGuard.disconnectError = PlatformException(
+      code: 'network_protection_failed',
+      details: {'stage': 'on_demand_disable', 'os_error': 5},
+    );
+    await _runCommand(tester, h.app.disconnectVpn());
+    await _runCommand(tester, h.app.quickConnect());
+    expect(h.app.vpnStatus, VpnStatus.connected);
+    await _runCommand(tester, h.app.signOut());
+    expect(h.app.vpnStatus, VpnStatus.disconnected);
+    expect(h.app.errorMessage, isNull);
+    expect(h.app.killSwitchReleaseNotice, isNull);
     h.app.dispose();
   });
 
@@ -422,6 +1042,9 @@ void _tests() {
     await _elapse(tester, const Duration(seconds: 4));
     expect(h.wireGuard.reconnectCalls, 1);
     expect(h.wireGuard.prepares, isEmpty);
+    // No session is left on macOS: a full connection follows, marked as not
+    // asked by the user.
+    expect(h.wireGuard.connects, PlatformFeatures.isMacOS ? [true] : isEmpty);
     expect(h.app.vpnStatus, VpnStatus.connected);
     expect(h.app.stoppedOutsideApp, isFalse);
     h.app.dispose();
@@ -532,6 +1155,200 @@ void _tests() {
     expect(h.wireGuard.prepares, isEmpty);
     expect(h.wireGuard.reconnectCalls, reconnects);
     expect(h.wireGuard.connectCalls, 0);
+    h.app.dispose();
+  });
+
+  // Behind each state, what the extension reports if it answers: any change
+  // seen here would come from a read without an answer.
+  for (final (state, killSwitch, latched, status, message) in [
+    (
+      'a blocked window',
+      true,
+      false,
+      VpnStatus.blocked,
+      contains('Le kill switch bloque toujours'),
+    ),
+    (
+      'a partial protection',
+      false,
+      false,
+      VpnStatus.error,
+      contains('Des protections partielles restent actives'),
+    ),
+    (
+      'a failed connection over a stop made outside the application',
+      true,
+      true,
+      VpnStatus.error,
+      startsWith('Une erreur WireGuard'),
+    ),
+  ]) {
+    testWidgets('an extension that does not answer changes nothing in $state', (
+      tester,
+    ) async {
+      final h = await _start(
+        standby: !latched,
+        killSwitch: killSwitch,
+        latched: latched,
+        automaticReconnect: false,
+      );
+      if (latched) {
+        // Refused before the runner forgets the stop.
+        h.wireGuard.prepareFails = true;
+        await _runCommand(tester, h.app.quickConnect());
+      }
+      final shown = h.app.errorMessage;
+      final outside = h.app.stoppedOutsideApp;
+      final prepares = h.wireGuard.prepares.length;
+      void expectUnchanged() {
+        expect(h.app.vpnStatus, status);
+        expect(h.app.errorMessage, shown);
+        expect(h.app.stoppedOutsideApp, outside);
+        expect(h.app.requiresExplicitDisconnect, !latched);
+        expect(h.app.isConnectionBusy, isFalse);
+      }
+
+      expect(shown, message);
+      expectUnchanged();
+      await _elapse(tester, const Duration(seconds: 9));
+      expectUnchanged();
+      for (final (wireGuard, openVpn) in [
+        (true, false),
+        (false, true),
+        (true, true),
+      ]) {
+        h.wireGuard.hung = wireGuard;
+        h.openVpn.hung = openVpn;
+        await _elapse(tester, const Duration(minutes: 1));
+        expectUnchanged();
+        // Nor does the first complete answer after the silence.
+        h.wireGuard.hung = false;
+        h.openVpn.hung = false;
+        await _elapse(tester, const Duration(seconds: 9));
+        expectUnchanged();
+      }
+      expect(h.wireGuard.prepares, hasLength(prepares));
+      expect(h.wireGuard.reconnectCalls, 0);
+      expect(h.wireGuard.connects, isEmpty);
+      expect(h.wireGuard.disconnectCalls, 0);
+      h.app.dispose();
+    });
+  }
+
+  testWidgets('a partial protection that ended is not shown any more', (
+    tester,
+  ) async {
+    final h = await _start(
+      standby: true,
+      killSwitch: false,
+      automaticReconnect: false,
+    );
+    expect(h.app.vpnStatus, VpnStatus.error);
+    h.wireGuard.protectionActive = false;
+    await _elapse(tester, const Duration(seconds: 5));
+
+    // The idle observer is macOS only.
+    final followed = PlatformFeatures.systemVpnControls;
+    expect(
+      h.app.vpnStatus,
+      followed ? VpnStatus.disconnected : VpnStatus.error,
+    );
+    expect(h.app.requiresExplicitDisconnect, !followed);
+    expect(h.wireGuard.connects, isEmpty);
+    expect(h.wireGuard.disconnectCalls, 0);
+    h.app.dispose();
+  });
+
+  testWidgets('a retained protection that does not block starts no full '
+      'connection', (tester) async {
+    final h = await _start(
+      standby: true,
+      killSwitch: false,
+      cacheAvailable: false,
+    );
+    await _elapse(tester, _allReconnectDelays);
+    // On macOS, each attempt finds nothing to resume from. Windows leaves
+    // this protection to the user.
+    expect(
+      h.wireGuard.reconnectCalls,
+      PlatformFeatures.isMacOS ? greaterThanOrEqualTo(5) : 0,
+    );
+    expect(h.wireGuard.connects, isEmpty);
+    expect(h.wireGuard.disconnectCalls, 0);
+    expect(h.app.vpnStatus, VpnStatus.error);
+    expect(h.app.errorMessage, contains('Des protections partielles'));
+    // The window says so and offers the way out.
+    expect(h.app.canDisconnectVpn, isTrue);
+    await _runCommand(tester, h.app.disconnectVpn());
+    expect(h.app.vpnStatus, VpnStatus.disconnected);
+    h.app.dispose();
+  });
+
+  // FuzeVPN put in the Trash with its kill switch on, then installed again:
+  // the rule is still on, and macOS has not allowed the extension again. The
+  // runner reports the block once no session answered for a while.
+  testWidgets('a rule left on with no extension is released by its OpenVPN '
+      'owner, signed out too', (tester) async {
+    for (final signedIn in [true, false]) {
+      final h = await _start(
+        signedIn: signedIn,
+        automaticReconnect: false,
+        extensionError: 'extension_approval_required',
+      );
+      expect(h.app.profile, signedIn ? isNotNull : isNull);
+      expect(h.app.vpnStatus, VpnStatus.disconnected);
+      expect(h.app.errorMessage, isNull);
+      h.openVpn.protectionActive = true;
+      await _elapse(tester, const Duration(seconds: 5));
+
+      if (PlatformFeatures.systemVpnControls) {
+        expect(h.app.vpnStatus, VpnStatus.blocked);
+        // What to do, and a way out: the sign-in window closes for it.
+        expect(h.app.errorMessage, extensionApprovalRequiredMessage);
+        expect(h.app.requiresExplicitDisconnect, isTrue);
+        await _runCommand(tester, h.app.disconnectVpn());
+        expect(h.openVpn.disconnectCalls, 1);
+        expect(h.app.vpnStatus, VpnStatus.disconnected);
+        expect(h.app.errorMessage, isNull);
+      } else {
+        expect(h.app.vpnStatus, VpnStatus.disconnected);
+        expect(h.app.errorMessage, isNull);
+      }
+      h.app.dispose();
+    }
+  });
+
+  testWidgets('a block with its extension in place keeps the usual notice', (
+    tester,
+  ) async {
+    final h = await _start(automaticReconnect: false);
+    h.wireGuard.protectionActive = true;
+    await _elapse(tester, const Duration(seconds: 5));
+    expect(
+      h.app.errorMessage,
+      PlatformFeatures.systemVpnControls
+          ? contains('Le kill switch bloque toujours')
+          : isNull,
+    );
+    h.app.dispose();
+  });
+
+  testWidgets('a block that macOS holds without a session is named by the '
+      'diagnostic', (tester) async {
+    // A start that failed under the kill switch: the runner reports the
+    // block, and no session.
+    final h = await _start(standby: true, automaticReconnect: false);
+    h.app.diagnosticResults = {
+      'runtime': {'presence': 'absent'},
+      'snapshot': {'kill_switch_requested': true},
+      'checks': [
+        {'id': 'kill_switch', 'result': 'skipped'},
+      ],
+    };
+    expect(
+      h.app.diagnosticChecks.single.note,
+      'Trafic bloqué par le kill switch',
+    );
     h.app.dispose();
   });
 
@@ -700,6 +1517,230 @@ void _tests() {
     h.app.dispose();
   });
 
+  for (final automaticReconnect in [true, false]) {
+    final setting =
+        'automatic reconnection ${automaticReconnect ? 'on' : 'off'}';
+
+    testWidgets('a standby restored after a connection that failed is shown '
+        'blocked ($setting)', (tester) async {
+      final h = await _start(automaticReconnect: automaticReconnect);
+      h.wireGuard.crashDuringConnect = true;
+      await _runCommand(tester, h.app.quickConnect());
+      expect(h.app.vpnStatus, VpnStatus.error);
+      expect(h.app.requiresExplicitDisconnect, isFalse);
+      // On-demand starts the extension again, with its kill switch.
+      h.wireGuard
+        ..protectionActive = true
+        ..outage = true;
+      await _elapse(tester, const Duration(seconds: 5));
+
+      if (!PlatformFeatures.systemVpnControls) {
+        expect(h.app.vpnStatus, VpnStatus.error);
+        h.app.dispose();
+        return;
+      }
+      expect(h.app.vpnStatus, VpnStatus.blocked);
+      expect(h.app.requiresExplicitDisconnect, isTrue);
+      expect(h.app.canDisconnectVpn, isTrue);
+      expect(
+        h.app.errorMessage,
+        'La connexion VPN a échoué. Le kill switch bloque toujours le trafic réseau.',
+      );
+      final reconnects = h.wireGuard.reconnectCalls;
+      h.wireGuard.outage = false;
+      await _elapse(tester, const Duration(seconds: 10));
+      expect(
+        h.wireGuard.reconnectCalls,
+        automaticReconnect ? greaterThan(reconnects) : reconnects,
+      );
+      expect(
+        h.app.vpnStatus,
+        automaticReconnect ? VpnStatus.connected : VpnStatus.blocked,
+      );
+      h.app.dispose();
+    });
+  }
+
+  testWidgets('a standby restored after an attempt that could not prepare is '
+      'shown blocked', (tester) async {
+    final h = await _start(connected: true);
+    h.wireGuard
+      ..connected = false
+      ..protectionActive = false
+      ..prepareFails = true;
+    // The next attempt is far enough to see the state between two of them.
+    while (h.wireGuard.prepares.length < 4) {
+      await tester.pump(_second);
+    }
+    await _elapse(tester, _second);
+    expect(h.app.vpnStatus, VpnStatus.error);
+    h.wireGuard.protectionActive = true;
+    await _elapse(tester, const Duration(seconds: 5));
+
+    expect(h.wireGuard.prepares, hasLength(4));
+    expect(
+      h.app.vpnStatus,
+      PlatformFeatures.systemVpnControls ? VpnStatus.blocked : VpnStatus.error,
+    );
+    h.app.dispose();
+  });
+
+  testWidgets('a partial protection after an error starts no session', (
+    tester,
+  ) async {
+    final h = await _start(killSwitch: false);
+    h.wireGuard.crashDuringConnect = true;
+    await _runCommand(tester, h.app.quickConnect());
+    expect(h.app.vpnStatus, VpnStatus.error);
+    final prepares = h.wireGuard.prepares.length;
+    h.wireGuard.protectionActive = true;
+    await _elapse(tester, _allReconnectDelays);
+    expect(h.app.vpnStatus, VpnStatus.error);
+    expect(h.wireGuard.prepares, hasLength(prepares));
+    expect(h.wireGuard.reconnectCalls, 0);
+    h.app.dispose();
+  });
+
+  testWidgets('a session that ends after a Disconnect that failed ends it', (
+    tester,
+  ) async {
+    final h = await _start(standby: true, automaticReconnect: false);
+    expect(h.app.vpnStatus, VpnStatus.blocked);
+    h.wireGuard.failDisconnect = true;
+    await _runCommand(tester, h.app.disconnectVpn());
+    expect(h.app.vpnStatus, VpnStatus.blocked);
+    expect(h.app.errorMessage, contains('Réessayez la déconnexion.'));
+    // The session ends all the same, a little later.
+    h.wireGuard
+      ..failDisconnect = false
+      ..protectionActive = false;
+    final prepares = h.wireGuard.prepares.length;
+    await _elapse(tester, const Duration(seconds: 5));
+
+    if (PlatformFeatures.systemVpnControls) {
+      expect(h.app.vpnStatus, VpnStatus.disconnected);
+      expect(h.app.errorMessage, isNull);
+    } else {
+      expect(h.app.vpnStatus, VpnStatus.blocked);
+    }
+    await _elapse(tester, _allReconnectDelays);
+    expect(h.wireGuard.prepares, hasLength(prepares));
+    expect(h.wireGuard.connectCalls, 0);
+    h.app.dispose();
+  });
+
+  final accountStops = <String, Future<void> Function(_Harness)>{
+    'the removal of this computer': (h) =>
+        h.app.revokeDevice(h.app.devices.single),
+    'a sign-out': (h) => h.app.signOut(),
+    'a sign-out that keeps the saved session': (h) {
+      h.store.failClearToken = true;
+      return h.app.signOut();
+    },
+    'a sign-out that forgets this computer': (h) =>
+        h.app.signOutAndForgetDevice(),
+  };
+  for (final MapEntry(key: way, value: stop) in accountStops.entries) {
+    for (final tunnel in [true, false]) {
+      testWidgets('a ${tunnel ? 'tunnel' : 'standby'} that ends after $way '
+          'failed to stop it ends it', (tester) async {
+        final h = await _start(connected: true);
+        h.wireGuard
+          ..failDisconnect = true
+          ..connected = tunnel;
+        await _runCommand(tester, stop(h));
+        expect(
+          h.app.vpnStatus,
+          tunnel ? VpnStatus.connected : VpnStatus.blocked,
+        );
+        h.wireGuard
+          ..failDisconnect = false
+          ..connected = false
+          ..protectionActive = false;
+        await _elapse(tester, _dropConfirmed);
+
+        if (tunnel || PlatformFeatures.systemVpnControls) {
+          expect(h.app.vpnStatus, VpnStatus.disconnected);
+          expect(h.app.errorMessage, isNull);
+        } else {
+          expect(h.app.vpnStatus, VpnStatus.blocked);
+        }
+        await _elapse(tester, _allReconnectDelays);
+        expect(h.wireGuard.prepares, isEmpty);
+        expect(h.wireGuard.reconnectCalls, 0);
+        expect(h.wireGuard.connectCalls, 0);
+        h.app.dispose();
+      });
+    }
+  }
+
+  for (final outcome in ['the session ends', 'the tunnel comes back']) {
+    testWidgets('after an extension that hung and a Disconnect that failed, '
+        '$outcome is seen', (tester) async {
+      final h = await _start(connected: true);
+      h.wireGuard.hung = true;
+      await _elapse(tester, const Duration(seconds: 17));
+      expect(h.app.vpnStatus, VpnStatus.error);
+      // It answers again, without its tunnel, but refuses to stop.
+      h.wireGuard
+        ..hung = false
+        ..connected = false
+        ..failDisconnect = true;
+      await _runCommand(tester, h.app.disconnectVpn());
+      expect(h.app.vpnStatus, VpnStatus.blocked);
+      expect(h.app.canDisconnectVpn, isTrue);
+
+      final ends = outcome == 'the session ends';
+      h.wireGuard
+        ..connected = !ends
+        ..protectionActive = !ends;
+      await _elapse(tester, const Duration(seconds: 5));
+      if (PlatformFeatures.systemVpnControls) {
+        expect(
+          h.app.vpnStatus,
+          ends ? VpnStatus.disconnected : VpnStatus.connected,
+        );
+        expect(h.app.errorMessage, isNull);
+      }
+      await _elapse(tester, _allReconnectDelays);
+      expect(h.wireGuard.prepares, isEmpty);
+      expect(h.wireGuard.reconnectCalls, 0);
+      h.app.dispose();
+    });
+
+    testWidgets('a Disconnect whose outcome nothing confirmed is settled once '
+        '$outcome', (tester) async {
+      final h = await _start(standby: true, automaticReconnect: false);
+      h.wireGuard
+        ..hung = true
+        ..failDisconnect = true;
+      await _runCommand(tester, h.app.disconnectVpn());
+      expect(h.app.vpnStatus, VpnStatus.error);
+      expect(h.app.canDisconnectVpn, isTrue);
+
+      final ends = outcome == 'the session ends';
+      h.wireGuard
+        ..hung = false
+        ..connected = !ends
+        ..protectionActive = !ends;
+      await _elapse(tester, const Duration(seconds: 9));
+      if (PlatformFeatures.systemVpnControls) {
+        expect(
+          h.app.vpnStatus,
+          ends ? VpnStatus.disconnected : VpnStatus.connected,
+        );
+        expect(
+          h.app.errorMessage,
+          ends ? isNull : contains('Réessayez la déconnexion.'),
+        );
+      }
+      await _elapse(tester, _allReconnectDelays);
+      expect(h.wireGuard.prepares, isEmpty);
+      expect(h.wireGuard.reconnectCalls, 0);
+      h.app.dispose();
+    });
+  }
+
   testWidgets('a missing resume under a blocking kill switch becomes a full '
       'connect through the relay', (tester) async {
     final h = await _start(standby: true, cacheAvailable: false);
@@ -857,20 +1898,28 @@ void _tests() {
     h.app.dispose();
   });
 
+  testWidgets('a blocking session of a Disconnect that an earlier launch did '
+      'not finish is never resumed', (tester) async {
+    // The runner finishes that Disconnect first, then refuses the resume.
+    if (!PlatformFeatures.interfaceDrivesDisconnect) return;
+    final h = await _start(standby: true, latched: true, autoConnect: true);
+
+    expect(h.wireGuard.prepares, everyElement(isTrue));
+    expect(h.wireGuard.reconnectCalls, 0);
+    expect(h.wireGuard.connects, isEmpty);
+    expect(h.app.vpnStatus, VpnStatus.disconnected);
+    expect(h.app.requiresExplicitDisconnect, isFalse);
+    expect(h.app.errorMessage, isNull);
+    await _elapse(tester, _allReconnectDelays);
+    expect(h.wireGuard.reconnectCalls, 0);
+    expect(h.wireGuard.connects, isEmpty);
+    expect(h.app.vpnStatus, VpnStatus.disconnected);
+    h.app.dispose();
+  });
+
   testWidgets('the menu bar reports no interruption for a stop outside the '
       'application', (tester) async {
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      const MethodChannel('tray_manager'),
-      (_) async => null,
-    );
-    addTearDown(
-      () => messenger.setMockMethodCallHandler(
-        const MethodChannel('tray_manager'),
-        null,
-      ),
-    );
+    _mockTray();
     final h = await _start(connected: true);
     final window = _TrayWindow();
     final tray = TrayController(h.app, window: window);
@@ -959,6 +2008,171 @@ void _tests() {
       expect(h.openVpn.imports, [false]);
       expect(h.app.vpnStatus, VpnStatus.connected);
     }
+  });
+
+  group('the session of another macOS account', () {
+    testWidgets('is shown as such, and only the user stops it', (tester) async {
+      final h = await _start(
+        connected: true,
+        ofAnotherAccount: true,
+        sessionKillSwitch: false,
+      );
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      if (!PlatformFeatures.sharedVpnConfiguration) {
+        // The Windows service keeps it to the other user session.
+        expect(h.app.runtimeOwnedByAnotherUser, isTrue);
+        expect(h.app.usesAnotherAccountsVpn, isFalse);
+        expect(h.app.canDisconnectVpn, isFalse);
+        h.app.dispose();
+        return;
+      }
+      expect(h.app.usesAnotherAccountsVpn, isTrue);
+      expect(h.app.runtimeOwnedByAnotherUser, isFalse);
+      expect(h.app.errorMessage, isNull);
+      // This account's kill switch is on, that of the session is not.
+      expect(h.app.anotherAccountsVpnLacksKillSwitch, isTrue);
+      expect(h.app.canDisconnectVpn, isTrue);
+
+      await _runCommand(tester, h.app.disconnectVpn());
+      expect(h.wireGuard.disconnectCalls, 1);
+      expect(h.app.vpnStatus, VpnStatus.disconnected);
+      expect(h.app.usesAnotherAccountsVpn, isFalse);
+
+      await _runCommand(tester, h.app.quickConnect());
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      expect(h.app.usesAnotherAccountsVpn, isFalse);
+      h.app.dispose();
+    });
+
+    testWidgets('is not replaced after a wake, nor resumed once it is gone', (
+      tester,
+    ) async {
+      final h = await _start();
+      await _runCommand(tester, h.app.quickConnect());
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      final location = h.app.tunnelLocationId;
+      expect(location, isNotNull);
+      h.wireGuard
+        ..prepares.clear()
+        ..connects.clear();
+      // This window stays open behind the desktop of the other account.
+      h.wireGuard.ownedByAnotherUser = true;
+      await _elapse(tester, const Duration(seconds: 17));
+      if (!PlatformFeatures.sharedVpnConfiguration) {
+        expect(h.app.tunnelLocationId, location);
+        h.app.dispose();
+        return;
+      }
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      expect(h.app.usesAnotherAccountsVpn, isTrue);
+      // Never the location of this account's own tunnel.
+      expect(h.app.tunnelLocationId, isNull);
+
+      await h.window.listener!(WindowsConnectivityEvent.systemResumed);
+      await _elapse(tester, _allReconnectDelays);
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      h.wireGuard
+        ..connected = false
+        ..protectionActive = false;
+      await _elapse(tester, _allReconnectDelays);
+      expect(h.app.vpnStatus, VpnStatus.disconnected);
+      expect(h.app.usesAnotherAccountsVpn, isFalse);
+      expect(h.wireGuard.prepares, isEmpty);
+      expect(h.wireGuard.reconnectCalls, 0);
+      expect(h.wireGuard.connects, isEmpty);
+      h.app.dispose();
+    });
+
+    testWidgets('that came up unseen ends the attempt that finds it', (
+      tester,
+    ) async {
+      final h = await _start(connected: true);
+      // A wake arms an attempt, and the other account connects before it.
+      await h.window.listener!(WindowsConnectivityEvent.systemResumed);
+      h.wireGuard.ownedByAnotherUser = true;
+      await _elapse(tester, _allReconnectDelays);
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      if (PlatformFeatures.sharedVpnConfiguration) {
+        expect(h.app.usesAnotherAccountsVpn, isTrue);
+        expect(h.app.errorMessage, isNull);
+        expect(h.wireGuard.prepares, isEmpty);
+        expect(h.wireGuard.reconnectCalls, 0);
+      }
+      h.app.dispose();
+    });
+
+    testWidgets('waiting behind its kill switch is replaced only on request', (
+      tester,
+    ) async {
+      final h = await _start(standby: true, ofAnotherAccount: true);
+      if (!PlatformFeatures.sharedVpnConfiguration) {
+        expect(h.app.runtimeOwnedByAnotherUser, isTrue);
+        h.app.dispose();
+        return;
+      }
+      await _elapse(tester, _allReconnectDelays);
+      expect(h.app.vpnStatus, VpnStatus.blocked);
+      expect(h.app.usesAnotherAccountsVpn, isTrue);
+      expect(h.wireGuard.prepares, isEmpty);
+      expect(h.wireGuard.reconnectCalls, 0);
+      expect(h.wireGuard.connects, isEmpty);
+      expect(h.app.canRetryConnection, isTrue);
+      expect(h.app.canDisconnectVpn, isTrue);
+
+      await _runCommand(tester, h.app.retryConnection());
+      expect(h.wireGuard.prepares, isNotEmpty);
+      expect(h.wireGuard.prepares, isNot(contains(true)));
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      expect(h.app.usesAnotherAccountsVpn, isFalse);
+      h.app.dispose();
+    });
+
+    testWidgets('survives the sign-out of this one', (tester) async {
+      for (final ofAnotherAccount in [true, false]) {
+        final h = await _start(
+          connected: true,
+          ofAnotherAccount: ofAnotherAccount,
+        );
+        await _runCommand(tester, h.app.signOut());
+        expect(h.app.profile, isNull);
+        if (PlatformFeatures.sharedVpnConfiguration && ofAnotherAccount) {
+          expect(h.wireGuard.disconnectCalls, 0);
+          expect(h.app.vpnStatus, VpnStatus.connected);
+          expect(h.app.usesAnotherAccountsVpn, isTrue);
+          expect(h.app.canDisconnectVpn, isTrue);
+          expect(h.app.errorMessage, isNull);
+          // Nobody here stopped it: its end is still told.
+          h.wireGuard
+            ..connected = false
+            ..protectionActive = false;
+          await _elapse(tester, _dropConfirmed);
+          expect(h.app.vpnStatus, VpnStatus.disconnected);
+          expect(h.app.errorMessage, contains('s’est interrompue'));
+        } else {
+          expect(h.wireGuard.disconnectCalls, 1);
+        }
+        h.app.dispose();
+      }
+    });
+
+    testWidgets('a Disconnect made from another account holds', (tester) async {
+      if (!PlatformFeatures.sharedVpnConfiguration) return;
+      for (final killSwitch in [true, false]) {
+        final h = await _start(connected: true, killSwitch: killSwitch);
+        h.wireGuard
+          ..connected = false
+          ..protectionActive = false
+          ..endedByAnotherAccount = true;
+        await _elapse(tester, _allReconnectDelays);
+        expect(h.app.vpnStatus, VpnStatus.disconnected);
+        expect(h.wireGuard.connected, isFalse);
+        expect(h.app.errorMessage, isNull);
+        // One attempt, which the runner refused.
+        expect(h.wireGuard.prepares, killSwitch ? [true] : isEmpty);
+        expect(h.wireGuard.connects, killSwitch ? isEmpty : [true]);
+        h.app.dispose();
+      }
+    });
   });
 
   group('the automaticResume argument', () {

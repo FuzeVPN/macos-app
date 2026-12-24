@@ -43,6 +43,10 @@ extension AccountSessionFlow on AppController {
         return;
       }
       profile = loaded;
+      // The session and the device were stored together, by a version that
+      // may have kept no owner.
+      _rememberDeviceOwner();
+      _pendingSignIn = null;
       _session.validationPending = false;
       _session.storageUnavailable = false;
       _session.verificationErrorMessage = null;
@@ -76,7 +80,7 @@ extension AccountSessionFlow on AppController {
             _localApiFailureMessage(error) ??
             (error.errorCode == 'api_resolution_unavailable' ||
                     error.errorCode == 'request_timeout'
-                ? 'Impossible de joindre le service de connexion. Vérifiez votre connexion Internet puis réessayez.'
+                ? AppController._serviceUnreachableMessage
                 : 'Le service de connexion est momentanément indisponible. Réessayez plus tard.');
         _traceSavedSessionVerification(
           'saved_session_verification_pending',
@@ -93,11 +97,13 @@ extension AccountSessionFlow on AppController {
           sessionEpoch == _session.epoch) {
         _session.validationPending = true;
         _session.verificationErrorMessage =
-            error is SocketException ||
+            error is HandshakeException && _api.clockLooksWrong
+            ? AppController._wrongClockMessage
+            : error is SocketException ||
                 error is HttpException ||
                 error is HandshakeException ||
                 error is TimeoutException
-            ? 'Impossible de joindre le service de connexion. Vérifiez votre connexion Internet puis réessayez.'
+            ? AppController._serviceUnreachableMessage
             : 'Le service de connexion est momentanément indisponible. Réessayez plus tard.';
         _traceSavedSessionVerification(
           'saved_session_verification_pending',
@@ -117,7 +123,13 @@ extension AccountSessionFlow on AppController {
     }
     // Keep the rejected credential's cleanup in the same exclusion window as
     // account expiry. A newer login must never be erased by an older deletion.
+    _suspendDiagnostics(purge: false);
+    _session.expired = true;
     _resetStealthAccount();
+    final reconnecting = _automaticReconnectIntent;
+    if (reconnecting != null && !_resumesWithoutAccount(reconnecting)) {
+      _cancelAutomaticReconnect();
+    }
     _session.isExpiring = true;
     try {
       await _sessions.clear();
@@ -181,15 +193,38 @@ extension AccountSessionFlow on AppController {
   void _cancelSavedSessionVerificationRetry() =>
       _session.cancelVerificationRetry();
 
+  /// macOS: the account is verified through the kill switch that blocks the
+  /// traffic (see [_savedSessionHeldByProtection]).
+  bool get _verifiesSavedSessionWhileBlocked =>
+      PlatformFeatures.apiUnderKillSwitch &&
+      vpnStatus == VpnStatus.blocked &&
+      savedSessionVerificationPending;
+
+  /// Whether the user can ask for the verification of the saved session now.
+  bool get canRetrySavedSessionVerification =>
+      savedSessionVerificationPending &&
+      !isVerifyingSavedSession &&
+      !_runtimeVerificationPending &&
+      !_savedSessionHeldByProtection &&
+      !isConnectionBusy;
+
+  /// The account is loaded, or a launch connection waits, without the list of
+  /// locations that a connection needs.
+  bool get _launchListMissing =>
+      !apiReachable &&
+      (_deferredStartupAutoConnect || (profile != null && locations.isEmpty));
+
   void _scheduleSavedSessionVerificationRetry() {
-    final delays = _deferredStartupAutoConnect
+    final endless = _verifiesSavedSessionWhileBlocked;
+    final delays = endless
+        ? AccountSession.blockedVerificationDelays
+        : _deferredStartupAutoConnect
         ? AppController._serviceStartupVerificationDelays
         : AccountSession.verificationDelays;
     if (_disposed ||
         _session.isSigningOut ||
         !isInitialized ||
-        (!savedSessionVerificationPending &&
-            !(_deferredStartupAutoConnect && !apiReachable)) ||
+        (!savedSessionVerificationPending && !_launchListMissing) ||
         _session.recoveryInProgress ||
         _runtimeVerificationPending ||
         isConnectionBusy ||
@@ -205,7 +240,7 @@ extension AccountSessionFlow on AppController {
         unawaited(() async {
           if (savedSessionVerificationPending) {
             await _recoverSavedSession(allowAutoConnect: false);
-          } else if (_deferredStartupAutoConnect && !apiReachable) {
+          } else if (_launchListMissing) {
             final saved = await _safe(_store.selectedLocation());
             if (!_disposed && epoch == _session.epoch) {
               await refreshLocations(saved);
@@ -216,7 +251,38 @@ extension AccountSessionFlow on AppController {
           _scheduleSavedSessionVerificationRetry();
         }());
       },
+      endless: endless,
     );
+  }
+
+  /// The account just loaded under the kill switch: the reconnection that
+  /// lacked it does not wait for its next slow attempt. A server change that
+  /// is still followed refuses every attempt: it connects when it ends, also
+  /// for a user who [signedIn] without the automatic reconnection.
+  void _reconnectWithLoadedAccount({bool signedIn = false}) {
+    final protocol = _automaticReconnectIntent ?? _retainedProtectionProtocol;
+    final followed = isLocationMigrationActive;
+    if (!PlatformFeatures.apiUnderKillSwitch ||
+        vpnStatus != VpnStatus.blocked ||
+        protocol == null ||
+        (!automaticReconnectEnabled && !(followed && signedIn)) ||
+        _userStoppedVpn ||
+        usesAnotherAccountsVpn ||
+        isConnectionBusy) {
+      return;
+    }
+    if (followed) {
+      _cancelAutomaticReconnect();
+      _migration
+        ..reconnectProtocol = protocol
+        ..restoration = TunnelRestoration.afterAnyFailure;
+      return;
+    }
+    _automaticReconnectIntent = protocol;
+    _automaticReconnectTimer?.cancel();
+    _automaticReconnectTimer = null;
+    _automaticReconnectAttempts = 0;
+    _scheduleAutomaticReconnect();
   }
 
   Future<void> _recoverSavedSession({bool allowAutoConnect = true}) async {
@@ -257,17 +323,19 @@ extension AccountSessionFlow on AppController {
       await refreshLocations(savedLocation);
       await refreshDevices();
       if (!_isCurrentSession(epoch, profile?.userId)) return;
-      if (allowAutoConnect) await _resumeStoredLocationMigration();
+      await _resumeStoredLocationMigration();
       // [allowAutoConnect] was decided before the requests above: an
       // explicit stop made meanwhile still wins over the launch connection.
       if (_isCurrentSession(epoch, profile?.userId) &&
           _canAutoConnectOnLaunch &&
           allowAutoConnect &&
           vpnStatus == VpnStatus.disconnected &&
-          !isLocationMigrationActive &&
           !isConnectionBusy) {
         _deferredStartupAutoConnect = true;
         await _resumeDeferredStartupAutoConnect();
+      }
+      if (_isCurrentSession(epoch, profile?.userId)) {
+        _reconnectWithLoadedAccount();
       }
     } catch (error) {
       _traceControllerFailure(
@@ -323,12 +391,7 @@ extension AccountSessionFlow on AppController {
     _notify();
     _browserAuthStage = 'browser_auth_listener';
     _traceControllerPhase('account', 'browser_auth_listener', 'begin');
-    final browserLanguage = language == AppLanguage.system
-        ? AppLanguageLocale.fromLocale(
-            WidgetsBinding.instance.platformDispatcher.locale,
-          )
-        : language;
-    _browserAuth.pageTexts = AppStrings.forLanguage(browserLanguage)
+    _browserAuth.pageTexts = AppStrings.forLanguage(language.resolved)
         .browserAuthPageTexts;
     final creating = _browserAuth.start();
     // Binding can finish after an explicit cancellation. Close that listener
@@ -406,6 +469,10 @@ extension AccountSessionFlow on AppController {
     Future<AuthSession> Function() authenticate, {
     bool browser = false,
   }) async {
+    if (signInKeepsVpn && _automaticReconnectInProgress) {
+      // An attempt to resume the tunnel needs no account and ends by itself.
+      await _safe<void>(_connectionCommand ?? Future<void>.value());
+    }
     if (_session.isSigningOut ||
         _session.isExpiring ||
         _disposed ||
@@ -424,18 +491,28 @@ extension AccountSessionFlow on AppController {
       return false;
     }
     // Preparing another account's identity stops its tunnel and releases its
-    // protection natively: a sign-in never starts while a tunnel, a retained
-    // protection or any VPN command exists.
+    // protection natively: a sign-in never starts while a VPN command exists,
+    // nor over a tunnel or a retained protection, except that of the account
+    // that signs in again (see [AppController.signInKeepsVpn]).
     if (_signInBlockedByVpn) {
       errorMessage = AppController._disconnectBeforeSignInMessage;
       _notify();
       return false;
     }
     _session.signInInProgress = true;
+    // After several refusals, still what the first one replaced.
+    final earlier = _signInRefusal;
+    final replaced = earlier != null && errorMessage == earlier.message
+        ? earlier.replaced
+        : errorMessage;
+    _signInRefusal = null;
     // Nothing queued for the session being replaced may start a command
     // while the identity changes (see [_runConnectionCommand]), nor after
     // it for the next account: no automatic reconnect, no reconnect after a
     // migration, no deferred launch connection.
+    final pausedReconnect = _automaticReconnectIntent;
+    final chosenLocation = _locationChosenWhileDown;
+    final failedChange = _failedLocationChange;
     _cancelAutomaticReconnect();
     _migration.reconnectProtocol = null;
     _cancelStartupAutoConnect();
@@ -460,14 +537,24 @@ extension AccountSessionFlow on AppController {
       if (!current()) return false;
       profileLoaded = true;
       signInStage = 'local_identity';
+      // Under a VPN that stays, only the account that enrolled this computer
+      // may sign in: for another one, the request below would replace the
+      // identity, and its native refusal ignores a block held by OpenVPN.
+      final owner = _session.expired ? await _enrolledDevice() : null;
+      if (!current()) return false;
+      bool blockedByVpn() =>
+          _signInBlockedByVpn ||
+          (requiresExplicitDisconnect &&
+              owner?.accountId != nextProfile.userId);
 
       // A local WireGuard identity belongs to one VPN account only. The
-      // native runner compares its protected account binding, removes any
-      // older identity, then creates a fresh pair when another account signs
-      // in. No key material enters Dart here. Authentication may have taken
-      // minutes: nothing may have started a tunnel or a command meanwhile,
-      // and no await separates this check from the native request.
-      if (_signInBlockedByVpn) {
+      // native runner compares its protected account binding, removes the
+      // identity of another account (macOS keeps it aside for its return),
+      // then creates a fresh pair. No key material enters Dart here.
+      // Authentication may have taken minutes: nothing may have started a
+      // tunnel or a command meanwhile, and no await separates this check
+      // from the native request.
+      if (blockedByVpn()) {
         errorMessage = AppController._disconnectBeforeSignInMessage;
         _notify();
         return false;
@@ -487,7 +574,7 @@ extension AccountSessionFlow on AppController {
       // native one, read again, never the one assumed before the request.
       await _observeNativeStateAfterIdentityChange();
       if (!current()) return false;
-      if (_signInBlockedByVpn) {
+      if (blockedByVpn()) {
         errorMessage ??= AppController._disconnectBeforeSignInMessage;
         _notify();
         return false;
@@ -504,6 +591,7 @@ extension AccountSessionFlow on AppController {
       }
       if (!current()) return false;
       profile = nextProfile;
+      _dismissEndedLocationChange();
       _pendingSignIn = null;
       _session.validationPending = false;
       _session.storageUnavailable = false;
@@ -511,6 +599,15 @@ extension AccountSessionFlow on AppController {
       _cancelSavedSessionVerificationRetry();
       _bindDiagnosticSession();
       signInStage = 'device_catalogue';
+      await _recallDevice(nextProfile.userId);
+      if (!current()) return false;
+      if (!apiReachable) {
+        // The launch could not read the list, and nothing connects without it.
+        final savedLocation = await _safe(_store.selectedLocation());
+        if (!current()) return false;
+        await refreshLocations(savedLocation);
+        if (!current()) return false;
+      }
       // A list the server returned forgets a binding it no longer contains
       // (see [refreshDevices]). A list that could not be read proves
       // nothing: the binding is kept, so this PC is never enrolled twice.
@@ -624,20 +721,41 @@ extension AccountSessionFlow on AppController {
         browser && !credentialsAccepted ? _browserAuthStage : signInStage,
         error,
       );
-      errorMessage = AppController._signInFailureMessage(
-        credentialsAccepted: credentialsAccepted,
-        profileLoaded: profileLoaded,
-        networkFailure:
-            error is SocketException ||
-            error is HttpException ||
-            error is HandshakeException ||
-            error is TimeoutException,
-      );
+      errorMessage = error is HandshakeException && _api.clockLooksWrong
+          ? AppController._wrongClockMessage
+          : AppController._signInFailureMessage(
+              credentialsAccepted: credentialsAccepted,
+              profileLoaded: profileLoaded,
+              networkFailure:
+                  error is SocketException ||
+                  error is HttpException ||
+                  error is HandshakeException ||
+                  error is TimeoutException,
+            );
       _notify();
       return false;
     } finally {
       _session.signInInProgress = false;
       _scheduleSavedSessionVerificationRetry();
+      final loaded = profile != null && current();
+      if (vpnStatus == VpnStatus.blocked &&
+          !_userStoppedVpn &&
+          (_accountSessionEnded || loaded)) {
+        // The attempts to leave the block go on, to the server chosen since:
+        // the native ones if the account did not come back, all of them with
+        // it, even after a first connection that fails.
+        _automaticReconnectIntent ??= pausedReconnect;
+        _locationChosenWhileDown ??= chosenLocation;
+        _failedLocationChange ??= failedChange;
+        if (loaded) {
+          _reconnectWithLoadedAccount(signedIn: true);
+        } else {
+          _scheduleAutomaticReconnect();
+        }
+      }
+      if (profile == null && current()) {
+        _signInRefusal = (message: errorMessage, replaced: replaced);
+      }
     }
   }
 
@@ -669,10 +787,22 @@ extension AccountSessionFlow on AppController {
       _session.storageUnavailable = false;
       _session.verificationErrorMessage = null;
       _cancelSavedSessionVerificationRetry();
+      final reconnecting = _automaticReconnectIntent;
+      final attempts = _automaticReconnectAttempts;
+      final chosenLocation = _locationChosenWhileDown;
       _cancelAutomaticReconnect();
       _migration.clear();
       currentDeviceId = null;
       profile = null;
+      _session.expired = true;
+      if (reconnecting != null && _resumesWithoutAccount(reconnecting)) {
+        // The native resume needs no account: its attempts go on, until a
+        // sign-in reaches the server chosen since.
+        _automaticReconnectIntent = reconnecting;
+        _locationChosenWhileDown = chosenLocation;
+        _automaticReconnectAttempts = attempts;
+        _scheduleAutomaticReconnect();
+      }
       devices = const [];
       // The old refresh can no longer clear its spinner after the epoch bump.
       isLoadingDevices = false;
@@ -718,6 +848,9 @@ extension AccountSessionFlow on AppController {
       return;
     }
     await _loadTunnelState(observationOnly: true);
-    if (!_disposed && expectedEpoch == _session.epoch) _notify();
+    if (_disposed || expectedEpoch != _session.epoch) return;
+    // The connection interrupted here came up: no attempt is left to make.
+    if (vpnStatus == VpnStatus.connected) _cancelAutomaticReconnect();
+    _notify();
   }
 }

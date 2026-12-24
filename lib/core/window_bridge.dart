@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'platform_features.dart';
@@ -86,15 +87,64 @@ class RuntimeReleaseBridge {
 
 /// Outcome of [WindowBridge.uninstallNetworkExtension] (macOS only).
 enum NetworkExtensionUninstallStatus {
-  /// On-demand was disabled, the VPN configuration removed and the system
-  /// extension deactivation requested.
+  /// The VPN configuration and the system extension are gone.
   uninstalled,
+
+  /// The same, but macOS finishes the removal of the extension when the Mac
+  /// restarts.
+  uninstalledAfterRestart,
 
   /// Not available on this system (Windows, or no native support).
   unsupported,
 
-  /// The native side reported an error; nothing is assumed removed.
+  /// The VPN configuration is gone, but macOS kept the extension (the user
+  /// may have refused the administrator's authorization).
+  extensionKept,
+
+  /// The VPN configuration could not be removed, or not for certain.
   failed,
+}
+
+/// The user's answer to macOS about the notifications of FuzeVPN.
+enum NotificationPermission { granted, denied, notDetermined }
+
+/// What the macOS runner says of the window and of the display options that
+/// Flutter does not read there. Anywhere else, and until the runner answers,
+/// the window counts as visible and no option is on.
+@immutable
+class WindowPresentation {
+  const WindowPresentation({
+    this.visible = true,
+    this.increaseContrast = false,
+    this.reduceMotion = false,
+  });
+
+  factory WindowPresentation._fromChannel(Object? value) {
+    final map = value is Map ? value : const {};
+    return WindowPresentation(
+      visible: map['visible'] != false,
+      increaseContrast: map['increaseContrast'] == true,
+      reduceMotion: map['reduceMotion'] == true,
+    );
+  }
+
+  /// False while nobody can see the window: hidden in the menu bar,
+  /// minimized or covered.
+  final bool visible;
+
+  /// "Increase contrast" and "Reduce motion" of the accessibility settings.
+  final bool increaseContrast;
+  final bool reduceMotion;
+
+  @override
+  bool operator ==(Object other) =>
+      other is WindowPresentation &&
+      other.visible == visible &&
+      other.increaseContrast == increaseContrast &&
+      other.reduceMotion == reduceMotion;
+
+  @override
+  int get hashCode => Object.hash(visible, increaseContrast, reduceMotion);
 }
 
 class WindowBridge {
@@ -154,6 +204,14 @@ class WindowBridge {
     await _channel.invokeMethod<void>('quit');
   }
 
+  /// macOS: hides the window at once and keeps the process until [quit], so
+  /// that it finishes the Disconnect in progress; the native side quits by
+  /// itself after a minute.
+  Future<void> quitAfterDisconnect() async {
+    if (!_supported || !PlatformFeatures.interfaceDrivesDisconnect) return;
+    await _channel.invokeMethod<void>('quit', {'finishingDisconnect': true});
+  }
+
   Future<bool> isLaunchAtStartupEnabled() async {
     if (!_supported) return false;
     return await _channel.invokeMethod<bool>('isLaunchAtStartupEnabled') ??
@@ -195,18 +253,71 @@ class WindowBridge {
     }
   }
 
-  // The channel has a single native-to-Dart handler: both subscriptions
-  // share it, and it is removed once neither is registered.
+  /// macOS: removes the last notification from Notification Center, once the
+  /// state it told is over.
+  Future<void> clearNotification() async {
+    if (!_supported || !PlatformFeatures.notificationCenter) return;
+    try {
+      await _channel.invokeMethod<void>('clearNotification');
+    } on PlatformException {
+      // Notifications are informative, as above.
+    } on MissingPluginException {
+      // Same.
+    }
+  }
+
+  /// macOS: whether the user allows notifications, without asking. Null when
+  /// it is not known, and on Windows, which has no such permission.
+  Future<NotificationPermission?> notificationPermission() async {
+    if (!_supported || !PlatformFeatures.notificationCenter) return null;
+    try {
+      return _notificationPermission(
+        await _channel.invokeMethod<String>('notificationAuthorization'),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// macOS: asks the user to allow notifications, and answers what was
+  /// decided. macOS asks once: after a refusal the runner opens the pane of
+  /// System Settings that can allow them.
+  Future<NotificationPermission?> requestNotificationPermission() async {
+    if (!_supported || !PlatformFeatures.notificationCenter) return null;
+    try {
+      return _notificationPermission(
+        await _channel.invokeMethod<String>('requestNotificationAuthorization'),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static NotificationPermission? _notificationPermission(String? value) =>
+      switch (value) {
+        'granted' => NotificationPermission.granted,
+        'denied' => NotificationPermission.denied,
+        'not_determined' => NotificationPermission.notDetermined,
+        _ => null,
+      };
+
+  // The channel has a single native-to-Dart handler: all subscriptions
+  // share it, and it is removed once none is registered.
   static Future<void> Function(WindowsConnectivityEvent event)?
   _connectivityHandler;
   static Future<void> Function()? _closeRequestHandler;
   static Future<void> Function()? _sessionEndingHandler;
+  static void Function()? _openSettingsHandler;
+  static bool _followsPresentation = false;
+  static final _presentation = ValueNotifier(const WindowPresentation());
 
   static void _syncNativeEventHandler() {
     _channel.setMethodCallHandler(
       _connectivityHandler == null &&
               _closeRequestHandler == null &&
-              _sessionEndingHandler == null
+              _sessionEndingHandler == null &&
+              _openSettingsHandler == null &&
+              !_followsPresentation
           ? null
           : _handleNativeEvent,
     );
@@ -239,6 +350,10 @@ class WindowBridge {
         } catch (_) {
           // The session ends anyway; the answer only ends the native wait.
         }
+      case 'openSettings':
+        _openSettingsHandler?.call();
+      case 'windowPresentation':
+        _present(call.arguments);
     }
   }
 
@@ -300,6 +415,69 @@ class WindowBridge {
     _syncNativeEventHandler();
   }
 
+  /// macOS: the error code of the network extension activation submitted at
+  /// launch, once macOS has answered it, or null. Asks for nothing itself.
+  Future<String?> networkExtensionError() async {
+    if (!_supported || !PlatformFeatures.networkExtension) return null;
+    try {
+      return await _channel.invokeMethod<String>('networkExtensionError');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// macOS: registers what the Settings item of the application menu opens.
+  /// The runner shows the window itself. Passing null removes the
+  /// registration.
+  void setOpenSettingsHandler(void Function()? handler) {
+    if (!_supported) return;
+    _openSettingsHandler = handler;
+    _syncNativeEventHandler();
+  }
+
+  /// macOS: names the items of the menu bar of the application. The keys of
+  /// [titles] are those of the runner (AppLifecycle.swift, MenuTitles).
+  Future<void> setMenuTitles(Map<String, String> titles) async {
+    if (!_supported || !PlatformFeatures.applicationMenu) return;
+    try {
+      await _channel.invokeMethod<void>('setMenuTitles', titles);
+    } on PlatformException {
+      // The menus keep their English titles.
+    } on MissingPluginException {
+      // Same.
+    }
+  }
+
+  /// How the window is presented, once [followPresentation] was called.
+  static ValueListenable<WindowPresentation> get presentation => _presentation;
+
+  static void _present(Object? value) {
+    if (!_followsPresentation) return;
+    _presentation.value = WindowPresentation._fromChannel(value);
+  }
+
+  /// macOS: keeps [presentation] up to date until [stopFollowingPresentation].
+  /// The runner reports the changes once it was asked for the current state.
+  Future<void> followPresentation() async {
+    if (!_supported || !PlatformFeatures.windowPresentation) return;
+    _followsPresentation = true;
+    _syncNativeEventHandler();
+    try {
+      _present(await _channel.invokeMethod<Object?>('windowPresentation'));
+    } on PlatformException {
+      // The window keeps counting as visible, without any display option.
+    } on MissingPluginException {
+      // Same.
+    }
+  }
+
+  void stopFollowingPresentation() {
+    if (!_followsPresentation) return;
+    _followsPresentation = false;
+    _presentation.value = const WindowPresentation();
+    _syncNativeEventHandler();
+  }
+
   /// macOS: disables on-demand, removes the FuzeVPN VPN configuration and
   /// asks the system to deactivate the network extension. The caller has
   /// already stopped the VPN explicitly; the extension then never restarts
@@ -310,12 +488,18 @@ class WindowBridge {
       return NetworkExtensionUninstallStatus.unsupported;
     }
     try {
-      await _channel.invokeMethod<void>('uninstallNetworkExtension');
-      return NetworkExtensionUninstallStatus.uninstalled;
+      final outcome = await _channel.invokeMethod<String>(
+        'uninstallNetworkExtension',
+      );
+      return outcome == 'restart_required'
+          ? NetworkExtensionUninstallStatus.uninstalledAfterRestart
+          : NetworkExtensionUninstallStatus.uninstalled;
     } on MissingPluginException {
       return NetworkExtensionUninstallStatus.unsupported;
-    } on PlatformException {
-      return NetworkExtensionUninstallStatus.failed;
+    } on PlatformException catch (error) {
+      return error.code == 'extension_uninstall_failed'
+          ? NetworkExtensionUninstallStatus.extensionKept
+          : NetworkExtensionUninstallStatus.failed;
     }
   }
 }

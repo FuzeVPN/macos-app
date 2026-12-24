@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -28,6 +29,13 @@ var (
 	errConnectionLimit    = errors.New("entry connection limit")
 	errEntryClosed        = errors.New("entry closed")
 	errEntryRepathed      = errors.New("entry path changed")
+)
+
+// Both waits end below the 5 s between two handshake attempts of WireGuard,
+// so that a second connection fits in the 8 s a tunnel start waits.
+const (
+	entryConnectTimeout = 4 * time.Second
+	entryAnswerTimeout  = 4 * time.Second // for the first bytes of the entry
 )
 
 type stealthDialer struct {
@@ -76,6 +84,9 @@ type stealthTarget struct {
 	path atomic.Pointer[entryPath]
 	// pin applies the interface to one socket: pinSocket, or a test double.
 	pin func(index uint32, network string, c syscall.RawConn) error
+	// connect opens a TCP connection: net.Dialer, or a test double.
+	connect func(dialer *net.Dialer, ctx context.Context, network, address string) (net.Conn, error)
+	answer  time.Duration // entryAnswerTimeout, or less in a test
 
 	mu     sync.Mutex
 	closed bool
@@ -84,9 +95,19 @@ type stealthTarget struct {
 }
 
 // entryPath is one interface choice of the extension: 0 leaves the socket
-// unpinned (the provider's own sockets never enter its tunnel). A dial
+// unpinned (macOS is expected to keep it out of the tunnel). A dial
 // compares pointers to learn whether the path changed while it connected.
-type entryPath struct{ index uint32 }
+// left ends when the path is replaced or the target closed.
+type entryPath struct {
+	index uint32
+	left  context.Context
+	leave context.CancelFunc
+}
+
+func newEntryPath(index uint32) *entryPath {
+	left, leave := context.WithCancel(context.Background())
+	return &entryPath{index: index, left: left, leave: leave}
+}
 
 func newStealthTarget(remote netip.AddrPort, max int, boundIf uint32) (*stealthTarget, error) {
 	if !validStealthIP(remote.Addr()) || remote.Port() == 0 || max < 1 || max > 3 {
@@ -97,8 +118,8 @@ func newStealthTarget(remote netip.AddrPort, max int, boundIf uint32) (*stealthT
 
 func newTarget(remote netip.AddrPort, max int, boundIf uint32) *stealthTarget {
 	target := &stealthTarget{remote: remote, slots: make(chan struct{}, max), pin: pinSocket,
-		conns: make(map[uint64]func() error)}
-	target.path.Store(&entryPath{index: boundIf})
+		connect: (*net.Dialer).DialContext, answer: entryAnswerTimeout, conns: make(map[uint64]func() error)}
+	target.path.Store(newEntryPath(boundIf))
 	return target
 }
 
@@ -108,8 +129,7 @@ func pinSocket(index uint32, network string, c syscall.RawConn) error {
 }
 
 // bind pins the entry socket to the physical interface of its path, chosen
-// by the extension. Without one (index 0) the provider's own sockets
-// already stay outside its tunnel.
+// by the extension. Without one (index 0) there is nothing to pin it to.
 func (t *stealthTarget) bind(path *entryPath, network string, c syscall.RawConn) error {
 	if path.index == 0 {
 		return nil
@@ -121,6 +141,39 @@ func (t *stealthTarget) bind(path *entryPath, network string, c syscall.RawConn)
 		return err
 	}
 	return nil
+}
+
+// reachable reports whether the interface can carry the first connections to
+// an IPv6 entry. On a network without IPv6 every dial would fail inside the
+// relay, and the start would wait 8 s for a handshake that cannot come. No
+// packet is sent: connecting a UDP socket only looks for its route, which a
+// local prefix without a router (a home hub) does not give. An IPv4 entry is
+// not judged, as the address can come from DHCP a moment later, nor is an
+// unknown interface.
+func (t *stealthTarget) reachable() bool {
+	path := t.path.Load()
+	if path.index == 0 || !t.remote.Addr().Is6() {
+		return true
+	}
+	if link, err := net.InterfaceByIndex(int(path.index)); err == nil {
+		if addresses, err := link.Addrs(); err == nil && !slices.ContainsFunc(addresses, carriesIPv6) {
+			return false
+		}
+	}
+	dialer := net.Dialer{Control: func(network, _ string, c syscall.RawConn) error { return t.bind(path, network, c) }}
+	conn, err := dialer.Dial("udp6", t.remote.String())
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+// carriesIPv6 reports whether an address of an interface can be the source of
+// a connection to an IPv6 server: a link-local one cannot.
+func carriesIPv6(address net.Addr) bool {
+	prefix, ok := address.(*net.IPNet)
+	return ok && prefix.IP.To4() == nil && prefix.IP.IsGlobalUnicast()
 }
 
 func (t *stealthTarget) dial(ctx context.Context, dest xnet.Destination) (net.Conn, error) {
@@ -140,26 +193,40 @@ func (t *stealthTarget) dial(ctx context.Context, dest xnet.Destination) (net.Co
 	if t.remote.Addr().Is6() {
 		network = "tcp6"
 	}
-	// One reading of the path per dial: the socket is pinned to it, and
-	// track refuses the connection if the path changed in the meantime.
+	// One reading of the path per dial: the socket is pinned to it, the dial
+	// ends with it, and track refuses the connection if the path changed in
+	// the meantime.
 	path := t.path.Load()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(path.left, cancel)
+	defer stop()
 	dialer := net.Dialer{
 		Control:         func(network, _ string, c syscall.RawConn) error { return t.bind(path, network, c) },
-		Timeout:         4 * time.Second,
+		Timeout:         entryConnectTimeout,
 		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 45 * time.Second, Interval: 45 * time.Second},
 	}
-	conn, err := dialer.DialContext(ctx, network, t.remote.String())
+	conn, err := t.connect(&dialer, ctx, network, t.remote.String())
 	if err != nil {
 		<-t.slots
+		if path.left.Err() != nil {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			return nil, t.leftLocked()
+		}
 		return nil, err
 	}
 	closeOnce, err := t.track(conn, path)
 	if err != nil {
 		return nil, err
 	}
+	// The entry, or a device in front of it, can accept a connection and stay
+	// silent. Nothing in Xray bounds the REALITY handshake, and the session
+	// would wait for this connection only. Read lifts the limit.
+	_ = conn.SetReadDeadline(time.Now().Add(t.answer))
 	// Xray can abandon a failed REALITY handshake without closing it.
 	// Count pending and open sockets until Close, including a GC close.
-	bounded := &stealthConn{conn, closeOnce}
+	bounded := &stealthConn{Conn: conn, closeOnce: closeOnce}
 	runtime.AddCleanup(bounded, func(release func() error) { _ = release() }, closeOnce)
 	return bounded, nil
 }
@@ -175,10 +242,7 @@ func (t *stealthTarget) track(conn net.Conn, path *entryPath) (func() error, err
 	if t.closed || t.path.Load() != path {
 		conn.Close()
 		<-t.slots
-		if t.closed {
-			return nil, errEntryClosed
-		}
-		return nil, errEntryRepathed
+		return nil, t.leftLocked()
 	}
 	id := t.nextID
 	t.nextID++
@@ -194,6 +258,14 @@ func (t *stealthTarget) track(conn net.Conn, path *entryPath) (func() error, err
 	return closeOnce, nil
 }
 
+// leftLocked tells why a dial ended with its path.
+func (t *stealthTarget) leftLocked() error {
+	if t.closed {
+		return errEntryClosed
+	}
+	return errEntryRepathed
+}
+
 // closersLocked returns the closers of the open connections.
 func (t *stealthTarget) closersLocked() []func() error {
 	closers := make([]func() error, 0, len(t.conns))
@@ -203,11 +275,13 @@ func (t *stealthTarget) closersLocked() []func() error {
 	return closers
 }
 
-// close refuses later connections and closes every open one, pooled XHTTP
-// connections included. Call it after the relay's sessions are cancelled.
+// close refuses later connections, ends the dials in progress and closes
+// every open connection, pooled XHTTP ones included. Call it after the relay's
+// sessions are cancelled.
 func (t *stealthTarget) close() {
 	t.mu.Lock()
 	t.closed = true
+	t.path.Load().leave()
 	closers := t.closersLocked()
 	t.mu.Unlock()
 	for _, closer := range closers {
@@ -222,15 +296,16 @@ func (t *stealthTarget) close() {
 // next WireGuard datagram opens another. The XHTTP (HTTP/2) transport drops
 // the dead connection and redials through this target on its next request;
 // a refused dial fails that request, which marks its XMUX client closed so
-// that the pool replaces it. A dial in progress is refused when it
-// completes. The target stays open; a closed target is left as it is.
+// that the pool replaces it. A dial in progress ends at once: the session
+// waits for it before it dials over the new path. The target stays open; a
+// closed target is left as it is.
 func (t *stealthTarget) repath(index uint32) {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
 		return
 	}
-	t.path.Store(&entryPath{index: index})
+	t.path.Swap(newEntryPath(index)).leave()
 	closers := t.closersLocked()
 	t.mu.Unlock()
 	for _, closer := range closers {
@@ -247,6 +322,7 @@ func (t *stealthTarget) openConnections() int {
 type stealthConn struct {
 	net.Conn
 	closeOnce func() error
+	answered  atomic.Bool
 }
 
 func (c *stealthConn) Close() error { return c.closeOnce() }
@@ -255,6 +331,9 @@ func (c *stealthConn) Close() error { return c.closeOnce() }
 // still serving a blocking operation, even if it is the last one.
 func (c *stealthConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
+	if n > 0 && c.answered.CompareAndSwap(false, true) {
+		_ = c.Conn.SetReadDeadline(time.Time{}) // set by dial
+	}
 	runtime.KeepAlive(c)
 	return n, err
 }

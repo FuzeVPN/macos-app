@@ -43,12 +43,12 @@ shasum -a 256 -c SHA256SUMS
 ```
 
 Open the DMG and drag **FuzeVPN** into **Applications**. The network extension
-can only be activated from the Applications folder. On the first connection,
-macOS asks you to allow the extension: open **System Settings → General →
-Login Items & Extensions → Network Extensions** (on macOS 13 and 14: **System
-Settings → Privacy & Security**), allow FuzeVPN, then accept the VPN
-configuration prompt. Release DMGs are signed with a Developer ID, notarized
-by Apple and stapled.
+can only be activated from the Applications folder. The first time FuzeVPN
+opens, macOS asks you to allow the extension: open **System Settings → General
+→ Login Items & Extensions → Network Extensions** (on macOS 13 and 14: **System
+Settings → Privacy & Security**) and allow FuzeVPN. On the first connection,
+accept the VPN configuration prompt. Release DMGs are signed with a Developer
+ID, notarized by Apple and stapled.
 
 To remove FuzeVPN, disconnect, choose **Uninstall network extension** in the
 **macOS** section of the settings, quit and then delete the application; see
@@ -71,9 +71,10 @@ See [supported releases](SECURITY.md#supported-versions).
 
 ## Development
 
-Flutter 3.47.9, Dart 3.13.7, Go 1.27.4 and Xcode 16.4 (16.0 or later locally)
-are the pinned toolchains, on macOS 14 or later. The bootstrap downloads the
-pinned public dependencies into `.toolchain/` and verifies them:
+Flutter 3.47.9, Dart 3.13.7, Go 1.27.5 and Xcode 16.4 (16.0 or later locally)
+are the pinned toolchains. Xcode 16.0 needs macOS 14.5 or later, Xcode 16.4
+macOS 15.3 or later. The bootstrap downloads the pinned public dependencies
+into `.toolchain/` and verifies them:
 
 ```sh
 tools/bootstrap-macos.sh
@@ -82,11 +83,13 @@ tools/build-macos.sh --unsigned
 ```
 
 An unsigned (ad hoc) build compiles and starts, but it carries none of the
-restricted entitlements, so macOS refuses to activate its network extension
-and no tunnel can start. Tunnels need a build signed with a Developer ID or a
-development certificate whose provisioning profiles hold the Network
-Extension and System Extension entitlements. See [development](docs/development.md) and
-[signed releases](docs/releasing.md).
+restricted entitlements: macOS refuses to activate its network extension, so no
+tunnel can start, and gives it no Keychain access, so it can keep neither the
+session of an account, nor the settings, nor the VPN keys. Signing in and
+tunnels need a build signed with a development certificate
+(`FUZE_SIGNING = development`) or a Developer ID, whose provisioning profiles
+hold the Network Extension and System Extension entitlements. See
+[development](docs/development.md) and [signed releases](docs/releasing.md).
 
 ## Documentation
 

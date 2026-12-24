@@ -54,16 +54,23 @@ codesign --verify --deep --strict -vv /Applications/FuzeVPN.app
 ## Installation and first connection
 
 1. Open the DMG and drag FuzeVPN into Applications. The network extension can
-   only be activated when the application runs from `/Applications`;
-   otherwise the application asks to be moved there
-   (`application_location_required`).
-2. On the first connection, the application submits the activation of its
-   network extension. macOS asks for approval: allow FuzeVPN in **System
-   Settings → General → Login Items & Extensions → Network Extensions**
-   (macOS 13 and 14: **System Settings → Privacy & Security**). Until then
-   connections fail with `extension_approval_required`.
-3. macOS then asks to add the FuzeVPN VPN configuration. Refusing it gives
-   `vpn_permission_denied`.
+   only be activated when the application runs from `/Applications`. If
+   FuzeVPN was opened from the DMG or another folder, it says so at launch
+   (`application_location_required`): quit it, copy it to Applications, then
+   open that copy. Quit first: while the other copy runs, opening the new one
+   only brings the old one back.
+2. At every launch, the application submits the activation of its network
+   extension, except after its removal in the settings, until the next
+   **Connect**. The first time, macOS asks for approval: allow FuzeVPN in
+   **System Settings → General → Login Items & Extensions → Network
+   Extensions** (macOS 13 and 14: **System Settings → Privacy & Security**).
+   Until then connections fail with `extension_approval_required`. If macOS
+   can only finish the installation at the next restart, they fail with
+   `extension_restart_required` until then. On a managed Mac whose policy
+   forbids the extension, they fail with `extension_blocked_by_policy`: only
+   the administrator of the Mac can allow it.
+3. On the first connection, macOS asks to add the FuzeVPN VPN configuration.
+   Refusing it gives `vpn_permission_denied`.
 
 The extension runs as root in its own sandbox and stays active when the
 application quits: a connection, and the kill switch, outlive the interface.
@@ -78,11 +85,14 @@ The application can open at login (**Settings**, launch at login through
 ## Updates
 
 There is no in-app updater yet: the update panel is hidden, no update request
-is made, and the application points to the releases page. To update:
+is made, and the application points to the releases page and says to disconnect
+and quit first. To update:
 
-1. Disconnect. Otherwise the extension is replaced under a running session:
-   with the kill switch on, the network stays blocked until the new extension
-   runs, or, with split tunnelling, traffic uses the normal network meanwhile.
+1. Disconnect. Otherwise the extension is replaced under a running session.
+   Until the new one runs, with the kill switch on, traffic uses the normal
+   network with split tunnelling, and is expected to stay blocked without it
+   (not measured yet, see the
+   [port status](porting-status.md#interval-without-an-extension)).
 2. Quit FuzeVPN, then replace `/Applications/FuzeVPN.app` with the new
    version from the verified DMG.
 3. Open FuzeVPN. It activates the new extension, which replaces the previous
@@ -99,11 +109,14 @@ is never used by the macOS client.
 
 ## Removal
 
-See [removing FuzeVPN](network-protection.md#removing-fuzevpn): disconnect, use
-**Uninstall network extension** in the **macOS** section of the settings, quit
-and move the application to the Trash. Keychain items and the application
-container (`~/Library/Containers/com.fuzevpn.mac`) are not removed with the
-application; sign out first to remove account data.
+See [removing FuzeVPN](network-protection.md#removing-fuzevpn): disconnect,
+use **Uninstall network extension** in the **macOS** section of the settings
+(or in the sign-in window), choose **Sign out and forget this device**, quit
+and move the application to the Trash. Keychain items and the container of the
+application (`~/Library/Containers/com.fuzevpn.mac`) stay after it:
+**Sign out of account** only deletes the session, and keeps the WireGuard,
+AmneziaWG and OpenVPN keys. **Sign out and forget this device** erases those of
+the account signed in: repeat it for each account used on this Mac.
 
 ## Version numbers
 

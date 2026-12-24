@@ -9,10 +9,12 @@ import 'package:fuzevpn_macos/core/diagnostics_controller.dart';
 import 'package:fuzevpn_macos/core/diagnostics_models.dart';
 import 'package:fuzevpn_macos/core/diagnostics_store.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/main.dart';
 
 import 'support/audit_fixtures.dart' as fixtures;
+import 'support/desktop_platforms.dart';
 
 const _consentLabel =
     'Envoyer automatiquement les rapports d’erreurs importants';
@@ -684,6 +686,28 @@ void main() {
     });
   }
 
+  testWidgets('macOS names the network interface of the VPN, not a driver', (
+    tester,
+  ) async {
+    withHostPlatform(HostPlatform.macos);
+    final app = _UiController(_Diagnostics())
+      ..diagnosticResults = {
+        'checks': [
+          {'id': 'driver_availability', 'result': 'failed'},
+        ],
+      };
+    await _mount(tester, app);
+    expect(find.text('Interface réseau du VPN'), findsOneWidget);
+    expect(
+      find.text(
+        'Déconnectez puis reconnectez manuellement le VPN, puis relancez le diagnostic. Si le problème persiste, contactez l’assistance.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('ilote'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('failed and unknown checks explain suitable next actions', (
     tester,
   ) async {
@@ -818,6 +842,18 @@ void main() {
           'tunnel_connection': null,
           'connectivity': requested ? 'Trafic bloqué par le kill switch' : null,
         });
+        // macOS holds nothing without a session, unless the native state
+        // says so (test/macos_external_stop_test.dart).
+        withHostPlatform(HostPlatform.macos);
+        expect(
+          {for (final check in app.diagnosticChecks) check.id: check.note},
+          {
+            'service_availability': null,
+            'kill_switch': requested ? null : 'Désactivé',
+            'tunnel_connection': 'Aucun tunnel VPN n’est actif.',
+            'connectivity': null,
+          },
+        );
         await tester.pumpWidget(const SizedBox.shrink());
       },
     );

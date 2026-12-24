@@ -9,13 +9,14 @@ import 'package:tray_manager/tray_manager.dart' as tray;
 import '../app_controller.dart';
 import '../l10n/app_localizations.dart';
 import 'models.dart';
-import 'native_tunnel_errors.dart' show connectionCancelledBlockedMessage;
+import 'native_tunnel_errors.dart'
+    show connectionCancelledBlockedMessage, otherAccountSessionMessage;
 import 'platform_features.dart';
 import 'vpn_notification_policy.dart';
 import 'window_bridge.dart';
 
 /// What the menu's connection item does, as decided when that menu was built.
-enum _ConnectionItemIntent { connect, stop, retryVerification }
+enum _ConnectionItemIntent { connect, stop, retryVerification, verifyAccount }
 
 class TrayController with tray.TrayListener, WidgetsBindingObserver {
   TrayController(
@@ -39,6 +40,8 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
   bool _intentionalStop = false;
   // Whether the controller had an account profile at its last notification.
   bool _hadProfile = false;
+  // The end of the account session under a running VPN was notified.
+  bool _expiredSessionNotified = false;
   // The badge the plugin last accepted; null to send it again.
   TrayIconBadge? _appliedBadge;
   // The intent of the connection item in the menu Windows currently holds.
@@ -172,6 +175,23 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
     }
   }
 
+  /// The VPN outlives the account session, and the window may be closed.
+  void _notifyForExpiredSession() {
+    if (_controller.profile != null) _expiredSessionNotified = false;
+    if (_expiredSessionNotified || !_controller.accountSessionExpired) return;
+    _expiredSessionNotified = true;
+    if (!_controller.windowsNotificationsEnabled) return;
+    final strings = AppStrings.forLanguage(_controller.language.resolved);
+    unawaited(
+      _window.showNotification(
+        title: strings.text('Session expirée'),
+        message: strings.text(
+          'Votre session a expiré. Connectez-vous de nouveau.',
+        ),
+      ),
+    );
+  }
+
   void _notifyForImportantStatusChange() {
     final previous = _previousStatus;
     final current = _controller.vpnStatus;
@@ -219,8 +239,16 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
       return;
     }
     _startupAttempt = null;
-    if (!_isReady) return;
+    if (vpnNotificationIsOver(
+      previous: previous,
+      current: current,
+      intentional: intentional,
+    )) {
+      unawaited(_window.clearNotification());
+    }
+    if (PlatformFeatures.notificationsNeedTrayIcon && !_isReady) return;
     if (_controller.runtimeVerificationPending) return;
+    _notifyForExpiredSession();
     final event = vpnNotificationEventFor(
       previous: needsAttention && !intentional
           ? startupAttempt ?? previous
@@ -232,19 +260,26 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
       cancelled: _controller.connectCancelledWhileBlocked,
     );
     if (event == null) return;
-    final language = _controller.language == AppLanguage.system
-        ? AppLanguageLocale.fromLocale(
-            WidgetsBinding.instance.platformDispatcher.locale,
-          )
-        : _controller.language;
-    final strings = AppStrings.forLanguage(language);
+    // Each quick attempt that failed was notified already.
+    if (_controller.isSlowReconnectAttempt &&
+        (event == VpnNotificationEvent.failedWhileBlocked ||
+            event == VpnNotificationEvent.importantError)) {
+      return;
+    }
+    final strings = AppStrings.forLanguage(_controller.language.resolved);
     if (event == VpnNotificationEvent.connected) {
       final location = _controller.tunnelLocation?.displayName;
       unawaited(
         _window.showNotification(
           title: strings.text('VPN connecté'),
-          message: location == null
-              ? strings.text('Votre connexion VPN est maintenant protégée.')
+          message: _controller.usesAnotherAccountsVpn
+              ? strings.text(otherAccountSessionMessage)
+              : location == null
+              ? strings.text(
+                  _controller.tunnelCoversListOnly
+                      ? 'Seules les adresses de votre liste passent par le VPN.'
+                      : 'Votre connexion VPN est maintenant protégée.',
+                )
               : strings
                     .text('Connexion établie sur {location}.')
                     .replaceAll('{location}', location),
@@ -350,28 +385,36 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
         ? _ConnectionItemIntent.retryVerification
         : stops
         ? _ConnectionItemIntent.stop
+        // As in the window: nothing connects before the saved account is
+        // verified, unless an activation is stored on this computer.
+        : _controller.isInitialized &&
+              _controller.savedSessionVerificationPending &&
+              !_controller.canResumeOffline
+        ? _ConnectionItemIntent.verifyAccount
         : _ConnectionItemIntent.connect;
     // The unknown state keeps its passive retry and adds the explicit stop.
+    // So does a VPN that macOS or the automatic reconnection may start by
+    // itself while none runs.
     final offersForcedStop =
-        verificationPending && _controller.canDisconnectVpn;
+        (verificationPending ||
+            (_controller.isInitialized &&
+                (_controller.restartsOnDemand ||
+                    _controller.reconnectsByItself) &&
+                !stops)) &&
+        _controller.canDisconnectVpn;
     final isBusy = _controller.isConnectionBusy;
     final canQuickConnect =
         _controller.profile != null || _controller.canResumeOffline;
-    final trayLanguage = _controller.language == AppLanguage.system
-        ? AppLanguageLocale.fromLocale(
-            WidgetsBinding.instance.platformDispatcher.locale,
-          )
-        : _controller.language;
-    final strings = AppStrings.forLanguage(trayLanguage);
-    // The startup resume runs before the controller is initialized: its
-    // live state is shown, as in the window.
+    final strings = AppStrings.forLanguage(_controller.language.resolved);
     final status = verificationPending
         ? strings.text('État VPN inconnu')
-        : !(_controller.isInitialized ||
-              _controller.isConnectionCommandRunning ||
-              _controller.isStoppingVpn)
+        : !_controller.showsLiveState
         ? strings.text('VPN : vérification en cours')
         : switch (_controller.vpnStatus) {
+            VpnStatus.connected when _controller.usesAnotherAccountsVpn =>
+              strings.text('VPN connecté'),
+            VpnStatus.connected when _controller.tunnelCoversListOnly =>
+              strings.text('VPN : protection partielle'),
             VpnStatus.connected => strings.text('VPN : protégé'),
             VpnStatus.preparing => strings.text('VPN : préparation'),
             VpnStatus.connecting => strings.text('VPN : connexion en cours'),
@@ -390,10 +433,8 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
     final badge = trayIconBadgeFor(
       status: _controller.vpnStatus,
       verificationPending: verificationPending,
-      initialized:
-          _controller.isInitialized ||
-          _controller.isConnectionCommandRunning ||
-          _controller.isStoppingVpn,
+      initialized: _controller.showsLiveState,
+      ofAnotherAccount: _controller.usesAnotherAccountsVpn,
     );
     if (badge != _appliedBadge) {
       try {
@@ -419,9 +460,8 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
           tray.MenuItem(
             key: 'connection',
             label: switch (intent) {
-              _ConnectionItemIntent.retryVerification => strings.text(
-                'Réessayer',
-              ),
+              _ConnectionItemIntent.retryVerification ||
+              _ConnectionItemIntent.verifyAccount => strings.text('Réessayer'),
               _ConnectionItemIntent.stop => strings.text('Déconnecter'),
               _ConnectionItemIntent.connect =>
                 canQuickConnect
@@ -431,9 +471,13 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
             disabled:
                 (isBusy && !canCancel) ||
                 _controller.runtimeOwnedByAnotherUser ||
-                // The controller ignores Connect during a sign-in.
+                // The controller ignores Connect during a sign-in. At launch
+                // it still reads the account, and connects by itself if the
+                // user chose so.
                 (intent == _ConnectionItemIntent.connect &&
-                    _controller.isSigningIn),
+                    (_controller.isSigningIn || !_controller.isInitialized)) ||
+                (intent == _ConnectionItemIntent.verifyAccount &&
+                    _controller.isVerifyingSavedSession),
           ),
           if (offersForcedStop)
             tray.MenuItem(
@@ -532,10 +576,16 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
       case _ConnectionItemIntent.retryVerification:
         // Passive, and a no-op once the state is known again.
         await _controller.retryRuntimeVerification();
+      case _ConnectionItemIntent.verifyAccount:
+        await _controller.retrySavedSessionVerification();
       case _ConnectionItemIntent.connect:
         // Meanwhile a tunnel came up or a protection was retained: an item
-        // that offered to connect never disconnects.
-        if (_controller.requiresExplicitDisconnect) return;
+        // that offered to connect never disconnects. Before the end of the
+        // launch, a connection would only cancel the one that follows it.
+        if (_controller.requiresExplicitDisconnect ||
+            !_controller.isInitialized) {
+          return;
+        }
         await _controller.quickConnect();
     }
   }

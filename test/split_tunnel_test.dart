@@ -106,6 +106,102 @@ void main() {
       expect(_domain('xn--bcher-kva.example').displayName, 'bücher.example');
     });
 
+    // As every browser reads them: what is pasted with an invisible
+    // character or a decomposed accent names the real site, or is refused.
+    test('retirent ou refusent les caractères invisibles collés', () {
+      for (final (name, text) in [
+        ('zero width space', 'example.com\u200b'),
+        ('zero width space, in an address', 'https://example.com\u200b/page'),
+        ('zero width space, at the start', '\u200bexample.com'),
+        ('soft hyphen', 'exam\u00adple.com'),
+        ('word joiner', 'example\u2060.com'),
+        ('byte order mark', 'exam\ufeffple.com'),
+        ('no-break space', '\u00a0example.com\u00a0'),
+        ('fullwidth letters', 'ｅｘａｍｐｌｅ．ｃｏｍ'),
+      ]) {
+        expect(_domain(text).name, 'example.com', reason: name);
+      }
+      for (final (name, text) in [
+        ('no-break space', 'exam\u00a0ple.com'),
+        ('zero width joiner', 'exam\u200dple.com'),
+        ('lone accent', '\u0301.com'),
+        ('address', '192.0.2.1\u200b'),
+      ]) {
+        final settings = SplitTunnelSettings.disabled;
+        String? error;
+        expect(
+          settings.withAddedEntry(text, error: (value) => error = value),
+          isNull,
+          reason: name,
+        );
+        expect(error, SplitTunnelDomain.invalidError, reason: name);
+      }
+      // Removed or refused, according to the Unicode version of the system.
+      for (final text in ['example.com\u200e', '\u202dexample.com']) {
+        expect(
+          SplitTunnelDomain.tryParse(text)?.name,
+          anyOf(isNull, 'example.com'),
+        );
+      }
+    });
+
+    test('ne distinguent pas deux écritures du même nom', () {
+      expect(_domain('cafe\u0301.example').name, 'xn--caf-dma.example');
+      final settings = SplitTunnelSettings.disabled.withAddedEntry(
+        'café.example',
+        error: fail,
+      )!;
+      String? error;
+      expect(
+        settings.withAddedEntry(
+          'cafe\u0301.example',
+          error: (value) => error = value,
+        ),
+        isNull,
+      );
+      expect(error, SplitTunnelDomain.duplicateError);
+      // ß is a letter of its own (nontransitional processing).
+      expect(_domain('faß.de').name, 'xn--fa-hia.de');
+      expect(_domain('XN--FA-HIA.de').displayName, 'faß.de');
+      // Names whose combining marks are letters of the language stay valid.
+      expect(_domain('हिन्दी.भारत').displayName, 'हिन्दी.भारत');
+      expect(_domain('ไทย.ไทย').displayName, 'ไทย.ไทย');
+    });
+
+    test('refusent un nom xn-- qui ne désigne aucun nom valide', () {
+      for (final text in [
+        'xn--0.pt',
+        'xn--a.pt',
+        'example.xn--com-7m0a',
+        'xn--cafe-yvc.example',
+        'xn--example-oka.com',
+      ]) {
+        expect(
+          _domainError(text),
+          SplitTunnelDomain.invalidError,
+          reason: text,
+        );
+      }
+    });
+
+    test('gardent, sous sa forme ASCII, un nom faux déjà enregistré', () {
+      const record =
+          '{"v":2,"enabled":true,"mode":"include","exclude":[],"include":[],'
+          '"lan":false,"excludeDomains":[],'
+          '"includeDomains":["example.xn--com-7m0a","xn--caf-dma.fr"]}';
+      final restored = SplitTunnelSettings.tryParse(record)!;
+      expect(
+        [for (final domain in restored.includedDomains) domain.displayName],
+        ['example.xn--com-7m0a', 'café.fr'],
+      );
+      expect(restored.toStorageValue(), record);
+      // The real name is no duplicate of it.
+      expect(
+        restored.withAddedEntry('example.com', error: fail)!.includedDomains,
+        hasLength(3),
+      );
+    });
+
     test('refusent les saisies invalides et les noms réservés', () {
       for (final text in [
         '',

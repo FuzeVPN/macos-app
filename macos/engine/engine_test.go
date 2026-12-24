@@ -5,11 +5,13 @@ package main
 import (
 	"context"
 	"encoding/json/v2"
+	"maps"
 	"math"
 	"net/netip"
 	"os"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -38,7 +40,7 @@ func TestTunnelLifecycleAndHandles(t *testing.T) {
 	logs := recordLogs(t)
 
 	profile := []byte(awgFixture)
-	first := tunnelStart(kindAmneziaWG, 7, profile)
+	first := tunnelStart(kindAmneziaWG, 7, profile, 0)
 	if first < 0 {
 		t.Fatalf("start failed: %d", first)
 	}
@@ -46,7 +48,7 @@ func TestTunnelLifecycleAndHandles(t *testing.T) {
 	if strings.Trim(string(profile), "\x00") != "" {
 		t.Fatal("the profile buffer was not cleared")
 	}
-	if code := tunnelStart(kindWireGuard, 7, []byte(wgFixture)); code != codeBusy {
+	if code := tunnelStart(kindWireGuard, 7, []byte(wgFixture), 0); code != codeBusy {
 		t.Fatalf("a second tunnel started: %d", code)
 	}
 	eventually(t, "the tunnel check", func() bool {
@@ -56,7 +58,7 @@ func TestTunnelLifecycleAndHandles(t *testing.T) {
 	if !logs.has(logProbePassed) {
 		t.Fatal("probe_passed was not logged")
 	}
-	if tunnelSolicit(first) != codeOK || tunnelPathChanged(first) != codeOK {
+	if tunnelSolicit(first) != codeOK || tunnelPathChanged(first, 0, false) != codeOK {
 		t.Fatal("live handle refused")
 	}
 	tunnelStop(first)
@@ -69,11 +71,11 @@ func TestTunnelLifecycleAndHandles(t *testing.T) {
 	if _, code := tunnelStatusGet(first); code != codeUnknownHandle {
 		t.Fatal("a stopped handle is still known")
 	}
-	if tunnelSolicit(first) != codeUnknownHandle || tunnelPathChanged(first) != codeUnknownHandle {
+	if tunnelSolicit(first) != codeUnknownHandle || tunnelPathChanged(first, 0, false) != codeUnknownHandle {
 		t.Fatal("a stopped handle is still known")
 	}
 
-	second := tunnelStart(kindWireGuard, 7, []byte(wgFixture))
+	second := tunnelStart(kindWireGuard, 7, []byte(wgFixture), 0)
 	if second <= first {
 		t.Fatalf("handle recycled: %d after %d", second, first)
 	}
@@ -102,7 +104,7 @@ func TestTunnelStartFailures(t *testing.T) {
 		{kindWireGuard, wgFixture + strings.Repeat(" ", maxProfileSize), logWGInvalidConfig},
 	} {
 		logs.reset()
-		if code := tunnelStart(tc.kind, 7, []byte(tc.profile)); code != codeInvalidConfig {
+		if code := tunnelStart(tc.kind, 7, []byte(tc.profile), 0); code != codeInvalidConfig {
 			t.Fatalf("invalid profile returned %d", code)
 		}
 		if codes := logs.all(); len(codes) != 1 || codes[0] != tc.code {
@@ -110,7 +112,7 @@ func TestTunnelStartFailures(t *testing.T) {
 		}
 	}
 	logs.reset()
-	if code := tunnelStart(kindWireGuard, -1, []byte(wgFixture)); code != codeTun || !logs.has(logTunOpenFailed) {
+	if code := tunnelStart(kindWireGuard, -1, []byte(wgFixture), 0); code != codeTun || !logs.has(logTunOpenFailed) {
 		t.Fatalf("a bad descriptor returned %d", code)
 	}
 	if len(opened) != 0 {
@@ -120,7 +122,7 @@ func TestTunnelStartFailures(t *testing.T) {
 	engine.Lock()
 	next := engine.nextHandle
 	engine.Unlock()
-	handle := tunnelStart(kindWireGuard, 7, []byte(wgFixture))
+	handle := tunnelStart(kindWireGuard, 7, []byte(wgFixture), 0)
 	if handle != next {
 		t.Fatalf("expected handle %d, got %d", next, handle)
 	}
@@ -134,7 +136,7 @@ func TestTunnelReportsSelfStop(t *testing.T) {
 		return false
 	})
 	logs := recordLogs(t)
-	handle := tunnelStart(kindAmneziaWG, 7, []byte(awgFixture))
+	handle := tunnelStart(kindAmneziaWG, 7, []byte(awgFixture), 0)
 	if handle < 0 {
 		t.Fatal(handle)
 	}
@@ -149,10 +151,10 @@ func TestTunnelReportsSelfStop(t *testing.T) {
 	if !logs.has(logWGTunIO) {
 		t.Fatal("the utun failure was not reported")
 	}
-	if tunnelSolicit(handle) != codeOK || tunnelPathChanged(handle) != codeOK {
+	if tunnelSolicit(handle) != codeOK || tunnelPathChanged(handle, 0, false) != codeOK {
 		t.Fatal("a stopped tunnel must keep its handle until fuze_tunnel_stop")
 	}
-	if code := tunnelStart(kindAmneziaWG, 7, []byte(awgFixture)); code != codeBusy {
+	if code := tunnelStart(kindAmneziaWG, 7, []byte(awgFixture), 0); code != codeBusy {
 		t.Fatal("a self-stopped tunnel must still be stopped by the caller")
 	}
 	tunnelStop(handle)
@@ -170,9 +172,9 @@ func TestStopAllOvertakesAStart(t *testing.T) {
 		return inner(fd)
 	}
 	result := make(chan int32, 1)
-	go func() { result <- tunnelStart(kindWireGuard, 7, []byte(wgFixture)) }()
+	go func() { result <- tunnelStart(kindWireGuard, 7, []byte(wgFixture), 0) }()
 	<-entered
-	if code := tunnelStart(kindAmneziaWG, 7, []byte(awgFixture)); code != codeBusy {
+	if code := tunnelStart(kindAmneziaWG, 7, []byte(awgFixture), 0); code != codeBusy {
 		t.Fatalf("a start during a start returned %d", code)
 	}
 	stopAll()
@@ -198,7 +200,7 @@ func TestStopAllOvertakesAStart(t *testing.T) {
 func TestTunnelDNSExchangeCodes(t *testing.T) {
 	opened := useTestDevices(t, func(context.Context) bool { return false })
 	logs := recordLogs(t)
-	handle := tunnelStart(kindWireGuard, 7, []byte(wgFixture))
+	handle := tunnelStart(kindWireGuard, 7, []byte(wgFixture), 0)
 	if handle < 0 {
 		t.Fatal(handle)
 	}
@@ -309,7 +311,7 @@ func TestTunnelDNSExchangeCodes(t *testing.T) {
 // A device that closed itself fails its questions with engine_stopped.
 func TestTunnelDNSExchangeAfterSelfStop(t *testing.T) {
 	opened := useTestDevices(t, func(context.Context) bool { return false })
-	handle := tunnelStart(kindWireGuard, 7, []byte(wgFixture))
+	handle := tunnelStart(kindWireGuard, 7, []byte(wgFixture), 0)
 	if handle < 0 {
 		t.Fatal(handle)
 	}
@@ -334,7 +336,7 @@ func TestTunnelDNSExchangeNeedsAnAddressOfTheResolverFamily(t *testing.T) {
 	if ipv4Only == wgFixture {
 		t.Fatal("the fixture kept its IPv6 address")
 	}
-	handle := tunnelStart(kindWireGuard, 7, []byte(ipv4Only))
+	handle := tunnelStart(kindWireGuard, 7, []byte(ipv4Only), 0)
 	if handle < 0 {
 		t.Fatal(handle)
 	}
@@ -365,12 +367,12 @@ func TestHandleCounterExhaustion(t *testing.T) {
 		engine.nextHandle = saved
 		engine.Unlock()
 	})
-	last := tunnelStart(kindWireGuard, 7, []byte(wgFixture))
+	last := tunnelStart(kindWireGuard, 7, []byte(wgFixture), 0)
 	if last != math.MaxInt32-1 {
 		t.Fatalf("unexpected handle %d", last)
 	}
 	tunnelStop(last)
-	if code := tunnelStart(kindWireGuard, 7, []byte(wgFixture)); code != codeExhausted {
+	if code := tunnelStart(kindWireGuard, 7, []byte(wgFixture), 0); code != codeExhausted {
 		t.Fatalf("the counter wrapped: %d", code)
 	}
 	if handle, _ := stealthStart([]byte(stealthFixture), 0); handle != codeExhausted {
@@ -408,7 +410,7 @@ func TestWireGuardLoopbackEndpointNeedsTheLiveRelay(t *testing.T) {
 	behindRelay := func(port string) []byte {
 		return []byte(strings.Replace(wgFixture, "198.51.100.7:51820", "127.0.0.1:"+port, 1))
 	}
-	if code := tunnelStart(kindWireGuard, 7, behindRelay("41000")); code != codeInvalidConfig ||
+	if code := tunnelStart(kindWireGuard, 7, behindRelay("41000"), 0); code != codeInvalidConfig ||
 		!logs.has(logWGInvalidConfig) {
 		t.Fatal("a loopback endpoint was accepted without a relay")
 	}
@@ -419,19 +421,36 @@ func TestWireGuardLoopbackEndpointNeedsTheLiveRelay(t *testing.T) {
 	if handle, _ := stealthStart([]byte(stealthFixture), 0); handle != codeBusy {
 		t.Fatal("a second relay started")
 	}
-	if code := tunnelStart(kindWireGuard, 7, behindRelay("41001")); code != codeInvalidConfig {
+	if code := tunnelStart(kindWireGuard, 7, behindRelay("41001"), 0); code != codeInvalidConfig {
 		t.Fatal("a loopback endpoint other than the relay was accepted")
 	}
-	handle := tunnelStart(kindWireGuard, 7, behindRelay("41000"))
+	// The relay serves the port of the device, for as long as it is open.
+	served := func() []uint16 {
+		guard := lookupStealth(relay).guard
+		guard.mu.Lock()
+		defer guard.mu.Unlock()
+		return slices.Collect(maps.Keys(guard.clients))
+	}
+	handle := tunnelStart(kindWireGuard, 7, behindRelay("41000"), 0)
 	if handle < 0 {
 		t.Fatalf("the relay endpoint was refused: %d", handle)
+	}
+	if ports := served(); !slices.Equal(ports, []uint16{51999}) { // discardBind
+		t.Fatalf("the relay serves the ports %v", ports)
+	}
+	tunnelStop(handle)
+	if ports := served(); len(ports) != 0 {
+		t.Fatalf("the relay still serves the ports %v after the tunnel", ports)
+	}
+	if handle = tunnelStart(kindWireGuard, 7, []byte(wgFixture), 0); handle < 0 || len(served()) != 0 {
+		t.Fatal("the relay serves a tunnel that is not behind it")
 	}
 	tunnelStop(handle)
 	stealthStop(relay)
 	if lookupStealth(relay) != nil || stealthPathChanged(relay, 0) != codeUnknownHandle {
 		t.Fatal("a stopped relay is still known")
 	}
-	if code := tunnelStart(kindWireGuard, 7, behindRelay("41000")); code != codeInvalidConfig {
+	if code := tunnelStart(kindWireGuard, 7, behindRelay("41000"), 0); code != codeInvalidConfig {
 		t.Fatal("the endpoint of a stopped relay was accepted")
 	}
 	stealthStop(relay)
@@ -482,7 +501,7 @@ func TestEngineInfoMatchesTheModules(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, pin := range []string{
-		`(?m)^go 1\.27\.4\r?$`,
+		`(?m)^go 1\.27\.5\r?$`,
 		`(?m)^\tgithub\.com/amnezia-vpn/amneziawg-go/v3 v` + regexp.QuoteMeta(info.AmneziaWG) + `\r?$`,
 		`(?m)^\tgithub\.com/xtls/xray-core v1\.260327\.1-0\.20261109052709-676eaf66f8f0\r?$`,
 	} {
@@ -499,10 +518,10 @@ func TestConcurrentCallsAreSafe(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 8 {
 		wg.Go(func() {
-			handle := tunnelStart(kindWireGuard, 7, []byte(wgFixture))
+			handle := tunnelStart(kindWireGuard, 7, []byte(wgFixture), 0)
 			for range 20 {
 				tunnelStatusGet(handle)
-				tunnelPathChanged(handle)
+				tunnelPathChanged(handle, 0, false)
 				stealthPathChanged(relay, uint32(i))
 			}
 			if i%2 == 0 {

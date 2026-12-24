@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-import 'dart:io';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/core/platform_features.dart';
 
@@ -11,7 +9,7 @@ void desktopPlatforms(void Function() tests) {
     group(host == HostPlatform.macos ? 'macOS' : 'Windows', () {
       setUp(() => withHostPlatform(host));
       tests();
-    }, skip: !Platform.isMacOS && !Platform.isWindows);
+    });
   }
 }
 

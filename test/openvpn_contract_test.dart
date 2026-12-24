@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/openvpn_bridge.dart';
+import 'package:fuzevpn_macos/core/platform_features.dart';
+
+import 'support/desktop_platforms.dart';
 
 const certificatePem = '''-----BEGIN CERTIFICATE-----
 QUJD
@@ -223,4 +230,57 @@ void main() {
     }
   });
 
+  group('a large set of certificates', () {
+    // One certificate of an authority, all slashes: the longest once escaped.
+    final block =
+        '-----BEGIN CERTIFICATE-----\n${'${'/' * 64}\n' * 30}-----END CERTIFICATE-----\n';
+    String bundle(int count) => block * count;
+    OpenVpnActivation parse(int count) => OpenVpnActivation.fromJson(
+      activation(caCertificate: bundle(count)),
+      expectedDeviceId: 'device-123',
+    );
+    int largestAccepted() {
+      var count = 0;
+      while (true) {
+        try {
+          parse(count + 1);
+        } on FormatException {
+          return count;
+        }
+        count++;
+      }
+    }
+
+    test('is refused on macOS before it exceeds a message of the '
+        'extension', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      withHostPlatform(HostPlatform.macos);
+      final count = largestAccepted();
+      expect(count, greaterThan(8));
+
+      const channel = MethodChannel('com.fuzevpn/openvpn');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      Object? arguments;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        arguments = call.arguments;
+        return null;
+      });
+      await OpenVpnBridge().importAndConnect(parse(count));
+      final json = jsonEncode(arguments);
+      final bytes = utf8.encode(json).length + '/'.allMatches(json).length;
+      // 64 KiB with the private key, and 16 ranges and 16 domains of up to
+      // 253 characters.
+      expect(bytes, greaterThan(40 * 1024));
+      expect(bytes + 1024 + 16 * 50 + 16 * 260, lessThan(64 * 1024));
+    });
+
+    test('keeps the limit of each field on Windows', () {
+      withHostPlatform(HostPlatform.windows);
+      final count = largestAccepted();
+      expect(bundle(count).length, lessThanOrEqualTo(64 * 1024));
+      expect(bundle(count + 1).length, greaterThan(64 * 1024));
+    });
+  });
 }

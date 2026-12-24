@@ -6,11 +6,13 @@
 // (`session.trace`) and keeps a private mirror,
 // `~/Library/Application Support/FuzeVPN/native_diagnostic.log` (file 0600,
 // directory 0700) in the application container. Reading the mirror never
-// needs the extension, so a diagnostic still works when it is down.
+// needs the extension, so a diagnostic still works when it is down; the
+// application refreshes it before it stops a session (TunnelController).
 //
 // Parsing is a port of `ParseLine` / `SanitizeNativeDiagnosticTail`
-// (Windows `diagnostics_local.cpp`): a closed vocabulary, at most 64 KiB and
-// 128 events, and no path for free text, paths or addresses into the export.
+// (Windows `diagnostics_local.cpp`): the closed vocabulary of the extension's
+// writer (NativeTraceVocabulary), at most 64 KiB and 128 events, and no path
+// for free text, paths or addresses into the export.
 
 import Darwin
 import Foundation
@@ -25,39 +27,8 @@ enum NativeTrace {
             .appendingPathComponent("FuzeVPN", isDirectory: true)
     }
 
-    // MARK: Vocabulary (`diagnostics_local.cpp`, `openvpn_diagnostic_state.h`)
+    // MARK: Fields (areas, events, codes and stages: NativeTraceVocabulary)
 
-    private static let brokerEvents: Set<String> = [
-        "broker_ready", "client_connected", "request_read", "client_authenticated",
-        "request_decoded", "wireguard_dispatch", "wireguard_complete", "openvpn_dispatch",
-        "openvpn_complete", "response_acknowledged", "shutdown_pending", "shutdown_unconfirmed",
-        "shutdown_complete", "service_install_failed", "connection_failed", "request_write_failed",
-        "response_unavailable", "response_ack_failed",
-    ]
-    private static let runtimeEvents: Set<String> = ["runtime_detection_failed", "runtime_status_unavailable"]
-    private static let engineOperations = [
-        "connect", "prepareConnection", "disconnect", "prepareIdentityForAccount",
-        "recreateIdentityForAccount", "resetIdentity", "importAndConnect", "suspendForMigration",
-    ]
-    private static let openVpnFailures: Set<String> = [
-        "none", "openvpn_connection_failed", "openvpn_transport_started", "openvpn_adapter_opened",
-        "openvpn_adapter_failed", "openvpn_transport_failed", "openvpn_profile_crypto_failed",
-        "openvpn_local_identity_mismatch", "openvpn_local_identity_failed",
-        "openvpn_certificate_validation_failed", "openvpn_certificate_expired", "certificate_invalid",
-        "openvpn_tls_handshake_failed", "openvpn_client_config_failed",
-        "openvpn_dns_configuration_failed", "openvpn_network_configuration_failed",
-        "openvpn_dco_profile_incompatible", "network_protection_failed",
-        "openvpn_stop_timeout", "openvpn_cleanup_failed",
-    ]
-    private static let errorCodes: Set<String> = [
-        "runtime_unavailable", "runtime_status_unavailable", "runtime_detection_failed",
-        "key_unavailable", "storage_failure", "storage_error", "permission_denied",
-        "invalid_configuration", "tunnel_failure", "tunnel_handshake_timeout",
-        "endpoint_resolution_failed", "api_bootstrap_unavailable", "openvpn_signer_unavailable",
-        "maintenance_in_progress", "runtime_owned_by_another_user", "service_configuration_mismatch",
-        "service_install_failed", "network_protection_release_failed", "tunnel_active",
-        "connection_cancelled",
-    ]
     private static let actions: Set<String> = [
         "none", "unknown", "command_other", "command_route_add", "command_route_delete",
         "command_address_set", "command_address_delete", "command_interface", "command_dns_set",
@@ -71,7 +42,8 @@ enum NativeTrace {
         "none", "RESOLVE", "WAIT", "WAIT_PROXY", "CONNECTING", "GET_CONFIG",
         "ASSIGN_IP", "ADD_ROUTES", "CONNECTED", "RECONNECTING", "AUTH_PENDING", "DISCONNECTED",
         "PAUSE", "RESUME", "TRANSPORT_ERROR", "TUN_ERROR", "AUTH_FAILED", "CERT_VERIFY_FAIL",
-        "TLS_ALERT_HANDSHAKE_FAILURE", "TUN_SETUP_FAILED", "CONNECTION_TIMEOUT", "CLIENT_SETUP",
+        "TLS_ALERT_HANDSHAKE_FAILURE", "TUN_SETUP_FAILED", "TUN_IFACE_CREATE",
+        "CONNECTION_TIMEOUT", "CLIENT_SETUP",
     ]
     private static let numericKeys: Set<String> = [
         "peer_ready", "send_attempts", "send_ok", "send_failed", "received",
@@ -82,40 +54,6 @@ enum NativeTrace {
         "candidate_index", "handshake", "service_start_ms", "handshake_wait_ms", "stop_ms",
         "tx_bytes", "rx_bytes", "stats_reads",
     ]
-    private static let stages: Set<String> = [
-        "starting", "adapter_open", "peer_ready", "packet_received", "tls_active",
-        "assign_ip", "add_routes", "connected",
-    ]
-
-    /// `OpenVpnDiagnosticCode`: the support vocabulary calls the server's
-    /// certificate verdict `certificate_invalid`.
-    private static func diagnosticCode(_ code: String) -> String {
-        code == "openvpn_client_certificate_rejected" ? "certificate_invalid" : code
-    }
-
-    private static func isErrorCode(_ value: String) -> Bool {
-        value == "other" || openVpnFailures.contains(diagnosticCode(value)) || errorCodes.contains(value)
-    }
-
-    private static func isEvent(area: String, _ value: String) -> Bool {
-        switch area {
-        case "broker": return brokerEvents.contains(value)
-        case "runtime": return runtimeEvents.contains(value)
-        case "wireguard", "openvpn": break
-        default: return false
-        }
-        if value == "native_error" || value == "connection_attempt_snapshot" ||
-            (area == "openvpn" && value == "cleanup_snapshot") ||
-            (area == "wireguard" && value == "config_removal_failed") {
-            return true
-        }
-        for operation in engineOperations {
-            for suffix in ["started", "succeeded", "failed"] where value == operation + "_" + suffix {
-                return true
-            }
-        }
-        return false
-    }
 
     /// Unsigned decimal, at most 10 digits and 0xffffffff.
     private static func number(_ value: Substring) -> Int64? {
@@ -171,7 +109,7 @@ enum NativeTrace {
             let value = String(token[token.index(after: equal)...])
             if key.utf8.count > 40 || result[key] != nil { return nil }
             if key == "area" {
-                guard ["broker", "runtime", "wireguard", "openvpn"].contains(value) else { return nil }
+                guard NativeTraceVocabulary.areas.contains(value) else { return nil }
                 result["area"] = value
             } else if key == "event" {
                 // The closed area-specific vocabulary is checked once the
@@ -179,19 +117,17 @@ enum NativeTrace {
                 if value.utf8.count > 80 { return nil }
                 result["event"] = value
             } else if key == "code" {
-                let code = diagnosticCode(value)
-                if let numeric = number(Substring(code)) {
+                if let numeric = number(Substring(value)) {
                     result["code"] = NSNumber(value: numeric)
                 } else {
-                    result["code"] = isErrorCode(code) ? code : "unknown_error"
+                    result["code"] = NativeTraceVocabulary.code(value)
                 }
             } else if numericKeys.contains(key) {
                 if let numeric = number(Substring(value)) { result[key] = NSNumber(value: numeric) }
             } else if key == "stage" {
-                if stages.contains(value) { result["stage"] = value }
+                if NativeTraceVocabulary.isStage(value) { result["stage"] = value }
             } else if key == "first_error" || key == "last_error" || key == "failure_before_stop" {
-                let code = diagnosticCode(value)
-                result[key] = isErrorCode(code) ? code : "unknown_error"
+                result[key] = NativeTraceVocabulary.code(value)
             } else if key == "first_failed_action" || key == "last_action" {
                 result[key] = actions.contains(value) ? value : "unknown"
             } else if key == "last_event" {
@@ -200,7 +136,7 @@ enum NativeTrace {
             // Unknown fields have no path into the export.
         }
         guard let area = result["area"] as? String, let event = result["event"] as? String,
-              isEvent(area: area, event) else { return nil }
+              NativeTraceVocabulary.isEvent(area: area, event) else { return nil }
         return result
     }
 
@@ -210,6 +146,10 @@ enum NativeTrace {
         var discarded: Int64 = 0
         var events: [[String: Any]] = []
         var bytes = input[...]
+        if !startsMidline, bytes.starts(with: truncationMark) {
+            bytes = bytes.dropFirst(truncationMark.count)
+            truncated = true
+        }
         if bytes.count > maximumBytes {
             bytes = bytes.suffix(maximumBytes)
             midline = true
@@ -298,6 +238,9 @@ enum NativeTrace {
 
     // MARK: Mirror
 
+    /// One write at a time: they share a temporary file.
+    private static let mirrorQueue = DispatchQueue(label: "com.fuzevpn.native-trace", qos: .userInitiated)
+
     /// Text of a `session.trace` reply: a String, or an object carrying it in
     /// `log` (or `text`).
     static func traceText(_ reply: JSONValue) -> String? {
@@ -305,17 +248,31 @@ enum NativeTrace {
         return reply["log"]?.stringValue ?? reply["text"]?.stringValue
     }
 
-    /// Replaces the mirror with the last 64 KiB of `text`, atomically.
+    /// First line of a mirror that lacks older events: the extension had
+    /// dropped them, or they did not fit.
+    private static let truncationMark = Array("truncated\r\n".utf8)
+
+    /// The mirror of a trace: its last whole lines, at most 64 KiB with the
+    /// mark of a truncated one.
+    static func mirrorContent(_ text: String, truncated: Bool) -> [UInt8] {
+        let lines = Array(text.utf8)
+        let maximum = maximumBytes - truncationMark.count
+        guard lines.count > maximum else { return truncated ? truncationMark + lines : lines }
+        let tail = lines.suffix(maximum)
+        guard let newline = tail.firstIndex(of: 0x0a) else { return truncationMark }
+        return truncationMark + tail[tail.index(after: newline)...]
+    }
+
+    /// Replaces the mirror, atomically.
     @discardableResult
-    static func writeMirror(_ text: String) -> Bool {
+    static func writeMirror(_ content: [UInt8]) -> Bool {
         guard let directory = directory else { return false }
         if mkdir(directory.path, 0o700) != 0 && errno != EEXIST { return false }
         var directoryInfo = stat()
         guard lstat(directory.path, &directoryInfo) == 0,
               (directoryInfo.st_mode & typeMask) == directoryType,
               directoryInfo.st_uid == getuid() else { return false }
-        var bytes = Array(text.utf8)
-        if bytes.count > maximumBytes { bytes.removeFirst(bytes.count - maximumBytes) }
+        var bytes = content
         defer { DiagnosticsModel.clear(&bytes) }
         let target = directory.appendingPathComponent(fileName).path
         let temporary = directory.appendingPathComponent(".\(fileName).\(getpid()).tmp").path
@@ -355,8 +312,9 @@ enum NativeTrace {
             timeout: timeout
         ) { result in
             if case .success(let reply) = result, let text = traceText(reply) {
-                DispatchQueue.global(qos: .utility).async {
-                    writeMirror(text)
+                let truncated = reply["truncated"]?.boolValue ?? false
+                mirrorQueue.async {
+                    writeMirror(mirrorContent(text, truncated: truncated))
                     DispatchQueue.main.async { completion?() }
                 }
             } else {

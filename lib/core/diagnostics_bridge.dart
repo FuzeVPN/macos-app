@@ -6,13 +6,20 @@ import 'package:flutter/services.dart';
 import 'diagnostics_support.dart';
 import 'platform_features.dart';
 
-/// Bounded, read-only native observations. This method never starts a runtime,
+/// Bounded, read-only native observations. A collection never starts a runtime,
 /// elevates, sends probes, reconnects or repairs the VPN.
 class DiagnosticsBridge {
   // Resolved per call: the name depends on the host (PlatformFeatures).
   static MethodChannel get _channel =>
       MethodChannel(PlatformFeatures.nativeChannel('diagnostics'));
   static int _localCollection = 0;
+
+  /// Copies the diagnostic of the user. macOS offers an ordinary copy to the
+  /// other devices of the same Apple account (Universal Clipboard): the runner
+  /// keeps this one on the Mac.
+  Future<void> copyDiagnostic(String text) => PlatformFeatures.isMacOS
+      ? _channel.invokeMethod<void>('copyDiagnostic', text)
+      : Clipboard.setData(ClipboardData(text: text));
 
   /// Collects service status and the sanitized native trace directly in the
   /// GUI process, including when its privileged broker cannot be contacted.

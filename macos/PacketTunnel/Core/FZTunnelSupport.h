@@ -15,4 +15,7 @@ int32_t fz_find_utun_fd(void);
 /// (at least 16 bytes). Returns 0 on success, -1 otherwise.
 int32_t fz_utun_name(int32_t fd, char *name, uint32_t capacity);
 
+/// Returns the MTU of the network interface `index`, or -1.
+int32_t fz_interface_mtu(uint32_t index);
+
 #endif

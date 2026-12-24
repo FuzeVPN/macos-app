@@ -355,7 +355,8 @@ struct AmneziaWgConfiguration {
               let addresses = arguments.stringList("addresses"),
               !addresses.isEmpty, addresses.count <= 2,
               addresses[0].hasSuffix("/32"), isCanonicalIpv4(String(addresses[0].dropLast(3))),
-              let dns = arguments.stringList("dns"), !dns.isEmpty, dns.count <= 16,
+              let dns = arguments.stringList("dns"),
+              !dns.isEmpty, dns.count <= TunnelIPC.maximumAmneziaWgResolvers,
               let routes = arguments.stringList("allowedIps"),
               routes.count == addresses.count, routes[0] == "0.0.0.0/0",
               arguments.integer("mtu") == 1280,
@@ -526,15 +527,17 @@ enum EngineProfile {
         return json.finish()
     }
 
-    /// go-engine spec 5.1 (exactly 9 members).
-    static func amneziaWg(privateKey: [UInt8], configuration: AmneziaWgConfiguration, ipv4Only: Bool) -> [UInt8] {
+    /// go-engine spec 5.1 (exactly 9 members). `endpoint` is the one of the
+    /// configuration, or its form behind the NAT64 of the network.
+    static func amneziaWg(privateKey: [UInt8], configuration: AmneziaWgConfiguration, endpoint: String,
+                          ipv4Only: Bool) -> [UInt8] {
         var json = JSONWriter()
         json.begin()
         json.secret("privateKey", privateKey)
         json.strings("addresses", configuration.engineAddresses(ipv4Only: ipv4Only))
         json.strings("dns", configuration.dns)
         json.string("serverPublicKey", configuration.serverPublicKey)
-        json.string("endpoint", configuration.endpoint)
+        json.string("endpoint", endpoint)
         json.strings("allowedIps", configuration.engineAllowedIps(ipv4Only: ipv4Only))
         json.number("mtu", 1280)
         json.number("persistentKeepaliveSeconds", configuration.persistentKeepalive)

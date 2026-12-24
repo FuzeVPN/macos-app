@@ -26,8 +26,9 @@
 # signed with the same identity. Without the signing configuration (or with
 # --unsigned, which overrides it) the build is ad hoc signed with the
 # unrestricted entitlements: it starts, but macOS refuses to activate its
-# system extension, and it must not be distributed. Notarize a signed build
-# with tools/notarize-macos.sh. See docs/releasing.md.
+# system extension, and it must not be distributed. The release workflow signs
+# such a build with tools/sign-macos.sh, in a job that builds nothing. Notarize
+# a signed build with tools/notarize-macos.sh. See docs/releasing.md.
 #
 # Build settings reach xcodebuild through the Flutter tool, which turns every
 # FLUTTER_XCODE_<SETTING> environment variable into a command-line setting
@@ -49,6 +50,7 @@
 #                           --dart-define=FUZEVPN_BROWSER_CLIENT_ID=...)
 
 source "$(dirname "$0")/lib/common.sh"
+source "$FUZE_ROOT/tools/lib/signing.sh"
 
 usage() { sed -n '4,/^$/{s/^# \{0,1\}//;p;}' "$0"; }
 
@@ -78,15 +80,17 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ "$(uname -s)" == "Darwin" ]] || fuze_die "the macOS application can only be built on macOS"
-fuze_require git shasum hdiutil ditto codesign xcrun rsync plutil
+fuze_require git shasum hdiutil ditto codesign xcrun plutil
 
 app_name="$(fuze_pin macos.app_name)"
 signing_file="$FUZE_ROOT/macos/Configs/Signing.local.xcconfig"
 
-# Reads "KEY = value" from Signing.local.xcconfig (last assignment wins).
+# Reads "KEY = value" from Signing.local.xcconfig (last assignment wins,
+# without a // comment).
 signing_value() {
   [[ -f "$signing_file" ]] || return 0
-  sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\\(.*\\)\$/\\1/p" "$signing_file" | tail -n 1 | sed 's/[[:space:]]*$//'
+  sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\\(.*\\)\$/\\1/p" "$signing_file" | tail -n 1 \
+    | sed -e 's|//.*$||' -e 's/[[:space:]]*$//'
 }
 
 signed=0
@@ -98,67 +102,56 @@ if [[ -z "$package_only" && "$signing_mode" == "signed" && "$signed" != "1" ]]; 
 fi
 team="$(signing_value DEVELOPMENT_TEAM)"
 
-# Identity of the DMG signature: the full name of the certificate that signed
-# the application, so the DMG and the bundle always share one Developer ID.
-signing_identity_of() {
-  codesign --display --verbose=2 "$1" 2>&1 | sed -n 's/^Authority=\(Developer ID Application: .*\)$/\1/p' | head -n 1
-}
-
-# resign_bundle <bundle> <identity> <entitlements file>: signs a bundle again
-# with the entitlements of its current signature, minus get-task-allow.
-resign_bundle() {
-  local bundle="$1" identity="$2" entitlements="$3" keychain=()
-  [[ -n "${FUZE_SIGNING_KEYCHAIN:-}" ]] && keychain=(--keychain "$FUZE_SIGNING_KEYCHAIN")
+# entitlements_of <bundle> <file>: writes the entitlements of its signature,
+# minus get-task-allow.
+entitlements_of() {
+  local bundle="$1" entitlements="$2"
   codesign --display --entitlements - --xml "$bundle" > "$entitlements" 2>/dev/null \
     || fuze_die "could not read the entitlements of $bundle"
   [[ -s "$entitlements" ]] || fuze_die "$bundle was signed without entitlements"
   /usr/libexec/PlistBuddy -c 'Delete :com.apple.security.get-task-allow' "$entitlements" >/dev/null 2>&1 || true
   plutil -lint "$entitlements" >/dev/null || fuze_die "unreadable entitlements of $bundle"
-  codesign --force --sign "$identity" --timestamp --options runtime --entitlements "$entitlements" \
-    "${keychain[@]+"${keychain[@]}"}" "$bundle"
 }
 
 # finalize_signatures <FuzeVPN.app>: Developer ID builds only. The Flutter
 # embedding phase signs App.framework and FlutterMacOS.framework without a
-# secure timestamp, which notarization rejects. Signs again, inside out:
-# every framework and dynamic library under Contents/Frameworks, then the
-# system extension and the application with the entitlements Xcode signed
-# them with (get-task-allow removed if present), all with the identity that
-# signed the application, a secure timestamp and the hardened runtime.
-# Embedded provisioning profiles stay in place.
+# secure timestamp, which notarization rejects. Signs the whole application
+# again with the certificate that Xcode used and with the entitlements Xcode
+# signed each bundle with. Embedded provisioning profiles stay in place.
 finalize_signatures() {
-  local app="$1" identity extension nested keychain=()
+  local app="$1" identity certificate extension
   identity="$(signing_identity_of "$app")"
   [[ -n "$identity" ]] || fuze_die "$app is not signed with a Developer ID Application certificate"
-  [[ -n "${FUZE_SIGNING_KEYCHAIN:-}" ]] && keychain=(--keychain "$FUZE_SIGNING_KEYCHAIN")
-  extension="$app/Contents/Library/SystemExtensions/$(fuze_pin macos.tunnel_bundle_identifier).systemextension"
+  certificate="$(signing_certificate_of "$app")"
+  extension="$(tunnel_extension_of "$app")"
   [[ -d "$extension" ]] || fuze_die "the system extension is missing: $extension"
   sign_work="$(mktemp -d "${TMPDIR:-/tmp}/fuzevpn-sign.XXXXXX")"
-
-  if [[ -d "$app/Contents/Frameworks" ]]; then
-    # -depth lists nested code before the bundle that contains it.
-    while IFS= read -r -d '' nested; do
-      codesign --force --sign "$identity" --timestamp --options runtime \
-        "${keychain[@]+"${keychain[@]}"}" "$nested"
-    done < <(find "$app/Contents/Frameworks" -depth \( -name '*.framework' -o -name '*.dylib' \) -print0)
-  fi
-  resign_bundle "$extension" "$identity" "$sign_work/extension.entitlements"
-  resign_bundle "$app" "$identity" "$sign_work/application.entitlements"
-  codesign --verify --deep --strict --verbose=2 "$app" || fuze_die "the signature of $app is invalid after signing"
+  entitlements_of "$extension" "$sign_work/extension.entitlements"
+  entitlements_of "$app" "$sign_work/application.entitlements"
+  sign_application "$app" "$certificate" "$sign_work/application.entitlements" "$sign_work/extension.entitlements"
   rm -rf "$sign_work"
   sign_work=""
-  fuze_log "Signed with $identity (secure timestamp, hardened runtime)"
+  fuze_log "Signed with $identity, certificate $certificate (secure timestamp, hardened runtime)"
 }
 
 dmg_root=""
-notice_work=""
 sign_work=""
 cleanup() {
   if [[ -n "$dmg_root" ]]; then rm -rf "$dmg_root"; fi
-  if [[ -n "$notice_work" ]]; then rm -rf "$notice_work"; fi
   if [[ -n "$sign_work" ]]; then rm -rf "$sign_work"; fi
 }
 trap cleanup EXIT
+
+openvpn_source=third_party/openvpn3-core
+
+# Whether the OpenVPN 3 Core source on disk is the one of the commit. The
+# package carries the committed files, never a copy of the directory: a file
+# that Git ignores, such as a connection profile or a key, stays on this Mac.
+openvpn_source_is_committed() {
+  local changes
+  changes="$(git -C "$FUZE_ROOT" status --porcelain -- "$openvpn_source" 2>/dev/null)" || return 1
+  [[ -z "$changes" ]] && git -C "$FUZE_ROOT" rev-parse --verify --quiet "HEAD:$openvpn_source" >/dev/null
+}
 
 # collect_notices <directory> <strict>: copies the licences and notices every
 # distribution carries (the Licenses folder of the DMG; Flutter's NOTICES.Z
@@ -188,7 +181,7 @@ collect_notices() {
     missing+=("Go engine module notices and GNU GPL text (build/notices/fuzeengine, run tools/build-engine.sh)")
   fi
 
-  if [[ "$(signing_value FUZE_OPENVPN)" != "NO" ]]; then
+  if [[ "$strict" == "1" || "$(signing_value FUZE_OPENVPN)" != "NO" ]]; then
     cp "$FUZE_ROOT/third_party/openvpn3-core/LICENSE.md" "$target/OpenVPN3-LICENSE.md"
     cp "$FUZE_ROOT/third_party/openvpn3-core/LICENSES/MPL-2.0.txt" "$target/OpenVPN3-MPL-2.0.txt"
     cp "$FUZE_ROOT/third_party/openvpn3-core/FUZEVPN-PINNED-VERSION.txt" "$target/OpenVPN3-version.txt"
@@ -205,14 +198,14 @@ collect_notices() {
         missing+=("$port licence")
       fi
     done
-    # The local OpenVPN 3 Core source used for this build, with its patches,
-    # licence notices and build recipes (MPL-2.0 option).
-    notice_work="$(mktemp -d "${TMPDIR:-/tmp}/fuzevpn-notices.XXXXXX")"
-    rsync -a --exclude vcpkg_installed --exclude .git \
-      "$FUZE_ROOT/third_party/openvpn3-core/" "$notice_work/openvpn3-core/"
-    ditto -c -k --keepParent "$notice_work/openvpn3-core" "$target/OpenVPN3-corresponding-source.zip"
-    rm -rf "$notice_work"
-    notice_work=""
+    # The OpenVPN 3 Core source of this build, with its patches, licence
+    # notices and build recipes (MPL-2.0 option).
+    if openvpn_source_is_committed; then
+      git -C "$FUZE_ROOT" archive --format=zip --prefix=openvpn3-core/ \
+        --output="$target/OpenVPN3-corresponding-source.zip" "HEAD:$openvpn_source"
+    else
+      missing+=("the OpenVPN 3 Core source ($openvpn_source differs from the commit, or this is not a Git checkout)")
+    fi
   fi
 
   if [[ ${#missing[@]} -gt 0 ]]; then
@@ -225,14 +218,18 @@ collect_notices() {
 }
 
 package() {
-  local directory="$1" app="$1/$app_name.app" version dmg root keychain=()
+  local directory="$1" app="$1/$app_name.app" version dmg root
   [[ -d "$app" ]] || fuze_die "missing $app"
   version="$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")"
   # The DMG is signed when the application carries a Developer ID signature
-  # (also after stapling, with --package-only), never otherwise.
+  # (also after stapling, with --package-only), never otherwise, and with the
+  # same certificate unless FUZE_DMG_SIGN_IDENTITY names another identity.
   local identity=""
   if [[ "$signing_mode" != "unsigned" ]]; then
-    identity="${FUZE_DMG_SIGN_IDENTITY:-$(signing_identity_of "$app")}"
+    identity="${FUZE_DMG_SIGN_IDENTITY:-}"
+    if [[ -z "$identity" && -n "$(signing_identity_of "$app")" ]]; then
+      identity="$(signing_certificate_of "$app")"
+    fi
   fi
   dmg="$directory/$app_name-$version-macos-universal.dmg"
   if [[ -z "$identity" ]]; then
@@ -251,8 +248,7 @@ package() {
   rm -f "$dmg"
   hdiutil create -quiet -volname "$app_name" -srcfolder "$root" -fs HFS+ -format UDZO -ov "$dmg"
   if [[ -n "$identity" ]]; then
-    [[ -n "${FUZE_SIGNING_KEYCHAIN:-}" ]] && keychain=(--keychain "$FUZE_SIGNING_KEYCHAIN")
-    codesign --force --sign "$identity" --timestamp "${keychain[@]+"${keychain[@]}"}" "$dmg"
+    sign_code "$identity" "$dmg"
     codesign --verify --strict --verbose=2 "$dmg"
   fi
   hdiutil verify -quiet "$dmg"
@@ -298,6 +294,15 @@ if [[ "$signed" == "1" ]]; then
   # dependencies is built from source.
   [[ "${FUZE_VCPKG_TOOL:-source}" == "source" ]] \
     || fuze_die "signed builds build the vcpkg tool from source: unset FUZE_VCPKG_TOOL"
+  # Building without OpenVPN is a development option.
+  case "$(signing_value FUZE_OPENVPN)" in
+    ""|YES) ;;
+    *) fuze_die "signed builds include OpenVPN: remove FUZE_OPENVPN from $signing_file" ;;
+  esac
+  if [[ "$make_dmg" == "1" ]]; then
+    openvpn_source_is_committed \
+      || fuze_die "the DMG carries the committed source of OpenVPN 3 Core: commit or remove the changes of $openvpn_source (git status), in a Git checkout"
+  fi
   # Ordinary (non-archive) builds would otherwise carry get-task-allow,
   # which notarization refuses.
   export FLUTTER_XCODE_CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO
@@ -326,18 +331,26 @@ else
   fuze_log "Unsigned build: not for distribution (see docs/development.md)"
 fi
 
-bash "$FUZE_ROOT/tools/build-native.sh"
-
-pub_arguments=(pub get --enforce-lockfile)
-[[ "$offline" == "1" ]] && pub_arguments+=(--offline)
-flutter "${pub_arguments[@]}"
-
-# The Dart side reports the same version as CFBundleShortVersionString.
+# The version of the application, CFBundleShortVersionString; the Dart side
+# reports the same one.
 app_version="$build_name"
 if [[ -z "$app_version" ]]; then
   app_version="$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' "$FUZE_ROOT/pubspec.yaml" | head -n 1)"
 fi
 [[ -n "$app_version" ]] || fuze_die "no version in pubspec.yaml"
+
+# refuse_existing_output <directory>: checked before the build, which is long,
+# and again before writing.
+refuse_existing_output() {
+  [[ ! -e "$1" ]] || fuze_die "$1 already exists; existing output directories are never overwritten: move or delete it to build this version again"
+}
+refuse_existing_output "$FUZE_ROOT/dist/macos/$app_version"
+
+bash "$FUZE_ROOT/tools/build-native.sh"
+
+pub_arguments=(pub get --enforce-lockfile)
+[[ "$offline" == "1" ]] && pub_arguments+=(--offline)
+flutter "${pub_arguments[@]}"
 
 build_arguments=(build macos --release --no-pub "--dart-define=FUZEVPN_VERSION=$app_version")
 [[ -n "$build_name" ]] && build_arguments+=("--build-name=$build_name")
@@ -359,9 +372,7 @@ bash "$FUZE_ROOT/tools/check-bundle.sh" "${check_arguments[@]}"
 
 version="$(plutil -extract CFBundleShortVersionString raw -o - "$built/Contents/Info.plist")"
 output="$FUZE_ROOT/dist/macos/$version"
-if [[ -e "$output" ]]; then
-  fuze_die "$output already exists; existing output directories are never overwritten"
-fi
+refuse_existing_output "$output"
 mkdir -p "$output"
 ditto "$built" "$output/$app_name.app"
 if [[ "$make_dmg" == "1" ]]; then

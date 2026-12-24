@@ -64,6 +64,8 @@ mixin _ScriptedSessionRoutes on ApiClient {
   final answers = <Object>[];
   final logouts = <String>[];
   Object? logoutFailure;
+  @override
+  Duration? serverClockOffset;
   final _requestIdOfRefreshToken = <String, String>{};
 
   @override
@@ -364,6 +366,56 @@ void main() {
       },
     );
 
+    test('a conflict concerns the refused session only: the next one of the '
+        'run is converted, and ended on the server', () async {
+      disk['access_token'] = _classic;
+      api.answers.add(_answer(409, 'session_upgrade_conflict'));
+      final sessions = renewal();
+      await sessions.current(_classic, upgrade: true);
+
+      final next = _token('n');
+      await sessions.save(next);
+      api.answers.add(
+        _pair(_access1, _refresh1, now.add(const Duration(hours: 1))),
+      );
+      expect(await sessions.current(next, upgrade: true), _access1);
+      expect(api.sent.last.token, next);
+      await sessions.signOut();
+      expect(api.logouts, [_refresh1]);
+      expect(disk, isEmpty);
+    });
+
+    test('a conflict does not keep the next session from being ended before '
+        'its conversion', () async {
+      disk['access_token'] = _classic;
+      api.answers.add(_answer(409, 'session_upgrade_conflict'));
+      final sessions = renewal();
+      await sessions.current(_classic, upgrade: true);
+
+      final next = _token('n');
+      await sessions.save(next);
+      api.answers.add(const SocketException('unreachable'));
+      await sessions.signOut();
+      expect(api.sent.last.token, next);
+      expect((await const SessionRevocationStore().read()).single.token, next);
+      expect(await SecureStore().token(), isNull);
+    });
+
+    test('a server without the conversion route is not asked again for the '
+        'next session of the run', () async {
+      disk['access_token'] = _classic;
+      api.answers.add(_answer(404, 'not_found'));
+      final sessions = renewal();
+      await sessions.current(_classic, upgrade: true);
+
+      final next = _token('n');
+      await sessions.save(next);
+      expect(await sessions.current(next, upgrade: true), next);
+      await sessions.signOut();
+      expect(api.sent, hasLength(1));
+      expect(disk, isEmpty);
+    });
+
     test(
       '409 session_upgrade_conflict adopts a pair stored meanwhile',
       () async {
@@ -621,6 +673,64 @@ void main() {
       expect(await renewal().accessToken(), _access2);
       expect(api.sent, hasLength(1));
       expect(stored()!.pending, isNull);
+    });
+
+    test('a clock running ahead renews once, then the date of the server '
+        'decides', () async {
+      // This computer is two hours ahead of the server.
+      final serverNow = now.subtract(const Duration(hours: 2));
+      storeRenewable(
+        _pair(_access1, _refresh1, serverNow.add(const Duration(minutes: 50))),
+      );
+      api.answers.add(
+        _pair(_access2, _refresh2, serverNow.add(const Duration(hours: 1))),
+      );
+      final sessions = renewal();
+      expect(await sessions.accessToken(), _access2);
+      api.serverClockOffset = const Duration(hours: -2);
+      expect(await sessions.accessToken(), _access2);
+      expect(await sessions.accessToken(), _access2);
+      expect(api.sent, hasLength(1));
+
+      // Renewed again when the server's time, not this clock, says so.
+      now = now.add(const Duration(minutes: 56));
+      api.answers.add(
+        _pair(_access3, _refresh3, serverNow.add(const Duration(hours: 2))),
+      );
+      expect(await sessions.accessToken(), _access3);
+      expect(api.sent, hasLength(2));
+    });
+
+    test('a clock running behind does not hide an access about to expire '
+        'from the date of the server', () async {
+      storeRenewable(
+        _pair(_access1, _refresh1, now.add(const Duration(minutes: 122))),
+      );
+      api.serverClockOffset = const Duration(hours: 2);
+      api.answers.add(
+        _pair(_access2, _refresh2, now.add(const Duration(hours: 3))),
+      );
+      expect(await renewal().accessToken(), _access2);
+    });
+
+    test('a token kept over several rotations is still recognised', () async {
+      storeRenewable(_pair(_access1, _refresh1, now));
+      api.answers.addAll([
+        _pair(_access2, _refresh2, now),
+        _pair(_access3, _refresh3, now.add(const Duration(hours: 1))),
+      ]);
+      final sessions = renewal();
+      expect(await sessions.accessToken(), _access2);
+      expect(await sessions.accessToken(), _access3);
+      // The command that began with the first token retries with the last
+      // one, without another renewal, as often as it is refused.
+      expect(await sessions.retryToken(_access1), _access3);
+      expect(await sessions.retryToken(_access1), _access3);
+      expect(api.sent, hasLength(2));
+
+      // Another session never answers for the tokens of the previous one.
+      await sessions.save(_token('n'));
+      expect(await sessions.retryToken(_access1), isNull);
     });
 
     test('a request that cannot be stored is not sent, and the session in '

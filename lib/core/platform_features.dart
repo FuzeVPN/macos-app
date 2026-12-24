@@ -50,9 +50,34 @@ abstract final class PlatformFeatures {
   /// the installed Windows service does.
   static bool get portableDistribution => isWindows;
 
+  /// macOS: the interface itself carries a Disconnect to its end (on-demand
+  /// off, message to the network extension, session stop). Quitting in the
+  /// middle would leave the tunnel or the kill switch in place, so Quit waits
+  /// for a Disconnect in progress. The Windows service finishes an operation
+  /// it received without the interface.
+  static bool get interfaceDrivesDisconnect => isMacOS;
+
   /// Another account's VPN runtime released by an administrator (Windows
-  /// service only). macOS never reports another owner.
+  /// service only). On macOS any account may disconnect the shared session
+  /// ([sharedVpnConfiguration]).
   static bool get administratorRelease => isWindows;
+
+  /// macOS: every account of the Mac sees the same VPN configuration and
+  /// session. The one of another account (`ownedByAnotherUser`) is shown, may
+  /// be disconnected, and is replaced only when the user asks to connect. The
+  /// Windows service keeps the runtime of another user session to itself.
+  static bool get sharedVpnConfiguration => isMacOS;
+
+  /// macOS: WireGuard and OpenVPN share one session, which a Disconnect of
+  /// either releases with its kill switch. A change of protocol therefore
+  /// suspends the running tunnel. The Windows service holds a runtime per
+  /// protocol, and hands the prepared protection from one to the other.
+  static bool get protocolsShareSession => isMacOS;
+
+  /// macOS: the Keychain keeps the VPN identity of every account that signed
+  /// in on this Mac, and an account that comes back finds its device again.
+  /// The Windows service replaces the identity of the previous account.
+  static bool get identityPerAccount => isMacOS;
 
   /// WM_QUERYENDSESSION cleanup of portable copies. macOS terminates the
   /// interface at logout and leaves the tunnel to its network extension.
@@ -62,6 +87,11 @@ abstract final class PlatformFeatures {
   /// can uninstall ("fuzevpn/window" uninstallNetworkExtension).
   static bool get networkExtension => isMacOS;
 
+  /// macOS: the user allows the notifications in a system prompt and in
+  /// System Settings, and a delivered one stays in Notification Center until
+  /// it is replaced or removed.
+  static bool get notificationCenter => isMacOS;
+
   /// macOS: the VPN also stops and starts outside the application (System
   /// Settings, the VPN menu, scutil) and the extension restores a
   /// kill-switch session on demand. The interface honours
@@ -70,6 +100,29 @@ abstract final class PlatformFeatures {
   /// vanished kill-switch session to on-demand for a few monitor ticks
   /// before it reconnects by itself.
   static bool get systemVpnControls => isMacOS;
+
+  /// macOS: the extension moves its engine to the new network by itself
+  /// after a change of interface or a wake, so neither is a reason to
+  /// rebuild a tunnel that still runs. On Windows a resume always rebuilds
+  /// it.
+  static bool get tunnelFollowsNetwork => isMacOS;
+
+  /// macOS: behind the kill switch, the extension starts the last connection
+  /// again without the interface, after a restart for instance. It must then
+  /// know the Stealth access that the interface renewed meanwhile. The
+  /// Windows service has no such call.
+  static bool get extensionKeepsConnection => isMacOS;
+
+  /// macOS: without the kill switch, a session whose server no longer answers
+  /// keeps its routes until it is connected again or disconnected. The Windows
+  /// service gives normal access back within seconds.
+  static bool get silentTunnelKeepsRoutes => isMacOS;
+
+  /// macOS: after its quick attempts, the automatic reconnection goes on
+  /// every few minutes until it succeeds or the user stops it. While the
+  /// interface runs, the extension leaves it these long retries, and no
+  /// connectivity hint reports the end of an outage beyond the router.
+  static bool get endlessReconnect => isMacOS;
 
   /// macOS: the extension's loopback relay reaches the API while the kill
   /// switch blocks traffic, so a blocked window loads the account and can
@@ -83,6 +136,11 @@ abstract final class PlatformFeatures {
   /// The menu bar icon can be hidden from the settings (macOS only: the
   /// notification area of Windows has its own overflow).
   static bool get trayVisibilitySetting => isMacOS;
+
+  /// Windows shows a notification from the notification-area icon. The macOS
+  /// notification center needs no icon: hiding the menu bar icon leaves the
+  /// notifications to their own setting.
+  static bool get notificationsNeedTrayIcon => isWindows;
 
   /// Windows trust-store recovery for the API certificate. dart:io evaluates
   /// server trust with the macOS Security framework, which needs no recovery.
@@ -100,8 +158,28 @@ abstract final class PlatformFeatures {
   /// switch.
   static bool get routeBasedLeakProtection => isMacOS;
 
+  /// What the certificates, the key and the ciphers of an OpenVPN profile may
+  /// take in the message that carries them to the network extension, which
+  /// holds 64 KiB with the private key and the settings of the session. The
+  /// Windows service has a limit for each field only.
+  static int? get openVpnProfileMessageBytes => isMacOS ? 48 * 1024 : null;
+
+  /// The tunnel uses a network driver (OpenVPN DCO, Wintun). On macOS it uses
+  /// the network interface that the system gives the network extension.
+  static bool get networkDriver => isWindows;
+
   /// Keyboard shortcuts use Command on macOS and Control on Windows.
   static bool get commandShortcuts => isMacOS;
+
+  /// The application has a menu bar at the top of the screen. The runner
+  /// reports its Settings item ("fuzevpn/window" openSettings), and Dart gives
+  /// its titles (setMenuTitles).
+  static bool get applicationMenu => isMacOS;
+
+  /// The runner reports whether the window can be seen and the display
+  /// options Flutter does not read on macOS ("fuzevpn/window"
+  /// windowPresentation).
+  static bool get windowPresentation => isMacOS;
 
   /// The method channel of a native area ("wireguard", "openvpn",
   /// "secure_store", "diagnostics", "tls_trust"). Windows keeps its historical
@@ -113,19 +191,43 @@ abstract final class PlatformFeatures {
   /// Render-time wording of a translated catalogue text.
   ///
   /// On macOS, the system name replaces "Windows", which every catalogue
-  /// keeps verbatim (test/catalog_integrity_test.dart). When the French
-  /// [source] key speaks of "ce PC", the computer is a Mac: the Latin "PC"
-  /// that most catalogues keep becomes "Mac" (inflections such as the German
-  /// "PCs" included), and catalogues that translated it as "computer" stay
-  /// true as they are.
+  /// keeps verbatim (test/catalog_integrity_test.dart), with the case ending
+  /// that Estonian and Finnish attach to it. When the French
+  /// [source] key speaks of "ce PC", the computer is a Mac: the "PC" that most
+  /// catalogues keep, in the letters of their language, becomes "Mac"
+  /// (inflections such as the German "PCs" included), and catalogues that
+  /// translated it as "computer" stay true as they are.
   static String adaptWording(String text, {String? source}) {
     if (!isMacOS) return text;
-    var adapted = text.replaceAll('Windows', systemName);
+    var adapted = text.replaceAllMapped(
+      _windows,
+      (match) => switch (match[1]) {
+        null => systemName,
+        // Finnish: "Windowsin" without its linking vowel.
+        'in' => '$systemName:n',
+        final ending => '$systemName-$ending',
+      },
+    );
     if (source != null && source.contains('ce PC')) {
-      adapted = adapted.replaceAll(_personalComputer, 'Mac');
+      adapted = adapted
+          .replaceAllMapped(
+            _personalComputer,
+            // Danish: "pc's" is a possessive, which "Mac" writes "Macs".
+            (match) => match[1] == null ? 'Mac' : 'Macs',
+          )
+          // Thai separates a Latin word with spaces, not its own words.
+          .replaceAll(_thaiPersonalComputer, ' Mac ');
     }
     return adapted;
   }
 
-  static final _personalComputer = RegExp(r'(?<![A-Za-z])PC(?=s?(?![A-Za-z]))');
+  static final _windows = RegExp('Windows([a-z]+)?');
+
+  /// "PC" of most catalogues, "pc" in Danish and Dutch, "ПК" in Russian and
+  /// Ukrainian.
+  static final _personalComputer = RegExp(
+    r"(?<![A-Za-z])(?:PC|pc)('s)?(?=s?(?![A-Za-z]))|(?<!\p{L})ПК(?!\p{L})",
+    unicode: true,
+  );
+  static final _thaiPersonalComputer = RegExp(' ?พีซี ?');
 }

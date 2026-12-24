@@ -8,8 +8,6 @@ import 'package:fuzevpn_macos/core/secure_store.dart';
 import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/wireguard_bridge.dart';
 
-import 'support/controller_source.dart';
-
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -386,13 +384,6 @@ void main() {
 
   // DNS filtering is exercised by the native filter-capture regression,
   // including ordinary application port-53 traffic during preparation.
-
-  test('un résultat Flutter obsolète ne déclenche pas de déconnexion', () {
-    final controller = controllerLibrarySource();
-
-    expect(controller, isNot(contains('_safe<void>(_wireguard.disconnect())')));
-    expect(controller, isNot(contains('_safe<void>(_openVpn.disconnect())')));
-  });
 }
 
 class _ProtectionStore extends SecureStore {

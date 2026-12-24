@@ -545,3 +545,26 @@ func TestSolicitStartsTheHandshakeAndReceivesTraffic(t *testing.T) {
 		})
 	}
 }
+
+// The length a server writes in an IPv6 header, plus 40 in 16 bits, leaves 0
+// to 39 bytes of the packet: the utun would panic on the empty one.
+func TestTunnelDropsPacketsCutShort(t *testing.T) {
+	for _, kind := range pairKinds {
+		t.Run(kind.name, func(t *testing.T) {
+			pair := newDevicePair(t, kind.extra, resolverAnswer)
+			header := make([]byte, ipv6HeaderLength)
+			header[0], header[6], header[7] = 0x60, 59, 64
+			copy(header[8:], tapResolver6.AsSlice())
+			copy(header[24:], tapLocal6.AsSlice())
+			for _, length := range []uint16{0xffd8, 0xffd9, 0xffff} {
+				binary.BigEndian.PutUint16(header[4:], length)
+				pair.serverTUN.Outbound <- bytes.Clone(header)
+			}
+			binary.BigEndian.PutUint16(header[4:], 0)
+			pair.serverTUN.Outbound <- bytes.Clone(header)
+			if got := nextPacket(t, pair.clientTUN.channel.Inbound); !bytes.Equal(got, header) {
+				t.Fatalf("a packet of %d bytes reached the utun", len(got))
+			}
+		})
+	}
+}

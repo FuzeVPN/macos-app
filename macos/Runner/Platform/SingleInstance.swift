@@ -69,7 +69,7 @@ final class SingleInstance {
             // 100 x 50 ms, like the Windows window lookup.
             for _ in 0..<100 {
                 if let other = otherInstance() {
-                    if !startedHidden { reopen(other) }
+                    guard startedHidden || reopen(other) else { break }
                     exit(0)
                 }
                 usleep(50_000)
@@ -88,25 +88,40 @@ final class SingleInstance {
     }
 
     /// Opening the running application through LaunchServices activates it
-    /// and delivers a reopen event, which shows its window.
-    private func reopen(_ other: NSRunningApplication) {
-        guard let url = other.bundleURL else {
-            _ = other.activate(options: [])
-            return
-        }
+    /// and delivers a reopen event, which shows its window. When its bundle
+    /// cannot be opened any more (a removed or replaced copy), it is only
+    /// activated, which never shows a hidden window. False when no window
+    /// can be expected, so that this launch does not end without a word.
+    private func reopen(_ other: NSRunningApplication) -> Bool {
+        guard let url = other.bundleURL else { return activateWindow(of: other) }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         let done = DispatchSemaphore(value: 0)
-        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, _ in
+        let outcome = OpenOutcome()
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, error in
+            outcome.failed = error != nil
             done.signal()
         }
-        _ = done.wait(timeout: .now() + 2)
+        // No answer in time: LaunchServices is still at it.
+        guard done.wait(timeout: .now() + 2) == .success, outcome.failed else { return true }
+        return activateWindow(of: other)
+    }
+
+    /// Hidden in the menu bar, the application is an accessory
+    /// (AppLifecycle.hideToMenuBar).
+    private func activateWindow(of other: NSRunningApplication) -> Bool {
+        other.activationPolicy == .regular && other.activate(options: [])
+    }
+
+    /// Written by the completion before the semaphore, read after it.
+    private final class OpenOutcome {
+        var failed = false
     }
 }
 
 /// Language selection of the native dialogs, ported from the Windows
 /// `native_dialog_localization.h`: the language saved by the application
-/// first, then the system's preferred language, French otherwise.
+/// first, then the preferred languages of the system, French otherwise.
 enum NativeLocalization {
     typealias Entry = StartupFailureCatalog.Entry
 
@@ -143,9 +158,17 @@ enum NativeLocalization {
         return normalized
     }
 
-    /// `NativeSystemCatalog`.
-    static func system(_ locale: String) -> Entry {
-        let fallback = find("fr") ?? StartupFailureCatalog.entries[0]
+    /// The first of the preferred languages of the user that has a catalog,
+    /// French when none has, as in the window (AppLanguageLocale.fromLocales).
+    static func preferred(_ locales: [String]) -> Entry {
+        for locale in locales {
+            if let entry = system(locale) { return entry }
+        }
+        return find("fr") ?? StartupFailureCatalog.entries[0]
+    }
+
+    /// `NativeSystemCatalog`, nil for a language without a catalog.
+    static func system(_ locale: String) -> Entry? {
         let parts = normalize(locale).split(separator: "_", omittingEmptySubsequences: false).map(String.init)
         let language = parts.first ?? ""
         var script = ""
@@ -157,9 +180,9 @@ enum NativeLocalization {
         if language == "zh" {
             let traditional = script == "hant" ||
                 (script != "hans" && (region == "tw" || region == "hk" || region == "mo"))
-            return find(traditional ? "zh_Hant" : "zh_Hans") ?? fallback
+            return find(traditional ? "zh_Hant" : "zh_Hans")
         }
-        guard let selected = stored(language) else { return fallback }
+        guard let selected = stored(language) else { return nil }
         var requiredScript: String?
         switch selected.code {
         case "pa": requiredScript = "guru"
@@ -167,11 +190,11 @@ enum NativeLocalization {
         case "sr": requiredScript = "cyrl"
         default: requiredScript = nil
         }
-        if let required = requiredScript, !script.isEmpty, script != required { return fallback }
+        if let required = requiredScript, !script.isEmpty, script != required { return nil }
         if script.isEmpty && ((selected.code == "pa" && region == "pk") ||
                               (selected.code == "az" && region == "ir") ||
                               (selected.code == "uz" && region == "af")) {
-            return fallback
+            return nil
         }
         return selected
     }
@@ -180,7 +203,7 @@ enum NativeLocalization {
         if case .value(let saved) = SecureStore.read("app_language"), let entry = stored(saved) {
             return entry
         }
-        return system(Locale.preferredLanguages.first ?? "fr")
+        return preferred(Locale.preferredLanguages)
     }
 }
 

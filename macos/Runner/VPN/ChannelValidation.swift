@@ -517,9 +517,14 @@ struct ProtectionOptions: Equatable {
         )
     }
 
-    /// Whether a failed connect keeps the session (Windows re-prepares the
-    /// protection only for these options; otherwise G-8 ends the session).
-    var retainsProtectionAfterFailure: Bool { killSwitch || ipv4Only }
+    /// Whether a prepare has traffic to hold back before the tunnel is up:
+    /// all of it with the kill switch, IPv6 with IPv4 only.
+    var blocksBeforeTunnel: Bool { killSwitch || ipv4Only }
+
+    /// Whether a failed connect keeps the session. Only with the kill switch
+    /// (Windows also keeps the IPv6 block of IPv4 only): any other standby
+    /// lets IPv4 out in clear, while macOS shows a connected VPN.
+    var retainsProtectionAfterFailure: Bool { killSwitch }
 
     /// Arguments of the prepare request equivalent to `source`: the Dart
     /// protection keys copied unchanged, so that the extension decodes them
@@ -711,7 +716,7 @@ struct AmneziaWgConfiguration {
               addresses[0].hasSuffix("/32"),
               isCanonicalIPv4(String(addresses[0].dropLast(3))),
               let dns = ChannelArgumentReader.stringList(arguments["dns"]),
-              !dns.isEmpty, dns.count <= 16,
+              !dns.isEmpty, dns.count <= TunnelIPC.maximumAmneziaWgResolvers,
               let routes = ChannelArgumentReader.stringList(arguments["allowedIps"]),
               routes.count == addresses.count, routes[0] == "0.0.0.0/0",
               ChannelArgumentReader.integer(arguments["mtu"]) == 1280,

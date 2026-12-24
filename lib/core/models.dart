@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'amneziawg_models.dart';
+import 'platform_features.dart';
 
 export 'subscription_models.dart';
 
@@ -44,6 +45,9 @@ class NetworkProtectionStatus {
     this.ownedByAnotherUser = false,
     this.runtimeAbsent = false,
     this.stoppedOutsideApp = false,
+    this.onDemandArmed = false,
+    this.configurationRequestOpen = false,
+    this.splitTunnelRangesUnrouted = false,
   });
 
   final bool active;
@@ -62,6 +66,22 @@ class NetworkProtectionStatus {
   /// an explicit Disconnect, nothing reconnects it until the user connects
   /// again. Never set while a session runs; Windows never sends it.
   final bool stoppedOutsideApp;
+
+  /// macOS: no session runs and nothing blocks, but the kill switch's
+  /// on-demand rule of this account's last connection, made with the
+  /// protocol family that reports it, is still on. macOS may start that
+  /// session by itself, with its settings, until a Disconnect. Windows never
+  /// sends it.
+  final bool onDemandArmed;
+
+  /// macOS: the first connection waits for the user to answer the system's
+  /// request to add the VPN configuration. Windows never sends it.
+  final bool configurationRequestOpen;
+
+  /// macOS: included split-tunnel ranges have no route in the running
+  /// tunnel, which does not carry their address family, and stay blocked.
+  /// Set only while a tunnel runs; Windows never sends it.
+  final bool splitTunnelRangesUnrouted;
   bool get blocksTraffic => active && killSwitch;
 
   factory NetworkProtectionStatus.fromMap(Map<Object?, Object?> value) {
@@ -71,15 +91,24 @@ class NetworkProtectionStatus {
     final ownedByAnotherUser = value['ownedByAnotherUser'] ?? false;
     final runtimeAbsent = value['runtimeAbsent'] ?? false;
     final stoppedOutsideApp = value['stoppedOutsideApp'] ?? false;
+    final onDemandArmed = value['onDemandArmed'] ?? false;
+    final configurationRequestOpen = value['configurationRequestOpen'] ?? false;
+    final splitTunnelRangesUnrouted =
+        value['splitTunnelRangesUnrouted'] ?? false;
     if (active is! bool ||
         killSwitch is! bool ||
         phase is! String ||
         ownedByAnotherUser is! bool ||
         runtimeAbsent is! bool ||
         stoppedOutsideApp is! bool ||
+        onDemandArmed is! bool ||
+        configurationRequestOpen is! bool ||
+        splitTunnelRangesUnrouted is! bool ||
         !{'inactive', 'prepared', 'tunnel'}.contains(phase) ||
         active != (phase != 'inactive') ||
-        (stoppedOutsideApp && active)) {
+        (stoppedOutsideApp && active) ||
+        (onDemandArmed && (active || stoppedOutsideApp)) ||
+        (configurationRequestOpen && active)) {
       throw const FormatException('État de protection réseau invalide.');
     }
     return NetworkProtectionStatus(
@@ -89,6 +118,9 @@ class NetworkProtectionStatus {
       ownedByAnotherUser: ownedByAnotherUser,
       runtimeAbsent: runtimeAbsent,
       stoppedOutsideApp: stoppedOutsideApp,
+      onDemandArmed: onDemandArmed,
+      configurationRequestOpen: configurationRequestOpen,
+      splitTunnelRangesUnrouted: splitTunnelRangesUnrouted,
     );
   }
 }
@@ -118,6 +150,13 @@ enum LocationMigrationStatus { draining, activating, ready, blocked }
 
 const _maxOpenVpnCertificatePemBytes = 64 * 1024;
 const _maxOpenVpnTlsCryptV2KeyBytes = 8 * 1024;
+
+/// Size of [values] in a JSON message of the macOS runner, which also escapes
+/// each slash.
+int _messageBytes(List<String> values) {
+  final json = jsonEncode(values);
+  return utf8.encode(json).length + '/'.allMatches(json).length;
+}
 
 bool _isStrictPemSequence(
   String value, {
@@ -232,7 +271,7 @@ class LocationMigration {
         ? bodyRetryAfter.toInt()
         : null;
     final seconds = retryAfterSeconds ?? bodySeconds ?? 2;
-    if (seconds < 0 || seconds > 120) {
+    if (seconds < 0) {
       throw const FormatException('Migration d’emplacement invalide.');
     }
     return LocationMigration(
@@ -241,7 +280,9 @@ class LocationMigration {
       sourceLocationId: requiredIdentifier('source_location_id'),
       targetLocationId: requiredIdentifier('target_location_id'),
       status: status,
-      retryAfterSeconds: seconds,
+      // A long wait is no reason to lose an accepted migration: it is
+      // followed again after two minutes at most.
+      retryAfterSeconds: seconds > 120 ? 120 : seconds,
     );
   }
 }
@@ -852,6 +893,17 @@ class OpenVpnActivation {
           maxBytes: _maxOpenVpnTlsCryptV2KeyBytes,
           allowMultiple: false,
         )) {
+      throw const FormatException('Profil OpenVPN invalide.');
+    }
+    final messageLimit = PlatformFeatures.openVpnProfileMessageBytes;
+    if (messageLimit != null &&
+        _messageBytes([
+              certificatePem,
+              caCertificatePem,
+              tlsCryptV2ClientKey,
+              ...ciphers,
+            ]) >
+            messageLimit) {
       throw const FormatException('Profil OpenVPN invalide.');
     }
 

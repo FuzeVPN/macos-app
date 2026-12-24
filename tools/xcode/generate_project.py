@@ -8,11 +8,14 @@ original identifier (the Flutter tool looks some of them up) and adds:
 * the Packet Tunnel system extension target (Swift, Objective-C++);
 * the shared Swift sources compiled into both the app and the extension;
 * the embedding of the system extension in Contents/Library/SystemExtensions;
-* the phase that builds the native engines before the extension compiles.
+* the phase that builds the native engines before the extension compiles;
+* the TunnelTests target: unit tests without a host application that compile
+  every source of the extension except main.swift, with its settings.
 
 Source files are discovered on disk, so adding or removing a file only needs
 `python3 tools/xcode/generate_project.py`; `--check` fails when the committed
-project differs from the generated one (used by CI).
+project differs from the generated one, or when the shared scheme names a
+target the project does not have (used by CI).
 
 Only the Python standard library is used.
 """
@@ -24,10 +27,12 @@ import hashlib
 import pathlib
 import re
 import sys
+from xml.etree import ElementTree
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MACOS = ROOT / "macos"
 OUTPUT = MACOS / "Runner.xcodeproj" / "project.pbxproj"
+SCHEME = MACOS / "Runner.xcodeproj" / "xcshareddata" / "xcschemes" / "Runner.xcscheme"
 
 APP_PRODUCT = "FuzeVPN.app"
 EXTENSION_PRODUCT = "com.fuzevpn.mac.tunnel.systemextension"
@@ -391,6 +396,7 @@ def build() -> str:
     shared_dir = MACOS / "Shared"
     tunnel_dir = MACOS / "PacketTunnel"
     tests_dir = MACOS / "RunnerTests"
+    tunnel_tests_dir = MACOS / "TunnelTests"
 
     template_runner_files = {
         runner_dir / "AppDelegate.swift": ("33CC10F02044A3C60003C045", "33CC10F12044A3C60003C045"),
@@ -439,6 +445,7 @@ def build() -> str:
     runner_sources: list[Ref] = []
     tunnel_sources: list[Ref] = []
     tests_sources: list[Ref] = []
+    tunnel_tests_sources: list[Ref] = []
 
     # Template resources that are not plain files.
     resource_like = {runner_dir / "Info.plist", runner_dir / "Assets.xcassets", runner_dir / "Base.lproj" / "MainMenu.xib"}
@@ -454,14 +461,22 @@ def build() -> str:
         if path.suffix in SOURCE_SUFFIXES:
             runner_sources.append(build_file("Runner", path, fid, "Sources"))
             tunnel_sources.append(build_file("PacketTunnel", path, fid, "Sources"))
+            tunnel_tests_sources.append(build_file("TunnelTests", path, fid, "Sources"))
     for path in discover(tunnel_dir):
         fid = register(path)
         if path.suffix in SOURCE_SUFFIXES:
             tunnel_sources.append(build_file("PacketTunnel", path, fid, "Sources"))
+            # main.swift starts the extension process; a test bundle has none.
+            if path != tunnel_dir / "main.swift":
+                tunnel_tests_sources.append(build_file("TunnelTests", path, fid, "Sources"))
     for path in discover(tests_dir):
         fid = register(path)
         if path.suffix in SOURCE_SUFFIXES:
             tests_sources.append(build_file("RunnerTests", path, fid, "Sources"))
+    for path in discover(tunnel_tests_dir):
+        fid = register(path)
+        if path.suffix in SOURCE_SUFFIXES:
+            tunnel_tests_sources.append(build_file("TunnelTests", path, fid, "Sources"))
 
     # Template-only references.
     p.add(T["registrant"], "GeneratedPluginRegistrant.swift", {
@@ -538,10 +553,15 @@ def build() -> str:
         for n in ("NetworkExtension", "SystemExtensions", "ServiceManagement", "Security",
                   "SystemConfiguration", "UserNotifications")
     ]
-    tunnel_links = [
-        link("PacketTunnel", frameworks[n], f"{n}.framework")
-        for n in ("NetworkExtension", "Security", "SystemConfiguration", "Network")
-    ] + [link("PacketTunnel", libresolv, "libresolv.tbd")]
+
+    def tunnel_link(target: str) -> list[Ref]:
+        return [
+            link(target, frameworks[n], f"{n}.framework")
+            for n in ("NetworkExtension", "Security", "SystemConfiguration", "Network")
+        ] + [link(target, libresolv, "libresolv.tbd")]
+
+    tunnel_links = tunnel_link("PacketTunnel")
+    tunnel_tests_links = tunnel_link("TunnelTests")
 
     p.add(T["frameworks_group"], "Frameworks", {
         "isa": "PBXGroup",
@@ -558,8 +578,12 @@ def build() -> str:
     ext_ref = p.add(ident("product", "PacketTunnel"), EXTENSION_PRODUCT, {
         "isa": "PBXFileReference", "explicitFileType": "wrapper.system-extension", "includeInIndex": 0,
         "path": EXTENSION_PRODUCT, "sourceTree": "BUILT_PRODUCTS_DIR"})
+    tunnel_tests_ref = p.add(ident("product", "TunnelTests"), "TunnelTests.xctest", {
+        "isa": "PBXFileReference", "explicitFileType": "wrapper.cfbundle", "includeInIndex": 0,
+        "path": "TunnelTests.xctest", "sourceTree": "BUILT_PRODUCTS_DIR"})
     p.add(T["products"], "Products", {
-        "isa": "PBXGroup", "children": [Ref(T["app_ref"]), Ref(T["tests_ref"]), Ref(ext_ref)],
+        "isa": "PBXGroup",
+        "children": [Ref(T["app_ref"]), Ref(T["tests_ref"]), Ref(ext_ref), Ref(tunnel_tests_ref)],
         "name": "Products", "sourceTree": "<group>"})
 
     # Groups mirroring the folders.
@@ -620,6 +644,13 @@ def build() -> str:
     phase(T["tests_frameworks"], "PBXFrameworksBuildPhase", "Frameworks", [])
     phase(T["tests_resources"], "PBXResourcesBuildPhase", "Resources", [])
 
+    tunnel_tests_sources_phase = phase(ident("phase", "tunnel-tests-sources"), "PBXSourcesBuildPhase",
+                                       "Sources", tunnel_tests_sources)
+    tunnel_tests_frameworks_phase = phase(ident("phase", "tunnel-tests-frameworks"), "PBXFrameworksBuildPhase",
+                                          "Frameworks", tunnel_tests_links)
+    tunnel_tests_resources_phase = phase(ident("phase", "tunnel-tests-resources"), "PBXResourcesBuildPhase",
+                                         "Resources", [])
+
     # Dependencies.
     p.add(T["proxy_assemble"], "PBXContainerItemProxy", {
         "isa": "PBXContainerItemProxy", "containerPortal": Ref(T["project"]), "proxyType": 1,
@@ -637,6 +668,12 @@ def build() -> str:
         "remoteGlobalIDString": tunnel_target, "remoteInfo": "PacketTunnel"})
     dep_tunnel = p.add(ident("dependency", "PacketTunnel"), "PBXTargetDependency", {
         "isa": "PBXTargetDependency", "target": Ref(tunnel_target), "targetProxy": Ref(proxy_tunnel)})
+    # TunnelTests links the native engines that the extension's phase builds.
+    proxy_tests_tunnel = p.add(ident("proxy", "TunnelTests", "PacketTunnel"), "PBXContainerItemProxy", {
+        "isa": "PBXContainerItemProxy", "containerPortal": Ref(T["project"]), "proxyType": 1,
+        "remoteGlobalIDString": tunnel_target, "remoteInfo": "PacketTunnel"})
+    dep_tests_tunnel = p.add(ident("dependency", "TunnelTests", "PacketTunnel"), "PBXTargetDependency", {
+        "isa": "PBXTargetDependency", "target": Ref(tunnel_target), "targetProxy": Ref(proxy_tests_tunnel)})
 
     # Build configurations.
     def cfg(oid: str, name: str, settings: dict, base: str | None = None) -> str:
@@ -711,6 +748,27 @@ def build() -> str:
     cfg_list(T["cfglist_tests"], 'Build configuration list for PBXNativeTarget "RunnerTests"',
              [T["cfg_tests_debug"], T["cfg_tests_release"], T["cfg_tests_profile"]])
 
+    # The extension's own settings, engines included, for a bundle that no
+    # application hosts.
+    tunnel_tests_cfgs = []
+    for name in ("Debug", "Release", "Profile"):
+        tunnel_tests_cfgs.append(cfg(ident("config", "TunnelTests", name), name, {
+            "CODE_SIGN_ENTITLEMENTS": "",
+            "CURRENT_PROJECT_VERSION": "1",
+            "GENERATE_INFOPLIST_FILE": "YES",
+            "INFOPLIST_FILE": "",
+            "MARKETING_VERSION": "1.0",
+            "PRODUCT_BUNDLE_IDENTIFIER": "com.fuzevpn.mac.TunnelTests",
+            "PRODUCT_MODULE_NAME": "TunnelTests",
+            "PRODUCT_NAME": "TunnelTests",
+            "PROVISIONING_PROFILE_SPECIFIER": "",
+            "SWIFT_VERSION": "5.0",
+            **({"SWIFT_OPTIMIZATION_LEVEL": "-Onone"} if name == "Debug" else {}),
+        }, tunnel_xcconfig))
+    tunnel_tests_cfglist = cfg_list(ident("configlist", "TunnelTests"),
+                                    'Build configuration list for PBXNativeTarget "TunnelTests"',
+                                    tunnel_tests_cfgs)
+
     # Targets.
     p.add(T["assemble"], "Flutter Assemble", {
         "isa": "PBXAggregateTarget", "buildConfigurationList": Ref(T["cfglist_assemble"]),
@@ -735,6 +793,13 @@ def build() -> str:
         "buildRules": [], "dependencies": [Ref(T["dep_runner"])], "name": "RunnerTests",
         "productName": "RunnerTests", "productReference": Ref(T["tests_ref"]),
         "productType": "com.apple.product-type.bundle.unit-test"})
+    tunnel_tests_target = p.add(ident("target", "TunnelTests"), "TunnelTests", {
+        "isa": "PBXNativeTarget", "buildConfigurationList": Ref(tunnel_tests_cfglist),
+        "buildPhases": [Ref(tunnel_tests_sources_phase), Ref(tunnel_tests_frameworks_phase),
+                        Ref(tunnel_tests_resources_phase)],
+        "buildRules": [], "dependencies": [Ref(dep_tests_tunnel)], "name": "TunnelTests",
+        "productName": "TunnelTests", "productReference": Ref(tunnel_tests_ref),
+        "productType": "com.apple.product-type.bundle.unit-test"})
 
     p.add(T["project"], "Project object", {
         "isa": "PBXProject",
@@ -748,6 +813,7 @@ def build() -> str:
                 T["runner"]: {"CreatedOnToolsVersion": "9.2", "LastSwiftMigration": "1100",
                               "ProvisioningStyle": "Manual"},
                 tunnel_target: {"CreatedOnToolsVersion": "16.0", "ProvisioningStyle": "Manual"},
+                tunnel_tests_target: {"CreatedOnToolsVersion": "16.0", "ProvisioningStyle": "Manual"},
                 T["assemble"]: {"CreatedOnToolsVersion": "9.2", "ProvisioningStyle": "Manual"},
             },
         },
@@ -761,10 +827,34 @@ def build() -> str:
         "productRefGroup": Ref(T["products"]),
         "projectDirPath": "",
         "projectRoot": "",
-        "targets": [Ref(T["runner"]), Ref(tunnel_target), Ref(T["runner_tests"]), Ref(T["assemble"])],
+        "targets": [Ref(T["runner"]), Ref(tunnel_target), Ref(T["runner_tests"]), Ref(tunnel_tests_target),
+                    Ref(T["assemble"])],
     })
 
     return p.render(T["project"])
+
+
+def scheme_errors() -> list[str]:
+    """Targets the shared scheme names wrongly, or test targets it leaves out."""
+    targets = {
+        T["runner"]: "Runner",
+        T["runner_tests"]: "RunnerTests",
+        ident("target", "TunnelTests"): "TunnelTests",
+    }
+    root = ElementTree.parse(SCHEME).getroot()
+    errors = [
+        f"unknown target {reference.get('BlueprintName')} ({reference.get('BlueprintIdentifier')})"
+        for reference in root.iter("BuildableReference")
+        if targets.get(reference.get("BlueprintIdentifier")) != reference.get("BlueprintName")
+    ]
+    tested = {
+        reference.get("BlueprintName")
+        for testable in root.iter("TestableReference")
+        if testable.get("skipped") == "NO"
+        for reference in testable.iter("BuildableReference")
+    }
+    errors += [f"{name} is not tested" for name in ("RunnerTests", "TunnelTests") if name not in tested]
+    return errors
 
 
 def main() -> int:
@@ -778,7 +868,10 @@ def main() -> int:
             print(f"{OUTPUT.relative_to(ROOT)} is out of date; run tools/xcode/generate_project.py",
                   file=sys.stderr)
             return 1
-        return 0
+        errors = scheme_errors()
+        for error in errors:
+            print(f"{SCHEME.relative_to(ROOT)}: {error}", file=sys.stderr)
+        return 1 if errors else 0
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT.write_text(text, encoding="utf-8", newline="\n")
     print(f"wrote {OUTPUT.relative_to(ROOT)}")

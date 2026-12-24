@@ -59,6 +59,20 @@ void main() {
       for (final value in [
         null,
         {'active': true, 'killSwitch': true, 'phase': 'inactive'},
+        // An armed on-demand rule is reported only where nothing runs.
+        {
+          'active': true,
+          'killSwitch': true,
+          'phase': 'prepared',
+          'onDemandArmed': true,
+        },
+        {
+          'active': false,
+          'killSwitch': false,
+          'phase': 'inactive',
+          'stoppedOutsideApp': true,
+          'onDemandArmed': true,
+        },
       ]) {
         messenger.setMockMethodCallHandler(
           wireGuardChannel,

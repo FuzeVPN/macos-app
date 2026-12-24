@@ -20,6 +20,12 @@ const _device = VpnDevice(
   location: fixture.frankfurt1,
   createdAt: null,
 );
+const _movedDevice = VpnDevice(
+  deviceId: 'device-1',
+  name: 'Test Windows',
+  location: fixture.frankfurt2,
+  createdAt: null,
+);
 const _marker = StoredLocationMigration(
   migrationId: 'migration-1',
   deviceId: 'device-1',
@@ -209,6 +215,7 @@ void main() {
   test('F10 polling ready waits for the existing connection command', () async {
     final api = _Api()
       ..registerGate = Completer<void>()
+      ..deviceAfterRegister = _movedDevice
       ..pollResults = [_migration('ready')];
     final store = _Store()..marker = _marker;
     final controller = _controller(api: api, store: store);
@@ -549,6 +556,83 @@ void main() {
       },
     );
 
+    test('the owner of the device shares the record without disturbing '
+        'it', () async {
+      final store = SecureStore();
+      expect(await store.deviceOwner(), isNull);
+      // Clearing an absent owner writes nothing.
+      await store.clearDeviceOwner();
+      expect(calls.where((call) => call.method == 'write'), isEmpty);
+
+      await store.saveOpenVpnRenewalDeviceId('device-1');
+      await store.saveDeviceOwner(accountId: 'user-1', deviceId: 'device-1');
+      const owner = (accountId: 'user-1', deviceId: 'device-1');
+      expect(await store.deviceOwner(), owner);
+      expect((await store.locationMigration())?.migrationId, 'legacy-1');
+      // Only identifiers are kept, in the native store's fixed keys.
+      final record = jsonDecode(disk['location_migration_state']!) as Map;
+      expect(record.keys.toSet(), {
+        'version',
+        'migration',
+        'openvpn_renewal_device',
+        'device_owner_account',
+        'device_owner_device',
+      });
+
+      // The same owner is not written again.
+      final writes = calls.where((call) => call.method == 'write').length;
+      await store.saveDeviceOwner(accountId: 'user-1', deviceId: 'device-1');
+      expect(calls.where((call) => call.method == 'write'), hasLength(writes));
+
+      // The end of a server change or of a renewal keeps it.
+      await store.saveLocationMigration(_marker);
+      await store.clearLocationMigration();
+      await store.clearOpenVpnRenewalDeviceId();
+      expect(await store.deviceOwner(), owner);
+
+      await store.clearDeviceOwner();
+      expect(await store.deviceOwner(), isNull);
+      expect(jsonDecode(disk['location_migration_state']!), {
+        'version': 1,
+        'migration': null,
+      });
+    });
+
+    test('each account finds the device it had on this computer', () async {
+      final store = SecureStore();
+      Future<String?> change(String account, {bool keepOthers = true}) =>
+          store.changeDeviceOwner(account, keepOthers: keepOthers);
+      expect(await change('user-1'), isNull);
+      expect(calls.where((call) => call.method == 'write'), isEmpty);
+
+      await store.saveDeviceOwner(accountId: 'user-1', deviceId: 'device-1');
+      expect(await change('user-2'), isNull);
+      expect(await store.deviceOwner(), isNull);
+      await store.saveDeviceOwner(accountId: 'user-2', deviceId: 'device-2');
+      // Another entry of the record keeps the devices of the others.
+      await store.saveLocationMigration(_marker);
+      await store.clearLocationMigration();
+      expect(await change('user-1'), 'device-1');
+      expect(await store.deviceOwner(), (
+        accountId: 'user-1',
+        deviceId: 'device-1',
+      ));
+
+      // A device forgotten by one account leaves that of the other.
+      await store.clearDeviceOwner();
+      expect(await change('user-2'), 'device-2');
+      expect(await change('user-1'), isNull);
+
+      // Windows replaces the identity: the device goes with it.
+      expect(await change('user-2'), 'device-2');
+      expect(await change('user-1', keepOthers: false), isNull);
+      expect(await change('user-2'), isNull);
+      expect(jsonDecode(disk['location_migration_state']!), {
+        'version': 1,
+        'migration': null,
+      });
+    });
+
     test(
       'an unreadable record is never replaced by the renewal marker',
       () async {
@@ -642,6 +726,7 @@ class _Api extends fixture.MigrationApi {
   final registerStarted = Completer<void>();
   final List<String> registerLocations = [];
   ApiException? pollError;
+  VpnDevice deviceAfterRegister = _device;
   @override
   Future<List<Location>> locations() async => catalog;
   @override
@@ -667,7 +752,7 @@ class _Api extends fixture.MigrationApi {
     registerLocations.add(locationId);
     if (!registerStarted.isCompleted) registerStarted.complete();
     await registerGate?.future;
-    device = _device;
+    device = deviceAfterRegister;
     return super.registerDevice(
       token: token,
       name: name,
@@ -689,11 +774,14 @@ class _Api extends fixture.MigrationApi {
       pollCalls++;
       throw failure;
     }
-    return super.getLocationMigration(
+    final answer = await super.getLocationMigration(
       token: token,
       deviceId: deviceId,
       migrationId: migrationId,
     );
+    // A ready migration has moved the device in the account's list too.
+    if (answer.status == LocationMigrationStatus.ready) device = _movedDevice;
+    return answer;
   }
 }
 

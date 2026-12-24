@@ -153,6 +153,27 @@ const _nodeUnavailableIssue = DeviceEnrollmentIssue(
 );
 
 void main() {
+  testWidgets('a failure without a card offers to connect again under the '
+      'kill switch', (tester) async {
+    final controller = _BlockedRetryController();
+    final strings = AppStrings.forLanguage(controller.language);
+    await _pump(tester, controller);
+    expect(
+      find.widgetWithText(FilledButton, strings.text('Déconnecter')),
+      findsOneWidget,
+    );
+    expect(
+      find.widgetWithText(OutlinedButton, strings.text('Diagnostic')),
+      findsNothing,
+    );
+    await tester.tap(_retryButton(strings));
+    await tester.pump();
+    expect(controller.retries, 1);
+    expect(controller.toggles, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+    controller.dispose();
+  });
+
   testWidgets('every language retries instead of disconnecting', (
     tester,
   ) async {
@@ -198,6 +219,32 @@ void main() {
 
       expect(controller.retries, 1);
       expect(controller.toggles, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+      controller.dispose();
+    });
+  }
+
+  for (final connected in [false, true]) {
+    testWidgets('a failed server change offers to connect again '
+        '(connected: $connected)', (tester) async {
+      final controller = _BlockedRetryController()
+        ..errorMessage = 'Le changement de serveur n’a pas pu être effectué.';
+      if (connected) {
+        controller
+          ..activeProtocol = VpnProtocol.wireGuard
+          ..vpnStatus = VpnStatus.connected;
+      }
+      final strings = AppStrings.forLanguage(AppLanguage.french);
+      await _pump(tester, controller);
+
+      expect(find.text(controller.errorMessage!), findsOneWidget);
+      expect(_retryButton(strings), connected ? findsNothing : findsOneWidget);
+      if (!connected) {
+        await tester.tap(_retryButton(strings));
+        await tester.pumpAndSettle();
+        expect(controller.retries, 1);
+        expect(controller.toggles, 0);
+      }
       await tester.pumpWidget(const SizedBox.shrink());
       controller.dispose();
     });
@@ -395,6 +442,8 @@ void main() {
     )) {
       final controller = _BlockedRetryController()
         ..language = language
+        // Under the kill switch the card also asks for a Disconnect.
+        ..vpnStatus = VpnStatus.error
         ..deviceEnrollmentIssue = _emailIssue;
       final strings = AppStrings.forLanguage(language);
       await _pump(tester, controller);

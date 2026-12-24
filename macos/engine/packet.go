@@ -124,6 +124,41 @@ func parseUDPPacket(packet []byte) (source, destination netip.AddrPort, payload 
 	return source, destination, udp[udpHeaderLength:length], true
 }
 
+// hasIPHeader tells whether packet has at least the fixed header of its IP
+// version.
+func hasIPHeader(packet []byte) bool {
+	if len(packet) == 0 {
+		return false
+	}
+	switch packet[0] >> 4 {
+	case 4:
+		return len(packet) >= ipv4HeaderLength
+	case 6:
+		return len(packet) >= ipv6HeaderLength
+	}
+	return false
+}
+
+// udpFlow returns the source port and the destination of a UDP packet, or of
+// the first fragment of one.
+func udpFlow(packet []byte) (source uint16, destination netip.AddrPort, ok bool) {
+	p, ok := parseIPPacket(packet)
+	if !ok {
+		return 0, netip.AddrPort{}, false
+	}
+	protocol, first, udp := p.protocol, p.first, p.transport()
+	if !p.ipv4() && protocol == protocolFragment && len(udp) >= fragmentHeaderLength {
+		protocol, first = udp[0], binary.BigEndian.Uint16(udp[2:])&0xfff8 == 0
+		udp = udp[fragmentHeaderLength:]
+	}
+	if protocol != protocolUDP || !first || len(udp) < udpHeaderLength {
+		return 0, netip.AddrPort{}, false
+	}
+	_, field := p.addresses()
+	address, _ := netip.AddrFromSlice(field)
+	return binary.BigEndian.Uint16(udp), netip.AddrPortFrom(address, binary.BigEndian.Uint16(udp[2:])), true
+}
+
 // ipPacket is a view of an IPv4 or IPv6 packet, cut to its length. header is
 // the offset of what follows the IP header.
 type ipPacket struct {

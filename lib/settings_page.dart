@@ -89,50 +89,54 @@ class _SettingsPageState extends State<_SettingsPage> {
                 onSelectionChanged: (value) => controller.setTheme(value.first),
               ),
               const SizedBox(height: 20),
-              DropdownButtonFormField<AppLanguage>(
-                key: _languageFieldKey,
-                initialValue: controller.language,
-                isExpanded: true,
-                itemHeight: null,
-                menuMaxHeight: 440,
-                decoration: InputDecoration(
-                  labelText: context.tr('Langue'),
-                  prefixIcon: const Icon(Icons.language_outlined),
-                ),
-                items: AppLanguage.sortedValues
-                    .map(
-                      (value) => DropdownMenuItem(
-                        value: value,
-                        child: Row(
-                          children: [
-                            if (value == AppLanguage.system)
-                              const Icon(Icons.language_outlined, size: 24)
-                            else
-                              _CountryFlag(
-                                countryCode: value.flagCountryCode!,
-                                width: 24,
-                                height: 16,
+              // A node of its own, or its action becomes the one of the card.
+              Semantics(
+                container: true,
+                child: DropdownButtonFormField<AppLanguage>(
+                  key: _languageFieldKey,
+                  initialValue: controller.language,
+                  isExpanded: true,
+                  itemHeight: null,
+                  menuMaxHeight: 440,
+                  decoration: InputDecoration(
+                    labelText: context.tr('Langue'),
+                    prefixIcon: const Icon(Icons.language_outlined),
+                  ),
+                  items: AppLanguage.sortedValues
+                      .map(
+                        (value) => DropdownMenuItem(
+                          value: value,
+                          child: Row(
+                            children: [
+                              if (value == AppLanguage.system)
+                                const Icon(Icons.language_outlined, size: 24)
+                              else
+                                _CountryFlag(
+                                  countryCode: value.flagCountryCode!,
+                                  width: 24,
+                                  height: 16,
+                                ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  AppLocalizations.of(context).strings
+                                      .languageName(value),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  textDirection: value == AppLanguage.system
+                                      ? Directionality.of(context)
+                                      : value.isRightToLeft
+                                      ? TextDirection.rtl
+                                      : TextDirection.ltr,
+                                ),
                               ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                AppLocalizations.of(context).strings
-                                    .languageName(value),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                textDirection: value == AppLanguage.system
-                                    ? Directionality.of(context)
-                                    : value.isRightToLeft
-                                    ? TextDirection.rtl
-                                    : TextDirection.ltr,
-                              ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
-                      ),
-                    )
-                    .toList(growable: false),
-                onChanged: _selectLanguage,
+                      )
+                      .toList(growable: false),
+                  onChanged: _selectLanguage,
+                ),
               ),
             ],
           ),
@@ -187,7 +191,7 @@ class _SettingsPageState extends State<_SettingsPage> {
                     'Affiche uniquement les connexions, interruptions inattendues et erreurs importantes.',
                   ),
                 ),
-                value: controller.windowsNotificationsEnabled,
+                value: controller.showsNotifications,
                 onChanged: controller.setWindowsNotifications,
               ),
               if (PlatformFeatures.networkExtension) ...[
@@ -220,7 +224,10 @@ class _SettingsPageState extends State<_SettingsPage> {
                 title: Text(context.tr('Kill switch')),
                 subtitle: Text(
                   context.tr(
-                    'Connecté, votre trafic reste toujours dans le tunnel. Le kill switch bloque aussi Internet pendant la connexion, la reconnexion, après une coupure, un plantage ou un redémarrage. Sans lui, rien n’est bloqué hors connexion.',
+                    // macOS has no filter at boot for VPN applications.
+                    PlatformFeatures.isMacOS
+                        ? 'Connecté, votre trafic reste toujours dans le tunnel. Le kill switch bloque aussi Internet pendant la connexion, la reconnexion et après une coupure ou un plantage de l’application. Sans lui, rien n’est bloqué hors connexion. Au redémarrage du Mac, du trafic peut passer avant que le blocage ne commence.'
+                        : 'Connecté, votre trafic reste toujours dans le tunnel. Le kill switch bloque aussi Internet pendant la connexion, la reconnexion, après une coupure, un plantage ou un redémarrage. Sans lui, rien n’est bloqué hors connexion.',
                   ),
                 ),
                 value: controller.killSwitchEnabled,
@@ -289,20 +296,45 @@ class _SettingsPageState extends State<_SettingsPage> {
                   ),
                 ),
               ),
-              // Connected, everything outside the tunnel is blocked, the
-              // local network included, unless split tunneling exempts it.
-              Padding(
-                key: const ValueKey('settings-local-network-note'),
-                padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
-                child: Text(
-                  context.tr(
-                    'Connecté, le réseau local (imprimantes, NAS, machines virtuelles) est injoignable et les nouvelles machines virtuelles ou appareils partagés n’obtiennent pas d’adresse. Pour y accéder, utilisez le tunnel fractionné en mode exclusion avec « Accès au réseau local ».',
-                  ),
-                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+              // In inclusion mode the tunnel is not the primary network
+              // service of macOS, which may ask other resolvers.
+              if (PlatformFeatures.routeBasedLeakProtection &&
+                  controller.splitTunnel.effectiveMode == 'include')
+                Padding(
+                  key: const ValueKey('settings-split-tunnel-dns-exception'),
+                  padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+                  child: Text(
+                    context.tr(
+                      'Comme seules les adresses de votre liste passent par le VPN, certaines demandes DNS peuvent aussi passer en dehors.',
+                    ),
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
                   ),
                 ),
-              ),
+              // Connected, everything outside the tunnel is blocked, the
+              // local network included, unless split tunneling exempts it:
+              // an inclusion list leaves it outside the VPN.
+              if (switch (controller.splitTunnel.effectiveMode) {
+                'include' => false,
+                'exclude' => !controller.splitTunnel.exemptsLocalAddresses(
+                  ipv4Only: controller.ipv4OnlyEnabled,
+                ),
+                _ => true,
+              })
+                Padding(
+                  key: const ValueKey('settings-local-network-note'),
+                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
+                  child: Text(
+                    context.tr(
+                      'Connecté, le réseau local (imprimantes, NAS, machines virtuelles) est injoignable et les nouvelles machines virtuelles ou appareils partagés n’obtiennent pas d’adresse. Pour y accéder, utilisez le tunnel fractionné en mode exclusion avec « Accès au réseau local ».',
+                    ),
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 16),
               const Divider(height: 1),
               SwitchListTile(
                 secondary: const Icon(Icons.block_outlined),
@@ -317,9 +349,10 @@ class _SettingsPageState extends State<_SettingsPage> {
                 Padding(
                   padding: const EdgeInsets.all(20),
                   child: Text(
-                    context.tr(
+                    [
+                      if (controller.restartsOnDemand) restartsOnDemandMessage,
                       'Déconnectez le VPN pour modifier ces protections.',
-                    ),
+                    ].map(context.tr).join(' '),
                   ),
                 ),
               if (controller.securitySettingsError case final error?)
@@ -1013,6 +1046,8 @@ class _SplitTunnelPanelState extends State<_SplitTunnelPanel> {
                   context.tr(
                     exclude
                         ? 'Tout passe par le VPN, sauf les adresses de la liste.'
+                        : PlatformFeatures.isMacOS
+                        ? 'Seules les adresses de la liste passent par le VPN. Le reste utilise votre connexion habituelle. Si l’emplacement ne transporte pas l’IPv6, les plages IPv6 de la liste restent bloquées.'
                         : 'Seules les adresses de la liste passent par le VPN, et jamais en dehors, même sans kill switch. Le reste utilise votre connexion habituelle. Si l’emplacement ne transporte pas l’IPv6, les plages IPv6 de la liste restent bloquées.',
                   ),
                   style: muted,
@@ -1118,23 +1153,32 @@ class _SplitTunnelPanelState extends State<_SplitTunnelPanel> {
               ),
             ),
           if (settings.domains.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(22, 8, 22, 0),
-              child: Text(
-                context.tr(
-                  'Les sites hébergés sur les mêmes adresses IP qu’un domaine de la liste suivent la même règle.',
-                ),
-                style: muted,
+            for (final note
+                in exclude || !PlatformFeatures.isMacOS
+                    ? [
+                        'Les sites hébergés sur les mêmes adresses IP qu’un domaine de la liste suivent la même règle.',
+                        if (PlatformFeatures.isMacOS)
+                          'Quand macOS ajoute une adresse à ces exclusions, il peut couper des connexions en cours, même celles d’autres applications.',
+                      ]
+                    : const [
+                        'Les sites hébergés sur les mêmes adresses IP qu’un domaine de la liste passent aussi par le VPN, sauf s’ils ne partagent que l’adresse d’un sous-domaine.',
+                        'Une application réglée sur son propre DNS chiffré, comme certains navigateurs, peut joindre ces domaines et leurs sous-domaines hors du VPN.',
+                      ])
+              Padding(
+                padding: const EdgeInsets.fromLTRB(22, 8, 22, 0),
+                child: Text(context.tr(note), style: muted),
               ),
-            ),
           Padding(
             padding: const EdgeInsets.fromLTRB(22, 8, 22, 16),
             child: Text(
-              context.tr(
-                exclude
-                    ? 'Le DNS passe toujours par le VPN. Avec le kill switch, ces exceptions restent actives si le VPN se coupe.'
-                    : 'Le DNS passe toujours par le VPN. Avec le kill switch, les adresses de la liste restent bloquées si le VPN se coupe.',
-              ),
+              // The kill switch of macOS blocks everything while the tunnel is
+              // down, except the excluded ranges and the local network.
+              context.tr(switch ((exclude, PlatformFeatures.isMacOS)) {
+                (true, true) => 'Le DNS passe toujours par le VPN. Avec le kill switch, si le VPN se coupe, les plages d’adresses de la liste et le réseau local autorisé restent joignables, mais les domaines de la liste sont bloqués.',
+                (true, false) => 'Le DNS passe toujours par le VPN. Avec le kill switch, ces exceptions restent actives si le VPN se coupe.',
+                (false, true) => 'Les domaines de la liste sont demandés au DNS du VPN ; pour les autres, macOS peut utiliser le DNS de votre connexion habituelle. Avec le kill switch, tout Internet est bloqué au début de la connexion et après une coupure, pas seulement les adresses de la liste.',
+                (false, false) => 'Le DNS passe toujours par le VPN. Avec le kill switch, les adresses de la liste restent bloquées si le VPN se coupe.',
+              }),
               style: muted,
             ),
           ),
@@ -1161,9 +1205,47 @@ class _SplitTunnelPanelState extends State<_SplitTunnelPanel> {
   }
 }
 
+/// Shared by the settings and the sign-in window.
+Future<void> _confirmNetworkExtensionUninstall(
+  BuildContext context,
+  AppController controller,
+) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      key: const ValueKey('uninstall-network-extension-dialog'),
+      scrollable: true,
+      title: Text(dialogContext.tr('Désinstaller l’extension réseau ?')),
+      content: Text(
+        dialogContext.tr(
+          'La configuration VPN et l’extension réseau de FuzeVPN seront retirées de ce Mac. FuzeVPN ne s’ouvrira plus à l’ouverture de session. Votre prochaine connexion les réinstallera et macOS vous demandera de nouveau votre accord.',
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(dialogContext).pop(false),
+          child: Text(dialogContext.tr('Annuler')),
+        ),
+        FilledButton(
+          key: const ValueKey('uninstall-network-extension-confirm'),
+          style: FilledButton.styleFrom(
+            backgroundColor: Theme.of(dialogContext).colorScheme.error,
+            foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+          ),
+          onPressed: () => Navigator.of(dialogContext).pop(true),
+          child: Text(dialogContext.tr('Désinstaller')),
+        ),
+      ],
+    ),
+  );
+  // Refused by the controller if the VPN was engaged meanwhile.
+  if (confirmed == true) await controller.uninstallNetworkExtension();
+}
+
 /// macOS: removes the VPN configuration and the network extension. Offered
-/// only while nothing of the VPN is engaged; the next connection installs
-/// them again.
+/// only while nothing of the VPN is engaged, and confirmed first: the
+/// configuration goes before macOS asks anything. The user's next connection
+/// installs them again.
 class _NetworkExtensionTile extends StatelessWidget {
   const _NetworkExtensionTile({required this.controller});
 
@@ -1172,49 +1254,65 @@ class _NetworkExtensionTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final engaged = controller.requiresExplicitDisconnect;
-    final message = controller.networkExtensionMessage;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        ListTile(
-          key: const ValueKey('settings-uninstall-network-extension'),
-          leading: const Icon(Icons.extension_off_outlined),
-          title: Text(context.tr('Désinstaller l’extension réseau')),
-          subtitle: engaged
-              ? Text(
-                  context.tr(
-                    'Le VPN est géré par l’extension réseau de macOS. Utilisez Déconnecter pour l’arrêter.',
-                  ),
-                )
-              : null,
-          trailing: controller.isUninstallingNetworkExtension
-              ? const SizedBox.square(
-                  dimension: 20,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : null,
-          enabled: controller.canUninstallNetworkExtension,
-          onTap: controller.canUninstallNetworkExtension
-              ? controller.uninstallNetworkExtension
-              : null,
+        // A node of its own, or the removal becomes the action of the card.
+        Semantics(
+          container: true,
+          child: ListTile(
+            key: const ValueKey('settings-uninstall-network-extension'),
+            leading: const Icon(Icons.extension_off_outlined),
+            title: Text(context.tr('Désinstaller l’extension réseau')),
+            subtitle: engaged
+                ? Text(
+                    context.tr(
+                      'Le VPN est géré par l’extension réseau de macOS. Utilisez Déconnecter pour l’arrêter.',
+                    ),
+                  )
+                : null,
+            trailing: controller.isUninstallingNetworkExtension
+                ? const SizedBox.square(
+                    dimension: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : null,
+            enabled: controller.canUninstallNetworkExtension,
+            onTap: controller.canUninstallNetworkExtension
+                ? () => unawaited(
+                    _confirmNetworkExtensionUninstall(context, controller),
+                  )
+                : null,
+          ),
         ),
-        if (message != null)
+        if (controller.networkExtensionMessage != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
-            child: Semantics(
-              liveRegion: true,
-              child: Text(
-                key: const ValueKey('settings-network-extension-message'),
-                context.tr(message),
-                style: TextStyle(
-                  color: controller.networkExtensionFailed
-                      ? Theme.of(context).colorScheme.error
-                      : Theme.of(context).colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ),
+            child: _NetworkExtensionMessage(controller: controller),
           ),
       ],
     );
   }
+}
+
+/// The outcome of the last removal.
+class _NetworkExtensionMessage extends StatelessWidget {
+  const _NetworkExtensionMessage({required this.controller});
+
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    container: true,
+    liveRegion: true,
+    child: Text(
+      key: const ValueKey('settings-network-extension-message'),
+      context.tr(controller.networkExtensionMessage!),
+      style: TextStyle(
+        color: controller.networkExtensionFailed
+            ? Theme.of(context).colorScheme.error
+            : Theme.of(context).colorScheme.onSurfaceVariant,
+      ),
+    ),
+  );
 }

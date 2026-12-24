@@ -260,6 +260,33 @@ void main() {
     expect(app.isLoadingDevices, isFalse);
   });
 
+  test('a connection that succeeds after its cancellation does not stop the '
+      'next one', () async {
+    final gate = Completer<void>();
+    final bridge = _AmneziaWireGuard()..connectGate = gate;
+    final app = await _initialize(
+      _AmneziaApi()..amneziaProfile = true,
+      bridge,
+      _AmneziaStore()..deviceId = _deviceId,
+    );
+    await app.setProtocolPreference(VpnProtocolPreference.amneziaWg);
+    final connecting = app.quickConnect();
+    await bridge.amneziaStarted.future.timeout(const Duration(seconds: 3));
+    final stopping = app.disconnectVpn();
+    gate.complete();
+    await Future.wait([connecting, stopping]);
+    expect(app.vpnStatus, VpnStatus.disconnected);
+    // Only the explicit stop.
+    expect(bridge.disconnectCalls, 1);
+
+    await app.quickConnect();
+    await pumpEventQueue();
+    expect(bridge.amneziaConnects, 2);
+    expect(app.vpnStatus, VpnStatus.connected);
+    expect(app.activeProtocol, VpnProtocol.amneziaWg);
+    expect(bridge.disconnectCalls, 1);
+  });
+
   test(
     'Devices includes this PC after its first AmneziaWG connection',
     () async {
@@ -599,6 +626,32 @@ void main() {
     expect(app.activeProtocol, VpnProtocol.amneziaWg);
     expect(bridge.amneziaConnects, 1);
   });
+
+  for (final (wait, configure) in <(String, void Function(_AmneziaApi))>[
+    ('the node', (api) => api.nodeWaits = 1),
+    ('the activation', (api) => api.pendingOnCreation = true),
+  ]) {
+    test('a disconnect ends the wait for $wait at once', () async {
+      final api = _AmneziaApi()..retryAfterSeconds = 5;
+      configure(api);
+      final bridge = _AmneziaWireGuard();
+      final app = await _initialize(api, bridge, _AmneziaStore());
+      await app.setProtocolPreference(VpnProtocolPreference.amneziaWg);
+      final connecting = app.quickConnect();
+      await pumpEventQueue();
+      expect(api.createCalls, 1);
+      expect(app.isConnectionBusy, isTrue);
+
+      await app.disconnectVpn().timeout(const Duration(seconds: 2));
+      await connecting.timeout(const Duration(seconds: 2));
+
+      expect(app.vpnStatus, VpnStatus.disconnected);
+      expect(app.requiresExplicitDisconnect, isFalse);
+      expect(api.createCalls, 1);
+      expect(api.profileReads, 0);
+      expect(bridge.amneziaConnects, 0);
+    });
+  }
 
   test('a node that stays unavailable ends the attempt', () async {
     final api = _AmneziaApi()..nodeWaits = 3;
@@ -997,6 +1050,45 @@ void main() {
     },
   );
 
+  test(
+    'OpenVPN replaces a lost AmneziaWG tunnel whose engine still runs',
+    () async {
+      final api = _AmneziaApi()..legacyProfile = true;
+      final bridge = _LostAmneziaEngine(api);
+      final openVpn = _ExclusiveOpenVpn(bridge);
+      final app = AppController(
+        api: api,
+        wireguard: bridge,
+        store: _AmneziaStore()..deviceId = _deviceId,
+        window: audit.ProbeWindow(),
+        openVpn: openVpn,
+        updates: _NoUpdates(),
+      );
+      addTearDown(app.dispose);
+      await app.initialize();
+      app.automaticReconnectEnabled = false;
+      await app.setProtocolPreference(VpnProtocolPreference.amneziaWg);
+      await app.quickConnect();
+      expect(app.activeProtocol, VpnProtocol.amneziaWg);
+
+      bridge.loseServer();
+      for (var i = 0; i < 3 && app.activeProtocol != null; i++) {
+        await app.checkTunnelHealthNow();
+      }
+      expect(app.vpnStatus, VpnStatus.blocked);
+      expect(app.canSwitchFromBlockedAmneziaWg, isTrue);
+      expect(bridge.engineRunning, isTrue);
+
+      await app.chooseAmneziaWgAlternative(VpnProtocolPreference.openVpn);
+      expect(app.errorMessage, isNull);
+      expect(app.activeProtocol, VpnProtocol.openVpn);
+      expect(openVpn.importCalls, 1);
+      expect(bridge.suspendCalls, 1);
+      // Nothing lifted the block on the way.
+      expect(bridge.disconnectCalls, 0);
+    },
+  );
+
   test('a new device whose first connection fails gives its place back', () async {
     final api = _AmneziaApi();
     final store = _AmneziaStore();
@@ -1163,6 +1255,7 @@ class _AmneziaApi extends audit.ProbeApi {
   // is refused while an AmneziaWG profile holds its server.
   Location deviceLocation = _source;
   int nodeWaits = 0;
+  int retryAfterSeconds = 1;
   int createCalls = 0;
   int attachCalls = 0;
   int profileReads = 0;
@@ -1197,11 +1290,11 @@ class _AmneziaApi extends audit.ProbeApi {
     dualStackRequests.add(dualStack);
     if (nodeWaits > 0) {
       nodeWaits--;
-      throw const ApiException(
+      throw ApiException(
         statusCode: HttpStatus.serviceUnavailable,
         observedHttpStatus: HttpStatus.serviceUnavailable,
         errorCode: 'node_unavailable',
-        retryAfterSeconds: 1,
+        retryAfterSeconds: retryAfterSeconds,
       );
     }
     if (dualStackProfile && !dualStack) {
@@ -1410,7 +1503,7 @@ class _AmneziaApi extends audit.ProbeApi {
           'device_id': _deviceId,
           'location_id': deviceLocation.id,
         },
-        retryAfterSeconds: 1,
+        retryAfterSeconds: retryAfterSeconds,
         createdByRequest: created,
       );
 }
@@ -1470,6 +1563,10 @@ class _AmneziaWireGuard extends audit.ProbeWireGuard {
   final dualStackConnects = <bool>[];
   VpnProtocol? _active;
 
+  /// The first AmneziaWG connection reached the runtime, where
+  /// [connectGate] may hold it.
+  final amneziaStarted = Completer<void>();
+
   @override
   Future<bool> isAmneziaWgAvailable() async => available;
 
@@ -1514,6 +1611,8 @@ class _AmneziaWireGuard extends audit.ProbeWireGuard {
     dualStackConnects.add(configuration.dualStack);
     expect(configuration.deviceId, _deviceId);
     expect(accountId, audit.account.userId);
+    if (!amneziaStarted.isCompleted) amneziaStarted.complete();
+    await connectGate?.future;
     if (failAmnezia) throw PlatformException(code: 'tunnel_handshake_timeout');
     _active = VpnProtocol.amneziaWg;
     connected = true;
@@ -1531,6 +1630,63 @@ class _AmneziaWireGuard extends audit.ProbeWireGuard {
   Future<void> resetAmneziaWgIdentity({String? accountId}) async {
     amneziaResets++;
     expect(accountId, audit.account.userId);
+  }
+}
+
+/// Like the service: the engine outlives its server, holds the traffic of
+/// this application and refuses OpenVPN until something stops it.
+class _LostAmneziaEngine extends _AmneziaWireGuard {
+  _LostAmneziaEngine(this.api);
+
+  final _AmneziaApi api;
+  bool engineRunning = false;
+
+  void loseServer() {
+    connected = false;
+    api.offline = true;
+  }
+
+  @override
+  Future<void> connectAmneziaWg(
+    AmneziaWgConfiguration configuration, {
+    required String accountId,
+  }) async {
+    await super.connectAmneziaWg(configuration, accountId: accountId);
+    engineRunning = true;
+  }
+
+  @override
+  Future<void> suspendForMigration() async {
+    await super.suspendForMigration();
+    engineRunning = false;
+    api.offline = false;
+  }
+}
+
+class _ExclusiveOpenVpn extends audit.ProbeOpenVpn {
+  _ExclusiveOpenVpn(this._amneziaWg);
+
+  final _LostAmneziaEngine _amneziaWg;
+
+  @override
+  Future<bool> isAvailable() async => true;
+
+  @override
+  Future<void> prepareNetworkProtection() async {
+    if (_amneziaWg.engineRunning) {
+      throw PlatformException(code: 'tunnel_active');
+    }
+    protectionActive = true;
+    // The protection has one owner.
+    _amneziaWg.protectionActive = false;
+  }
+
+  @override
+  Future<void> importAndConnect(OpenVpnActivation activation) async {
+    if (_amneziaWg.engineRunning) {
+      throw PlatformException(code: 'tunnel_active');
+    }
+    await super.importAndConnect(activation);
   }
 }
 

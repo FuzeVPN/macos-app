@@ -59,6 +59,8 @@ struct EngineStatus: Equatable {
     var txBytes: UInt64
     var probePassed: Bool
     var stoppedCode: Int32
+    /// Sends the system refused, which `txBytes` does not count.
+    var refusedSends: UInt64
 
     /// Handshake time as the unsigned value Windows compares (0 = none).
     var handshake: UInt64 {
@@ -165,16 +167,18 @@ enum FuzeEngine {
     }
 
     /// Starts AmneziaWG on the utun descriptor. Handle >= 0 or a FuzeCode.
-    static func startAmneziaWg(fileDescriptor: Int32, profile: inout [UInt8]) -> Int32 {
+    /// `boundInterface` is the physical interface (0: none known), until
+    /// pathChanged replaces it.
+    static func startAmneziaWg(fileDescriptor: Int32, profile: inout [UInt8], boundInterface: UInt32) -> Int32 {
         withProfile(&profile) { base, count in
-            fuze_awg_start(fileDescriptor, base, count)
+            fuze_awg_start(fileDescriptor, base, count, boundInterface)
         }
     }
 
-    /// Starts plain WireGuard on the utun descriptor. Handle >= 0 or a FuzeCode.
-    static func startWireGuard(fileDescriptor: Int32, profile: inout [UInt8]) -> Int32 {
+    /// The same for plain WireGuard.
+    static func startWireGuard(fileDescriptor: Int32, profile: inout [UInt8], boundInterface: UInt32) -> Int32 {
         withProfile(&profile) { base, count in
-            fuze_wg_start(fileDescriptor, base, count)
+            fuze_wg_start(fileDescriptor, base, count, boundInterface)
         }
     }
 
@@ -188,7 +192,8 @@ enum FuzeEngine {
             rxBytes: raw.rx_bytes,
             txBytes: raw.tx_bytes,
             probePassed: raw.probe_passed == 1,
-            stoppedCode: raw.stopped_code
+            stoppedCode: raw.stopped_code,
+            refusedSends: raw.refused_sends
         ))
     }
 
@@ -224,9 +229,15 @@ enum FuzeEngine {
         return Array(reply[0..<Int(length)])
     }
 
-    /// Rebinds the tunnel's sockets after a network change or a wake.
-    static func pathChanged(_ handle: Int32) {
-        _ = fuze_tunnel_path_changed(handle)
+    /// Opens the tunnel's sockets again after a network change.
+    /// `boundInterface` is the physical interface (0: none known).
+    static func pathChanged(_ handle: Int32, boundInterface: UInt32) {
+        _ = fuze_tunnel_path_changed(handle, boundInterface)
+    }
+
+    /// The same after a wake of the Mac, with a new handshake.
+    static func systemWoke(_ handle: Int32, boundInterface: UInt32) {
+        _ = fuze_tunnel_woke(handle, boundInterface)
     }
 
     /// Stops a tunnel handle (idempotent).
@@ -270,9 +281,16 @@ enum FuzeEngine {
     /// Longest wait of `splitNext`.
     static let maximumSplitWaitMs: UInt32 = 5000
     /// Room for any batch of `splitNext`.
-    private static let splitBatchBytes = 5120
+    private static let splitBatchBytes = 10368
     /// Room for any packet of `splitTake`.
     static let maximumPacketBytes = 65535
+
+    /// One batch of `splitNext`: addresses to route, and those whose route
+    /// leaves with the same settings.
+    struct SplitBatch {
+        var added: [String] = []
+        var dropped: [String] = []
+    }
 
     /// Opens the gate of the split-tunnel domains in the place of the
     /// previous one. Handle >= 0 or a FuzeCode.
@@ -291,14 +309,22 @@ enum FuzeEngine {
 
     /// Exclude mode: waits (at most 5 s) for addresses to route; empty when
     /// none came or when `splitTake` has packets, nil once the gate is closed.
-    static func splitNext(_ handle: Int32) -> [String]? {
+    static func splitNext(_ handle: Int32) -> SplitBatch? {
         var text = [UInt8](repeating: 0, count: splitBatchBytes)
         let length = text.withUnsafeMutableBufferPointer { buffer -> Int32 in
             guard let base = buffer.baseAddress else { return FuzeCode.invalidConfig }
             return fuze_split_next(handle, base, buffer.count, maximumSplitWaitMs)
         }
         guard length >= 0, Int(length) <= text.count else { return nil }
-        return String(decoding: text[0..<Int(length)], as: UTF8.self).split(separator: "\n").map(String.init)
+        var batch = SplitBatch()
+        for line in String(decoding: text[0..<Int(length)], as: UTF8.self).split(separator: "\n") {
+            if line.hasPrefix("-") {
+                batch.dropped.append(String(line.dropFirst()))
+            } else {
+                batch.added.append(String(line))
+            }
+        }
+        return batch
     }
 
     /// Ends the last batch of `splitNext` and lets its answers go.

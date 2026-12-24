@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -118,8 +119,6 @@ struct TunPlan {
     int mtu = 0;
     bool block_ipv4 = false;
     bool block_ipv6 = false;
-    // block-outside-dns: every query goes to the tunnel resolvers.
-    bool strict_dns = false;
 };
 
 // Local policy the settings are built with, never taken from PUSH_REPLY.
@@ -136,18 +135,29 @@ struct SettingsContext {
 class Platform {
   public:
     virtual ~Platform() = default;
-    // Builds and applies the tunnel settings, waiting at most 10 s.
-    virtual bool ApplyTunnelSettings(const TunPlan &plan, const SettingsContext &context) = 0;
+    // Builds and applies the tunnel settings, and waits for the system's
+    // answer; `abandoned` is polled and ends the wait (false).
+    virtual bool ApplyTunnelSettings(const TunPlan &plan, const SettingsContext &context,
+                                     const std::function<bool()> &abandoned) = 0;
     // Binds a transport socket of Core to the physical interface.
     virtual void ProtectSocket(int descriptor, bool ipv6) = 0;
     // New packet bridge for the settings last applied; Core's descriptor or -1.
     virtual int AttachPacketBridge() = 0;
-    // Stops the packet bridge. Idempotent.
-    virtual void DetachPacketBridge() = 0;
+    // Stops the packet bridge, for good or until Core has reconnected.
+    // Idempotent.
+    virtual void DetachPacketBridge(bool session_over) = 0;
     // Core reconnecting (false) or connected again (true) after a success.
     virtual void PeerHealthChanged(bool healthy) = 0;
     // The worker of a successful attempt ended without a stop request.
     virtual void EngineEnded(const std::string &code, std::uint64_t generation) = 0;
+};
+
+// What Core did until the attempt succeeded or failed. Fixed vocabulary.
+struct AttemptRecord {
+    OpenVpnDiagnosticSnapshot state;
+    // Last failure or progress code, "none" on success.
+    const char *failure = "none";
+    std::uint64_t connect_ms = 0;
 };
 
 struct Outcome {
@@ -157,14 +167,8 @@ struct Outcome {
     std::string stage;
     // Whether the previous engine was stopped for this attempt.
     bool attempt_started = false;
-};
-
-struct EngineDiagnostics {
-    OpenVpnDiagnosticSnapshot attempt;
-    bool connected = false;
-    bool running = false;
-    std::uint64_t generation = 0;
-    const char *tun_failure = "none";
+    // Empty when Core was not started.
+    std::optional<AttemptRecord> attempt;
 };
 
 class Engine {
@@ -178,10 +182,11 @@ class Engine {
 
     // Windows RunOpenVpnConnectAttempt on the macOS machine. Blocks for at
     // most the 25 s connection deadline plus two 20 s stop bounds.
-    // `private_key_pem` is consumed and wiped. `will_start` runs once the
-    // profile is valid, right before the previous engine is stopped (the
-    // Windows PrepareProtection step); returning false fails the attempt with
-    // network_protection_failed and leaves the previous engine running.
+    // `private_key_pem` is consumed and wiped. An invalid profile leaves the
+    // previous engine running. `will_start` runs once the profile is valid
+    // and the previous engine stopped, or its stop timed out (the Windows
+    // PrepareProtection step); returning false fails the attempt with
+    // network_protection_failed.
     Outcome Connect(const ActivationInput &activation, std::string *private_key_pem,
                     const std::function<bool()> &cancel_requested, const std::function<bool()> &will_start);
 
@@ -194,14 +199,16 @@ class Engine {
     bool Connected() const;
     bool Running() const;
     bool TrafficStatistics(std::int64_t *received, std::int64_t *sent) const;
-    // Core reconnect(0) of the running session (network change, wake).
+    // Core reconnect(0) of the established session, also while Core is already
+    // reconnecting (network change, wake).
     void ReconnectTransport();
     // Re-applies the settings of the established tunnel (split-tunnel
     // domains learned new addresses) and waits. False without a tunnel, or
     // when the update was refused: the previous settings stay.
     bool ReapplySettings();
     std::uint64_t Generation() const;
-    EngineDiagnostics Diagnostics() const;
+    // Reconnections of the current or last attempt.
+    std::uint32_t Reconnects() const;
 
   private:
     std::unique_ptr<Impl> impl_;

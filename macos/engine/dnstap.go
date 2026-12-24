@@ -18,9 +18,9 @@ import (
 )
 
 // DNS questions the engine asks through its own tunnel: the AmneziaWG
-// check, handshake prompting and the split-tunnel domain lookups. On macOS
-// the provider's own sockets never enter its tunnel (NECP prevents VPN
-// loops, also for a socket bound to the utun), so each question is handed
+// check, handshake prompting and the split-tunnel domain lookups. macOS is
+// expected to keep the provider's own sockets out of its tunnel, also one
+// bound to the utun, so none can carry them: each question is handed
 // to the device's read path as if the system had sent it, from the tunnel
 // address, and its reply is taken out of the device's write path before it
 // reaches the utun.
@@ -216,7 +216,8 @@ type tapTUN struct {
 	tun.Device
 	tap       *dnsTap
 	gate      splitGate
-	interrupt readInterrupter // nil: questions wait for the next system packet
+	own       func(packet []byte) bool // whether the device itself sent a packet; nil: not asked
+	interrupt readInterrupter          // nil: questions wait for the next system packet
 }
 
 // newTapTUN wraps adapter. A queued question wakes the adapter's blocked
@@ -243,8 +244,9 @@ func newTapTUN(adapter tun.Device) *tapTUN {
 
 // Read serves queued questions first. The interruption never escapes: the
 // device closes itself on any other read error. The deadline is cleared
-// before the queue is checked again, so no wake is lost. A packet the gate
-// refuses gets the size 0, which the device skips.
+// before the queue is checked again, so no wake is lost. A datagram of the
+// device itself (endpointBind) and a packet the gate refuses get the size 0,
+// which the device skips.
 func (t *tapTUN) Read(buffers [][]byte, sizes []int, offset int) (int, error) {
 	for {
 		if t.tap.queued.Load() > 0 {
@@ -259,9 +261,12 @@ func (t *tapTUN) Read(buffers [][]byte, sizes []int, offset int) (int, error) {
 			}
 			continue
 		}
-		if t.gate != nil {
-			for index := range count {
-				sizes[index] = t.gate.outbound(buffers[index][offset:][:sizes[index]])
+		for index := range count {
+			packet := buffers[index][offset:][:sizes[index]]
+			if t.own != nil && t.own(packet) {
+				sizes[index] = 0
+			} else if t.gate != nil {
+				sizes[index] = gateOutbound(t.gate, packet)
 			}
 		}
 		return count, err
@@ -279,24 +284,24 @@ func (t *tapTUN) deliver(packet []byte) {
 	_, _ = t.Device.Write([][]byte{buffer}, deliverHeadroom)
 }
 
-// Write keeps the replies to pending questions, and what the gate holds or
-// refuses, from the utun. The device reuses its buffer list: a new one is
-// built on the first packet taken or cut only. The peer's received counter
+// Write keeps the replies to pending questions, what the gate holds or
+// refuses, and what is not an IP packet from the utun. The peer chooses these
+// packets: amneziawg-go cuts an IPv6 one to the length its header gives plus
+// 40, in 16 bits, so that 0 to 39 bytes can be left, and the write of an
+// empty one to the utun panics. The device reuses its buffer list: a new one
+// is built on the first packet taken or cut only. The peer's received counter
 // already includes these packets (amneziawg-go counts before this Write).
 func (t *tapTUN) Write(buffers [][]byte, offset int) (int, error) {
-	if t.gate == nil && t.tap.pending.Load() == 0 {
-		return t.Device.Write(buffers, offset)
-	}
 	kept, changed := buffers, false
 	for index, buffer := range buffers {
 		packet := buffer[offset:]
 		length := len(packet)
-		if t.tap.offer(packet) {
+		if !hasIPHeader(packet) || t.tap.offer(packet) {
 			length = 0
 		} else if t.gate != nil {
-			length = t.gate.inbound(packet, t.deliver)
+			length = gateInbound(t.gate, packet, t.deliver)
 		}
-		if length != len(packet) && !changed {
+		if (length == 0 || length != len(packet)) && !changed {
 			kept, changed = append(make([][]byte, 0, len(buffers)), buffers[:index]...), true
 		}
 		if changed && length > 0 {

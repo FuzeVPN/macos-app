@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import 'diagnostic_trace_vocabulary.dart';
 import 'diagnostics_models.dart';
 import 'local_diagnostic_trace.dart';
 import 'platform_features.dart';
@@ -40,13 +41,14 @@ class DiagnosticSupport {
       'environment': _environment,
       'service': _service,
       'runtime': _runtime,
+      if (PlatformFeatures.isMacOS) 'network_extension': _networkExtension,
       'native_log': _nativeLog,
     }.entries) {
       // macOS has no service control manager: its runner omits `service`,
       // which is then absent rather than rejected.
-      if (fragment.key == 'service' &&
+      if (const {'service', 'network_extension'}.contains(fragment.key) &&
           PlatformFeatures.isMacOS &&
-          raw['service'] == null) {
+          raw[fragment.key] == null) {
         continue;
       }
       try {
@@ -115,6 +117,7 @@ class DiagnosticSupport {
       'environment',
       'service',
       'runtime',
+      if (PlatformFeatures.isMacOS) 'network_extension',
       'timeline',
     });
     if (raw['schema_version'] != 1 || !_timestamp(raw['collected_at'])) {
@@ -142,6 +145,8 @@ class DiagnosticSupport {
         'environment': _environment(raw['environment']),
       if (raw['service'] != null) 'service': _service(raw['service']),
       if (raw['runtime'] != null) 'runtime': _runtime(raw['runtime']),
+      if (raw['network_extension'] != null)
+        'network_extension': _networkExtension(raw['network_extension']),
     };
     final timeline = raw['timeline'];
     if (timeline is! List || timeline.length > maxEvents) _invalid();
@@ -162,9 +167,14 @@ class DiagnosticSupport {
     return result;
   }
 
+  /// A native event for the timeline of the complete report. Where that report
+  /// can be sent it keeps the version-1 vocabulary: the backend rejects a whole
+  /// report for one value outside it. Elsewhere it keeps the exact event.
   static Map<String, Object?>? sanitizeNativeEvent(Object? value) {
     final event = sanitizeLocalNativeEvent(value);
-    if (event == null || (event['event'] as String).endsWith('_succeeded')) {
+    if (event == null || !PlatformFeatures.diagnosticReports) return event;
+    if ((event['event'] as String).endsWith('_succeeded') ||
+        _extensionEvent(event['area'], event['event'])) {
       return null;
     }
     if (event['area'] == 'wireguard' &&
@@ -180,9 +190,30 @@ class DiagnosticSupport {
       }
       event['event'] = 'connect_failed';
     }
-    event.removeWhere((key, _) => _localAttemptFields.contains(key));
+    event.updateAll(
+      (key, value) =>
+          value is String && (key == 'code' || _errorFields.contains(key))
+          ? _reportedCode(value)
+          : value,
+    );
+    if (event['last_event'] == 'TUN_IFACE_CREATE') {
+      event['last_event'] = 'unknown';
+    }
+    event.removeWhere(
+      (key, value) =>
+          value == null ||
+          _localAttemptFields.contains(key) ||
+          key == 'stage' && !_attemptStages.contains(value),
+    );
     return event;
   }
+
+  /// The version-1 word of a native code, null without one.
+  static String? _reportedCode(String code) => _reportedCodes.contains(code)
+      ? code
+      : _unreportedCodes.contains(code)
+      ? null
+      : diagnosticCode(code);
 
   static const _localAttemptFields = {
     'candidates',
@@ -200,7 +231,8 @@ class DiagnosticSupport {
     if (value is! Map || value.length > 40) return null;
     final raw = Map<Object?, Object?>.from(value);
     final area = raw['area'], event = raw['event'];
-    if (!_timestamp(raw['timestamp']) || !_nativeEvent(area, event)) {
+    if (!_timestamp(raw['timestamp']) ||
+        !_nativeEvent(area, event) && !_extensionEvent(area, event)) {
       return null;
     }
     final result = <String, Object?>{
@@ -209,16 +241,7 @@ class DiagnosticSupport {
       'event': event,
     };
     for (final entry in raw.entries) {
-      final key = entry.key;
-      // A local-only reference takes its reportable category: the backend
-      // rejects a whole report for one value outside its vocabulary.
-      // The service's tunnel_active refusal is reported as the existing
-      // login_requires_disconnect category (see [diagnosticCode]).
-      final value =
-          openVpnClientCertificateTraceCodes.contains(entry.value) ||
-              entry.value == 'tunnel_active'
-          ? diagnosticCode(entry.value as String)
-          : entry.value;
+      final MapEntry(:key, :value) = entry;
       if (const {'timestamp', 'area', 'event'}.contains(key)) continue;
       if (key == 'code') {
         if (value is int && value >= 0 && value <= 0xffffffff ||
@@ -255,23 +278,9 @@ class DiagnosticSupport {
           result[key as String] = value;
         }
       } else if (key == 'stage' &&
-          const {
-            'starting',
-            'adapter_open',
-            'peer_ready',
-            'packet_received',
-            'tls_active',
-            'assign_ip',
-            'add_routes',
-            'connected',
-          }.contains(value)) {
+          (_attemptStages.contains(value) || _failureStages.contains(value))) {
         result['stage'] = value;
-      } else if (const {
-            'first_error',
-            'last_error',
-            'failure_before_stop',
-          }.contains(key) &&
-          _nativeCode(value)) {
+      } else if (_errorFields.contains(key) && _nativeCode(value)) {
         result[key as String] = value;
       } else if (const {'first_failed_action', 'last_action'}.contains(key) &&
           const {
@@ -327,6 +336,7 @@ class DiagnosticSupport {
             'CERT_VERIFY_FAIL',
             'TLS_ALERT_HANDSHAKE_FAILURE',
             'TUN_SETUP_FAILED',
+            'TUN_IFACE_CREATE',
             'CONNECTION_TIMEOUT',
             'CLIENT_SETUP',
           }.contains(value)) {
@@ -336,20 +346,89 @@ class DiagnosticSupport {
     return result;
   }
 
+  static const _errorFields = {
+    'first_error',
+    'last_error',
+    'failure_before_stop',
+  };
+
   static bool _nativeCode(Object? value) =>
-      diagnosticCodes.contains(value) ||
-      const {
-        'none',
-        'other',
-        'tunnel_failure',
-        'tunnel_handshake_timeout',
-        'runtime_detection_failed',
-        'runtime_owned_by_another_user',
-        'maintenance_in_progress',
-        'network_protection_release_failed',
-        'openvpn_transport_started',
-        'openvpn_adapter_opened',
-      }.contains(value);
+      _reportedCodes.contains(value) ||
+      _unreportedCodes.contains(value) ||
+      nativeTunnelTraceCodes.contains(value) ||
+      openVpnClientCertificateTraceCodes.contains(value) ||
+      value == 'tunnel_active';
+
+  /// Native codes a version-1 report carries as they are.
+  static const _reportedCodes = {
+    ...diagnosticCodes,
+    'none',
+    'other',
+    'runtime_detection_failed',
+    'runtime_owned_by_another_user',
+    'maintenance_in_progress',
+    'network_protection_release_failed',
+    'openvpn_transport_started',
+    'openvpn_adapter_opened',
+  };
+
+  /// Native codes that name no failure: a connection the user cancelled, and
+  /// the starts the macOS extension refuses. A version-1 report drops them.
+  static const _unreportedCodes = {
+    'connection_cancelled',
+    'start_requires_app',
+    'stopped_outside_app',
+  };
+
+  /// How far a connection attempt went.
+  static const _attemptStages = {
+    'starting',
+    'adapter_open',
+    'peer_ready',
+    'packet_received',
+    'tls_active',
+    'assign_ip',
+    'add_routes',
+    'connected',
+  };
+
+  /// Step of a failure, that only the macOS extension writes.
+  static final _failureStages = {
+    ...DiagnosticTraceVocabulary.nativeFailureStages,
+    'adapter_pending',
+    'resolution',
+  };
+
+  /// Events that only the macOS extension writes: a version-1 report has no
+  /// word for them.
+  static bool _extensionEvent(Object? area, Object? event) => switch (area) {
+    'broker' => const {
+      'start_refused',
+      'restore_started',
+      'standby_failed',
+    }.contains(event),
+    'wireguard' || 'openvpn' =>
+      event == 'engine_stopped' ||
+          event == 'domain_routes_failed' ||
+          _operationEvent(event, const {
+            'connectStealth',
+            'connectAmneziaWg',
+            'reconnect',
+            'prepareAmneziaWgConnection',
+            'resetAmneziaWgIdentity',
+            'deleteProfile',
+          }),
+    _ => false,
+  };
+
+  static bool _operationEvent(Object? event, Set<String> operations) {
+    for (final operation in operations) {
+      for (final state in const {'started', 'succeeded', 'failed'}) {
+        if (event == '${operation}_$state') return true;
+      }
+    }
+    return false;
+  }
 
   static bool _nativeEvent(Object? area, Object? event) {
     if (area == 'broker') {
@@ -387,7 +466,7 @@ class DiagnosticSupport {
         area == 'openvpn' && event == 'cleanup_snapshot') {
       return true;
     }
-    for (final operation in const {
+    return _operationEvent(event, const {
       'connect',
       'prepareConnection',
       'disconnect',
@@ -396,12 +475,7 @@ class DiagnosticSupport {
       'resetIdentity',
       'importAndConnect',
       'suspendForMigration',
-    }) {
-      for (final state in const {'started', 'succeeded', 'failed'}) {
-        if (event == '${operation}_$state') return true;
-      }
-    }
-    return false;
+    });
   }
 
   static Map<String, Object?> _environment(Object? value) {
@@ -476,6 +550,27 @@ class DiagnosticSupport {
       'presence': _enum(raw['presence'], {'present', 'absent', 'unknown'}),
       ..._boolFields(raw, {'detection_failed'}),
       ..._intFields(raw, {'win32_error'}),
+    };
+  }
+
+  /// macOS: the system extension and the saved VPN configuration, as the
+  /// runner knows them without a session.
+  static Map<String, Object?> _networkExtension(Object? value) {
+    final raw = _map(value);
+    const flags = {'removed', 'configured', 'on_demand', 'stopped_outside_app'};
+    _keys(raw, {'state', 'last_error', ...flags});
+    return {
+      'state': _enum(raw['state'], {
+        'idle',
+        'activating',
+        'awaiting_approval',
+        'reboot_required',
+        'activated',
+        'failed',
+      }),
+      if (raw['last_error'] != null)
+        'last_error': _enum(raw['last_error'], macOSExtensionTraceCodes),
+      ..._boolFields(raw, flags),
     };
   }
 

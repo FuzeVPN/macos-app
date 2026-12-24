@@ -22,6 +22,7 @@ macos/Flutter/ephemeral/
 **/xcuserdata/
 **/DerivedData/
 macos/engine/vendor/
+/third_party/openvpn3-core/vcpkg_installed/
 
 # Private signing material and local settings
 macos/Configs/Signing.local.xcconfig

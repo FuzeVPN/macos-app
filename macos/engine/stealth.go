@@ -47,7 +47,11 @@ func stealthStamped() bool {
 // per second; anything below Warning is never formatted.
 type quietXray struct{}
 
-var xrayLogLimit rateLimit
+var (
+	xrayLogLimit rateLimit
+	// xrayStarting is set while the relay starts Xray.
+	xrayStarting atomic.Bool
+)
 
 func (quietXray) Handle(message xlog.Message) {
 	general, ok := message.(*xlog.GeneralMessage)
@@ -58,6 +62,9 @@ func (quietXray) Handle(message xlog.Message) {
 	switch general.Severity {
 	case xlog.Severity_Error:
 	case xlog.Severity_Warning:
+		if xrayStarting.Load() {
+			return // Xray announces a normal start as a warning
+		}
 		level, code = logWarn, logXrayWarning
 	default:
 		return
@@ -80,17 +87,46 @@ type dialerScope interface {
 	Close()
 }
 
-// stealthGuard replaces the entry outbound in the manager. Every session
-// dispatches with the relay's own XHTTP pool, a newer session cancels the
-// previous one, and retiring the guard cancels the session in progress.
+// stealthGuard replaces the entry outbound in the manager. It serves the
+// WireGuard device behind the relay only. Every session dispatches with the
+// relay's own XHTTP pool, a newer session cancels the previous one, and
+// retiring the guard cancels the session in progress.
 type stealthGuard struct {
 	outbound.Handler
 	scope dialerScope // nil only in builds without the patch (tests)
 
-	mu      sync.Mutex
+	mu sync.Mutex
+	// The UDP ports of the devices behind the relay, while they are open
+	// (endpointBind): one, or two for a moment when a tunnel replaces another.
+	clients map[uint16]bool
 	closed  bool
 	session uint64
 	cancel  context.CancelFunc
+}
+
+func (g *stealthGuard) admit(port uint16) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.clients == nil {
+		g.clients = make(map[uint16]bool)
+	}
+	g.clients[port] = true
+}
+
+// expel ends no session: a device that opens its port again goes on with it.
+func (g *stealthGuard) expel(port uint16) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.clients, port)
+}
+
+// servesLocked reports whether a session comes from a device behind the
+// relay. Any process of the Mac can send to the relay's port, but not from the
+// port that the device holds.
+func (g *stealthGuard) servesLocked(inbound *session.Inbound) bool {
+	return inbound != nil && inbound.Source.Network == xnet.Network_UDP && inbound.Source.Address != nil &&
+		inbound.Source.Address.Family().IsIPv4() &&
+		inbound.Source.Address.IP().Equal(stealthRelayAddress.AsSlice()) && g.clients[uint16(inbound.Source.Port)]
 }
 
 func dropLink(link *transport.Link) {
@@ -99,17 +135,10 @@ func dropLink(link *transport.Link) {
 }
 
 func (g *stealthGuard) Dispatch(ctx context.Context, link *transport.Link) {
-	// The entry listens on loopback only; accept nothing else.
-	inbound := session.InboundFromContext(ctx)
-	if inbound == nil || inbound.Source.Network != xnet.Network_UDP || inbound.Source.Address == nil ||
-		!inbound.Source.Address.Family().IsIP() || !inbound.Source.Address.IP().IsLoopback() {
-		dropLink(link)
-		return
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	g.mu.Lock()
-	if g.closed {
+	if g.closed || !g.servesLocked(session.InboundFromContext(ctx)) {
 		g.mu.Unlock()
 		dropLink(link)
 		return
@@ -199,7 +228,10 @@ func startXray(ctx context.Context, cfg *stealthConfig) (*core.Instance, *stealt
 			instance.Close()
 			return nil, nil, 0, err
 		}
-		if err = instance.Start(); err == nil {
+		xrayStarting.Store(true)
+		err = instance.Start()
+		xrayStarting.Store(false)
+		if err == nil {
 			return instance, guard, port, nil
 		}
 		instance.Close()
@@ -217,7 +249,7 @@ type stealthInstance struct {
 }
 
 // openStealth runs steps 2 to 4 of fuze_stealth_start: validation and
-// version stamp, dialer target, Xray start.
+// version stamp, dialer target and its route, Xray start.
 func openStealth(data []byte, boundIf uint32) (*stealthInstance, int32) {
 	if len(data) == 0 || len(data) > maxProfileSize {
 		return nil, codeInvalidConfig
@@ -231,7 +263,7 @@ func openStealth(data []byte, boundIf uint32) (*stealthInstance, int32) {
 		return nil, codeInvalidConfig
 	}
 	target, err := newStealthTarget(netip.AddrPortFrom(cfg.Address, cfg.Port), cfg.MaxParallelConnections, boundIf)
-	if err != nil {
+	if err != nil || !target.reachable() {
 		return nil, codeNetwork
 	}
 	return runStealth(cfg, target)

@@ -174,12 +174,13 @@ class _LocationsPageState extends State<_LocationsPage> {
       actionLabel: 'Réglages',
       onAction: widget.onChooseProtocol,
     );
+    final strings = AppLocalizations.of(context).strings;
     final countries = [...buildLocationDirectory(ordered)]
       ..sort(
-        (a, b) => _countryName(
-          context,
-          a.countryCode,
-        ).compareTo(_countryName(context, b.countryCode)),
+        (a, b) => strings.compareNames(
+          strings.countryName(a.countryCode),
+          strings.countryName(b.countryCode),
+        ),
       );
     final country = countries
         .where((group) => group.countryCode == _countryCode)
@@ -187,7 +188,7 @@ class _LocationsPageState extends State<_LocationsPage> {
     final city = country?.cities
         .where((group) => _cityKey(group) == _city)
         .firstOrNull;
-    final query = _query.trim().toLowerCase();
+    final query = foldForSearch(_query.trim());
     final searching = query.isNotEmpty;
     final filtering = searching || _filter != _LocationFilter.all;
     final favoriteCount = ordered.where(controller.isFavoriteLocation).length;
@@ -202,17 +203,14 @@ class _LocationsPageState extends State<_LocationsPage> {
                         controller.isFavoriteLocation(location),
                       _LocationFilter.p2p => location.p2pAllowed,
                     } &&
-                    (location.displayName.toLowerCase().contains(query) ||
-                        location.city.toLowerCase().contains(query) ||
-                        location.countryCode.toLowerCase().contains(query) ||
-                        AppLocalizations.of(
-                          context,
-                        ).strings.countryMatches(location.countryCode, query)),
+                    (foldForSearch(location.displayName).contains(query) ||
+                        foldForSearch(location.city).contains(query) ||
+                        strings.countryMatches(location.countryCode, query)),
               )
               .toList(growable: false)
         : const <Location>[];
     final cities = [...?country?.cities]
-      ..sort((a, b) => a.city.compareTo(b.city));
+      ..sort((a, b) => strings.compareNames(a.city, b.city));
     final rows = filtering
         ? matches.map((location) => _server(location)).toList()
         : city != null
@@ -285,7 +283,13 @@ class _LocationsPageState extends State<_LocationsPage> {
     return _PageLayout(
       scrollController: _scrollController,
       title: 'Emplacements',
-      notice: controller.locationMigrationError == null
+      notice: controller.locationRefusal != null
+          ? _NoticeCard(
+              icon: Icons.error_outline,
+              title: 'Connexion impossible',
+              message: controller.locationRefusal!,
+            )
+          : controller.locationMigrationError == null
           ? null
           : _NoticeCard(
               icon: Icons.info_outline,
@@ -295,6 +299,9 @@ class _LocationsPageState extends State<_LocationsPage> {
       subtitle: controller.isLocationMigrationActive
           ? (controller.locationMigrationMessage ??
                 'Changement de serveur en cours…')
+          // No server can be chosen meanwhile.
+          : controller.isConnectionCommandRunning || controller.isStoppingVpn
+          ? 'Veuillez patienter pendant l’opération VPN en cours.'
           : controller.requiresExplicitDisconnect
           ? 'Changer d’emplacement interrompra le VPN pendant la reconnexion.'
           : 'Choisissez un emplacement pour votre prochaine connexion.',

@@ -2,7 +2,7 @@
 //
 // Messages exchanged between the FuzeVPN application and its packet tunnel
 // system extension. Compiled into both targets: this file is the single
-// definition of the wire format.
+// definition of the wire format and of the words of the native trace.
 //
 // Transport:
 //   * the first request of a session travels in the options of
@@ -14,8 +14,9 @@
 // A request names a channel method with its area prefix ("wireguard.connect",
 // "openvpn.importAndConnect", "session.status"...), carries the Dart
 // arguments unchanged in `args`, and the secrets added by the application
-// (never by Dart) in `secret`. Secrets are never logged and are wiped by the
-// extension after use.
+// (never by Dart) in `secret`. Secrets are never logged. The extension clears
+// its own byte buffers after use, but not the message nor the strings decoded
+// from it, which Swift cannot clear.
 
 import Foundation
 import NetworkExtension
@@ -24,8 +25,16 @@ enum TunnelIPC {
     static let version = 1
     /// Key of the JSON request in the start options of the tunnel session.
     static let startOptionKey = "fuzevpn.request"
+    /// Start option beside the request: `true` when the application, without
+    /// the user, resumes a session that ended without it. The extension then
+    /// refuses a start that would undo a stop made outside the application
+    /// (RestorePolicy.refusesResume).
+    static let startResumeKey = "fuzevpn.resume"
     /// Upper bound of a request or reply, in bytes, in both directions.
     static let maximumMessageBytes = 64 * 1024
+    /// Resolvers of an AmneziaWG profile, the limit of the engine and of the
+    /// Dart validation too.
+    static let maximumAmneziaWgResolvers = 8
     /// Error domain of the NSError the provider passes to `startTunnel`'s
     /// completion handler; read back by the app with `fetchLastDisconnectError`.
     static let errorDomain = "com.fuzevpn.tunnel"
@@ -36,10 +45,22 @@ enum TunnelIPC {
     static let configurationProtectionKey = "protection"
     static let configurationVersionKey = "version"
     /// `true` once the application released the protection (explicit
-    /// Disconnect, uninstall), saved with on-demand off. A start of the
-    /// extension without the application is then refused; the next prepare
-    /// or connect saves a new providerConfiguration without it.
+    /// Disconnect, uninstall, a first start that failed), saved with
+    /// on-demand off. A start of the extension without the application is
+    /// then refused; the next prepare or connect saves a new
+    /// providerConfiguration without it.
     static let configurationReleasedKey = "released"
+    /// The macOS account (its uid, as text) whose application last prepared
+    /// or connected: every account of the Mac sees this one configuration
+    /// (AutomaticResume). Missing in one saved by an earlier version.
+    static let configurationUserKey = "user"
+    /// Renewed, as a new UUID, when the application gives up what the
+    /// extension may keep without it: by a release, and by the removal of an
+    /// identity that the extension was not told of, since no session ran.
+    /// Every request carries the epoch saved when it was made
+    /// (TunnelRequest.epoch), and a restore record or a start of an earlier
+    /// one is not used any more (RestorePolicy.isCurrent, isAbandoned).
+    static let configurationEpochKey = "epoch"
 }
 
 /// Protocol families that can own the tunnel session.
@@ -69,8 +90,13 @@ enum TunnelMethod {
     static let sessionStatus = "session.status"
     static let sessionSnapshot = "session.snapshot"   // diagnostics snapshot
     static let sessionTrace = "session.trace"         // native local trace
-    // Session start without a connection (on-demand restore uses no request).
-    static let sessionStandby = "session.standby"
+    // The application stops the session next, to start it again with other
+    // settings: that stop is not the user's (RestorePolicy.stopKind).
+    static let sessionRestarting = "session.restarting"
+    // The application renewed the Stealth access of the running tunnel: the
+    // restore record follows (RestorePolicy.renewStealth). Unlike the others,
+    // served on the work queue, in turn with the connections.
+    static let sessionRenewStealth = "session.renewStealth"
 
     static let wireguardPrefix = "wireguard."
     static let openvpnPrefix = "openvpn."
@@ -178,7 +204,9 @@ enum JSONValue: Equatable {
         return nil
     }
 
-    /// Integer value; a floating-point number is not an integer here.
+    /// Integer value; a floating-point number is not an integer here. JSON
+    /// writes 1280.0 as 1280: what must tell them apart does so before the
+    /// message is encoded, as the application does with Dart's arguments.
     var intValue: Int64? {
         if case .int(let value) = self { return value }
         return nil
@@ -224,19 +252,23 @@ extension JSONValue: Codable {
     }
 }
 
-/// Request envelope: `{"v":1,"id":"…","method":"…","args":{…},"secret":{…}}`.
+/// Request envelope:
+/// `{"v":1,"id":"…","method":"…","args":{…},"secret":{…},"epoch":"…"}`.
 struct TunnelRequest: Codable {
     var v: Int = TunnelIPC.version
     var id: String
     var method: String
     var args: JSONValue?
     var secret: JSONValue?
+    /// See TunnelIPC.configurationEpochKey; nil when none was saved.
+    var epoch: String?
 
-    init(method: String, args: JSONValue? = nil, secret: JSONValue? = nil) {
+    init(method: String, args: JSONValue? = nil, secret: JSONValue? = nil, epoch: String? = nil) {
         self.id = UUID().uuidString
         self.method = method
         self.args = args
         self.secret = secret
+        self.epoch = epoch
     }
 
     func encoded() throws -> Data {
@@ -342,9 +374,11 @@ struct TunnelError: Codable, Error, Equatable {
         "openvpn_profile_rejected": 25,
         "openvpn_client_config_failed": 26,
         "openvpn_transport_failed": 27,
-        // Refusals of a start without the application (RestorePolicy): read
-        // back by TunnelController with fetchLastDisconnectError, never sent
-        // to Dart.
+        "openvpn_auth_failed": 30,
+        "openvpn_client_halted": 31,
+        // Refusals of a start without the user (RestorePolicy): read back by
+        // TunnelController with fetchLastDisconnectError, never sent to Dart
+        // (OnDemandRule.afterFailedStart).
         "stopped_outside_app": 28,
         "start_requires_app": 29,
     ]
@@ -412,6 +446,10 @@ struct TunnelSessionStatus: Codable, Equatable {
     var connectInFlight: Bool
     /// Loopback port of the API relay while it runs (see resolveApiAddresses).
     var relayPort: Int?
+    /// Included split-tunnel ranges are of a family that the running tunnel
+    /// does not carry, as its connect reply said: it takes their traffic and
+    /// drops it. nil while none runs.
+    var splitTunnelRangesUnrouted: Bool?
 }
 
 /// Non-secret settings persisted in `providerConfiguration` so that an
@@ -507,6 +545,9 @@ struct SessionEnd: Codable, Equatable {
     var state: State
     var stop: StopKind?
     var boot: String?
+    /// When a session was stopped, in milliseconds of the time awake since
+    /// the Mac started.
+    var atMs: UInt64?
 }
 
 /// NEProviderStopReason as the restore policy groups it.
@@ -533,7 +574,8 @@ enum StopKind: String, Codable {
 /// What a session start without a request (on demand, System Settings, the
 /// VPN menu, scutil) does.
 enum OnDemandStart: Equatable {
-    /// startTunnel fails with this TunnelError code; nothing is blocked.
+    /// startTunnel fails with this TunnelError code, and the extension
+    /// applies no settings.
     case refuse(String)
     /// Blocking standby; the application connects.
     case standby
@@ -546,7 +588,7 @@ enum OnDemandStart: Equatable {
 /// or a power loss keeps the protection and its restore record. macOS
 /// reports a restart and a System Settings stop with the same reason, so a
 /// user stop releases only when the next start comes in the same boot
-/// session.
+/// session, and for good only once no restart can explain it.
 enum RestorePolicy {
     /// After a release.
     static let stoppedOutsideApp = "stopped_outside_app"
@@ -584,6 +626,69 @@ enum RestorePolicy {
         }
     }
 
+    /// Whether a start that the application makes to resume a session by
+    /// itself (TunnelIPC.startResumeKey) is refused. The application asks
+    /// only after an end that it did not cause: a stop of the user recorded
+    /// here was then made outside it, which it may not have been told.
+    static func refusesResume(previous: SessionEnd?, boot: String?, released: Bool) -> Bool {
+        released || releasedByUser(previous, boot: boot)
+    }
+
+    /// Whether a start with a request is one that the application gave up.
+    /// macOS may make a start again by itself, with the options of the
+    /// first one, once a network is back: long after the window reported the
+    /// failure, or after the Disconnect that followed. Both saved a release
+    /// with a new epoch. The application's own starts carry the saved one,
+    /// and a configuration that this process does not see yet refuses none
+    /// of them: it is released with their epoch, or not released.
+    static func isAbandoned(_ request: TunnelRequest, epoch: String?, released: Bool) -> Bool {
+        released && request.epoch != epoch
+    }
+
+    /// Whether the restore record `record` may still be used: the
+    /// application neither released its connection nor removed its identity
+    /// while no session ran.
+    static func isCurrent(_ record: TunnelRequest, epoch: String?) -> Bool {
+        record.epoch == epoch
+    }
+
+    /// A restart or a shutdown ends the Mac well before this time after it
+    /// stopped the session, in milliseconds.
+    static let restartDurationMs: UInt64 = 300_000
+
+    /// Whether a refused start (or a stop left alone) is a release that
+    /// outlives a restart. A user stop of this boot session may be that of
+    /// a restart in progress: macOS may still start the session on demand
+    /// before the Mac goes down, and the next boot must find the kill switch
+    /// and the restore record. Until it is older than any restart, it only
+    /// refuses. `released` is the application's marker.
+    static func isFinalRelease(_ previous: SessionEnd?, boot: String?, released: Bool, nowMs: UInt64) -> Bool {
+        if released { return true }
+        guard let previous = previous, releasedByUser(previous, boot: boot) else { return false }
+        guard previous.state == .stopped else { return true }
+        guard let stoppedAt = previous.atMs, nowMs >= stoppedAt else { return false }
+        return nowMs - stoppedAt >= restartDurationMs
+    }
+
+    /// A stop that the application announced (TunnelMethod.sessionRestarting)
+    /// comes within this time, in milliseconds.
+    static let restartWindowMs: UInt64 = 10_000
+
+    /// Whether a stop is the application's, which starts the session again:
+    /// it announced one this long ago (nil: it did not).
+    static func isRestart(announcedMsAgo: UInt64?) -> Bool {
+        guard let elapsed = announcedMsAgo else { return false }
+        return elapsed < restartWindowMs
+    }
+
+    /// What a stop counts as. macOS gives the application's own stop the same
+    /// reason as the user's, but one made to restart the session releases
+    /// nothing.
+    static func stopKind(_ reason: NEProviderStopReason, restart: Bool) -> StopKind {
+        let kind = StopKind(reason)
+        return restart && kind == .user ? .other : kind
+    }
+
     /// Stops that release the protection at once.
     static func releasesAtStop(_ kind: StopKind) -> Bool {
         kind == .configuration
@@ -597,11 +702,296 @@ enum RestorePolicy {
         stoppedBy kind: StopKind,
         released: Bool,
         previous: SessionEnd?,
-        boot: String?
+        boot: String?,
+        nowMs: UInt64? = nil
     ) -> SessionEnd {
         if released || releasesAtStop(kind) || previous?.state == .released {
             return SessionEnd(state: .released, stop: kind, boot: boot)
         }
-        return SessionEnd(state: .stopped, stop: kind, boot: boot)
+        return SessionEnd(state: .stopped, stop: kind, boot: boot, atMs: nowMs)
+    }
+
+    // MARK: Recovery of a running session
+
+    /// What the provider does when a recovery is due in standby.
+    /// `replayPending`: nothing took the recovery over since the session
+    /// started without the application or its engine stopped by itself.
+    /// Otherwise the application drives it for as long as it asks anything:
+    /// one that quit, or was closed, during its own attempts would leave the
+    /// Mac blocked until it is opened again. Without the kill switch, it
+    /// would leave a session that protects no IPv4 traffic and that macOS
+    /// shows connected.
+    static func recoveryStep(
+        killSwitch: Bool,
+        hasRecord: Bool,
+        replayPending: Bool,
+        requestWaiting: Bool,
+        applicationSilentForMs silence: UInt64
+    ) -> RecoveryStep {
+        if killSwitch && !hasRecord { return .wait }
+        let limit = RecoverySchedule.applicationSilenceMs
+        if requestWaiting { return .leaveToApplication(againAfterMs: limit) }
+        if silence >= limit { return killSwitch ? .replay : .endSession }
+        if killSwitch && replayPending { return .replay }
+        return .leaveToApplication(againAfterMs: limit - silence)
+    }
+
+    /// Owner of the session that the connect request `method` brings up;
+    /// nil when no restore record holds it.
+    static func owner(ofRecord method: String) -> TunnelOwner? {
+        switch method {
+        case TunnelMethod.wireguard("connect"): return .wireguard
+        case TunnelMethod.wireguard("connectStealth"): return .stealth
+        case TunnelMethod.wireguard("connectAmneziaWg"): return .amneziawg
+        case TunnelMethod.openvpn("importAndConnect"): return .openvpn
+        default: return nil
+        }
+    }
+
+    /// Whether the request `method` ends the connection that the restore
+    /// record `record` (a connect request) holds: a Disconnect, or the
+    /// removal of the identity it connects with. The identities of the other
+    /// protocols do not matter to it, and an engine stopped before a change
+    /// of server leaves the last connection that worked.
+    static func clearsRecord(_ method: String, of record: String) -> Bool {
+        let connection = owner(ofRecord: record)
+        switch method {
+        case TunnelMethod.wireguard("disconnect"), TunnelMethod.openvpn("disconnect"):
+            return true
+        case TunnelMethod.wireguard("resetIdentity"), TunnelMethod.wireguard("recreateIdentityForAccount"):
+            return connection == .wireguard || connection == .stealth
+        case TunnelMethod.wireguard("resetAmneziaWgIdentity"):
+            return connection == .amneziawg
+        case TunnelMethod.openvpn("deleteProfile"):
+            return connection == .openvpn
+        default:
+            return false
+        }
+    }
+
+    /// FuzeVPN account of the identity a connect or reconnect request
+    /// carries; nil when it names none.
+    static func account(of request: TunnelRequest) -> String? {
+        request.secret?["binding"]?["account"]?.stringValue
+    }
+
+    /// The connect request that a reconnect from the application's saved
+    /// AmneziaWG profile amounts to, with the protection of the session: the
+    /// restore record it leaves. nil without a complete profile.
+    static func amneziaWgRecord(from reconnect: TunnelRequest, protection: [String: JSONValue]) -> TunnelRequest? {
+        guard let profile = reconnect.secret?["amneziaWgProfile"],
+              let arguments = profile["args"], arguments.objectValue != nil,
+              let privateKey = profile["privateKey"], let binding = profile["binding"] else { return nil }
+        return replay(
+            of: TunnelRequest(
+                method: TunnelMethod.wireguard("connectAmneziaWg"),
+                args: arguments,
+                secret: .object(["privateKey": privateKey, "binding": binding]),
+                epoch: reconnect.epoch),
+            protection: protection)
+    }
+
+    /// `record` with the entry of a newer Stealth access, `renewal`: the
+    /// provider would otherwise replay one that the server may no longer
+    /// accept. The entry at the same address with the same transport, else
+    /// the first one. nil when `record` holds another connection, or already
+    /// this entry.
+    static func renewStealth(_ record: TunnelRequest, with renewal: TunnelRequest) -> TunnelRequest? {
+        guard owner(ofRecord: record.method) == .stealth,
+              var arguments = record.args?.objectValue,
+              let entries = renewal.args?["entries"]?.arrayValue, let first = entries.first else { return nil }
+        for key in ["accountId", "clientPublicKey", "deviceId", "serverPublicKey"] {
+            guard let value = renewal.args?[key]?.stringValue,
+                  arguments[key]?.stringValue == value else { return nil }
+        }
+        let used = arguments["stealth"]
+        let entry = entries.first { candidate in
+            ["address", "port", "type"].allSatisfy { candidate[$0] == used?[$0] }
+        } ?? first
+        guard entry != used else { return nil }
+        arguments["stealth"] = entry
+        var renewed = record
+        renewed.args = .object(arguments)
+        return renewed
+    }
+
+    /// `record` with the protection options the session holds now: the user
+    /// may have changed them since that connection, and its older ones must
+    /// not come back. AmneziaWG has no split tunnel and refuses one.
+    static func replay(of record: TunnelRequest, protection: [String: JSONValue]) -> TunnelRequest {
+        guard var arguments = record.args?.objectValue else { return record }
+        let splits = owner(ofRecord: record.method) != .amneziawg
+        for (key, value) in protection where splits || !key.hasPrefix("splitTunnel") {
+            arguments[key] = value
+        }
+        var request = record
+        request.args = .object(arguments)
+        return request
+    }
+}
+
+/// See RestorePolicy.recoveryStep.
+enum RecoveryStep: Equatable {
+    /// Nothing can be replayed: the standby waits for the application.
+    case wait
+    /// The application recovers the session; to be decided again later.
+    case leaveToApplication(againAfterMs: UInt64)
+    /// The restore record is replayed.
+    case replay
+    /// The session has nothing to hold for: it ends.
+    case endSession
+}
+
+/// Times of the attempts the provider makes by itself to leave a blocking
+/// standby, in milliseconds of a clock that stops while the Mac sleeps.
+struct RecoverySchedule: Equatable {
+    /// Delays after failed attempts; the last one repeats.
+    static let retryDelaysMs: [UInt64] = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000]
+    /// A network change or a wake starts attempts at least this far apart.
+    static let minimumIntervalMs: UInt64 = 5_000
+    /// An engine that stops this soon after an attempt began continues its
+    /// delays: a server that ends every session is not asked in a loop.
+    static let settledMs: UInt64 = 60_000
+    /// An application that asked nothing for this long is gone. An open
+    /// window reads the state every few seconds, except during its own
+    /// connections, whose steps are shorter than this.
+    static let applicationSilenceMs: UInt64 = 180_000
+
+    private var failures = 0
+    private var lastStartMs: UInt64?
+
+    mutating func attemptStarted(nowMs: UInt64) {
+        lastStartMs = nowMs
+    }
+
+    mutating func delayAfterFailure() -> UInt64 {
+        let delays = RecoverySchedule.retryDelaysMs
+        let delay = delays[min(failures, delays.count - 1)]
+        failures += 1
+        return delay
+    }
+
+    /// The delays start over, and the next attempt comes as soon as the
+    /// minimum interval allows: the event is never dropped, since nothing
+    /// repeats it.
+    mutating func delayAfterNetworkChange(nowMs: UInt64) -> UInt64 {
+        failures = 0
+        guard let last = lastStartMs else { return 0 }
+        let elapsed = nowMs &- last
+        let interval = RecoverySchedule.minimumIntervalMs
+        return elapsed >= interval ? 0 : interval - elapsed
+    }
+
+    mutating func delayAfterEngineStop(nowMs: UInt64) -> UInt64 {
+        if let last = lastStartMs, nowMs &- last < RecoverySchedule.settledMs { return delayAfterFailure() }
+        failures = 0
+        return 0
+    }
+}
+
+// MARK: Native trace
+
+/// The closed vocabulary of the native trace, the only one for its writer in
+/// the extension (LocalTrace) and its reader in the application (NativeTrace):
+/// lists of words, never character patterns, since even a valid identifier
+/// can contain a name. test/native_trace_vocabulary_test.dart walks over
+/// every writer and checks that the diagnostic of the application
+/// (DiagnosticSupport) accepts the same words.
+enum NativeTraceVocabulary {
+    static let areas: Set<String> = ["broker", "runtime", "wireguard", "openvpn"]
+
+    /// Steps of a request and of the session (Windows WriteSafeStage).
+    static let brokerStages: Set<String> = [
+        "broker_ready", "client_connected", "request_read", "client_authenticated",
+        "request_decoded", "wireguard_dispatch", "wireguard_complete", "openvpn_dispatch",
+        "openvpn_complete", "response_acknowledged", "shutdown_pending",
+        "shutdown_unconfirmed", "shutdown_complete",
+    ]
+
+    /// The last three are those of the extension alone: a start without the
+    /// application that it refused, a connection that it restores by itself,
+    /// blocking settings that macOS did not apply.
+    static let brokerEvents: Set<String> = brokerStages.union([
+        "service_install_failed", "connection_failed", "request_write_failed",
+        "response_unavailable", "response_ack_failed",
+        "start_refused", "restore_started", "standby_failed",
+    ])
+
+    static let runtimeEvents: Set<String> = ["runtime_detection_failed", "runtime_status_unavailable"]
+
+    /// Events of both engines, beside those of their operations.
+    static let engineEvents: Set<String> = [
+        "native_error", "connection_attempt_snapshot", "engine_stopped", "domain_routes_failed",
+    ]
+
+    /// Operations recorded as <operation>_started, _succeeded or _failed.
+    static let engineOperations: Set<String> = [
+        "connect", "connectStealth", "connectAmneziaWg", "importAndConnect", "reconnect",
+        "prepareConnection", "prepareAmneziaWgConnection", "disconnect", "suspendForMigration",
+        "prepareIdentityForAccount", "recreateIdentityForAccount", "resetIdentity",
+        "resetAmneziaWgIdentity", "deleteProfile",
+    ]
+    static let operationStates: Set<String> = ["started", "succeeded", "failed"]
+
+    static let failureCodes: Set<String> = [
+        "none", "other", "unknown_error",
+        "runtime_unavailable", "runtime_status_unavailable", "runtime_detection_failed",
+        "key_unavailable", "storage_failure", "storage_error", "permission_denied",
+        "invalid_configuration", "invalid_request", "tunnel_failure", "tunnel_handshake_timeout",
+        "endpoint_resolution_failed", "api_bootstrap_unavailable", "openvpn_signer_unavailable",
+        "maintenance_in_progress", "runtime_owned_by_another_user", "service_configuration_mismatch",
+        "service_install_failed", "network_protection_failed", "network_protection_release_failed",
+        "tunnel_active", "connection_cancelled", "broker_busy", "broker_unavailable",
+        "broker_protocol_error", "wireguard_ipv4_unavailable", "stealth_transport_failed",
+        RestorePolicy.stoppedOutsideApp, RestorePolicy.startRequiresApp,
+        "certificate_invalid", "openvpn_connection_failed", "openvpn_transport_started",
+        "openvpn_adapter_opened", "openvpn_adapter_failed", "openvpn_transport_failed",
+        "openvpn_profile_crypto_failed", "openvpn_profile_rejected",
+        "openvpn_local_identity_mismatch", "openvpn_local_identity_failed",
+        "openvpn_certificate_validation_failed", "openvpn_certificate_expired",
+        "openvpn_tls_handshake_failed", "openvpn_auth_failed", "openvpn_client_halted",
+        "openvpn_client_config_failed",
+        "openvpn_dns_configuration_failed", "openvpn_network_configuration_failed",
+        "openvpn_dco_profile_incompatible", "openvpn_no_server_response", "openvpn_core_stalled",
+        "openvpn_stop_timeout", "openvpn_cleanup_failed",
+    ]
+
+    /// How far a connection attempt went (connection_attempt_snapshot).
+    static let attemptStages: Set<String> = [
+        "starting", "adapter_open", "peer_ready", "packet_received", "tls_active",
+        "assign_ip", "add_routes", "connected",
+    ]
+
+    /// Step of a failure (the `stage` detail of a TunnelError).
+    static let failureStages: Set<String> = [
+        "network_settings", "split_domains", "unknown_method",
+        "server_authorization", "not_built", "openvpn_native_exception", "relay", "resolution",
+        "profile_create", "adapter_create", "adapter_pending", "addresses_apply", "routes_apply",
+        "tunnel_start", "handshake", "network_check", "postconditions",
+    ]
+
+    static func isEvent(area: String, _ event: String) -> Bool {
+        switch area {
+        case "broker": return brokerEvents.contains(event)
+        case "runtime": return runtimeEvents.contains(event)
+        case "wireguard", "openvpn":
+            if engineEvents.contains(event) || (area == "openvpn" && event == "cleanup_snapshot") { return true }
+            guard let mark = event.lastIndex(of: "_") else { return false }
+            return engineOperations.contains(String(event[..<mark])) &&
+                operationStates.contains(String(event[event.index(after: mark)...]))
+        default: return false
+        }
+    }
+
+    static func isStage(_ stage: String) -> Bool {
+        attemptStages.contains(stage) || failureStages.contains(stage)
+    }
+
+    /// The word of a failure code: a code outside the vocabulary costs its
+    /// name, never the event. The reports call the server's verdict on the
+    /// client certificate `certificate_invalid` (Windows OpenVpnDiagnosticCode).
+    static func code(_ code: String) -> String {
+        if code == "openvpn_client_certificate_rejected" { return "certificate_invalid" }
+        return failureCodes.contains(code) ? code : "unknown_error"
     }
 }

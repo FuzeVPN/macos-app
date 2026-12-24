@@ -6,6 +6,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -44,6 +45,40 @@ Future<HttpServer> _server() => HttpServer.bindSecure(
     ..useCertificateChain('$_fixtureDirectory/certificate.pem')
     ..usePrivateKey('$_fixtureDirectory/private-key.pem'),
 );
+
+/// The server names of a ClientHello under the rules of the relay
+/// (ApiRelayGreeting, ApiRelay.swift): alone in the first TLS record, and
+/// without encrypted_client_hello.
+List<String> _clientHelloNames(Uint8List bytes) {
+  final data = ByteData.sublistView(bytes);
+  expect(data.getUint8(0), 22, reason: 'handshake record');
+  expect(data.getUint8(1), 3, reason: 'record version');
+  final record = data.getUint16(3);
+  expect(record, lessThanOrEqualTo(16384));
+  expect(data.getUint8(5), 1, reason: 'client_hello');
+  expect((data.getUint8(6) << 16) | data.getUint16(7), record - 4);
+  var offset = 9 + 2 + 32;
+  offset += 1 + data.getUint8(offset);
+  offset += 2 + data.getUint16(offset);
+  offset += 1 + data.getUint8(offset);
+  expect(offset + 2 + data.getUint16(offset), 5 + record);
+  offset += 2;
+  final names = <String>[];
+  while (offset < 5 + record) {
+    final type = data.getUint16(offset);
+    final length = data.getUint16(offset + 2);
+    offset += 4;
+    expect(type, isNot(0xfe0d), reason: 'encrypted_client_hello');
+    if (type == 0) {
+      expect(data.getUint16(offset), length - 2);
+      expect(data.getUint8(offset + 2), 0, reason: 'host_name');
+      expect(data.getUint16(offset + 3), length - 5);
+      names.add(ascii.decode(bytes.sublist(offset + 5, offset + length)));
+    }
+    offset += length;
+  }
+  return names;
+}
 
 /// Real sockets, in place of the test binding's HTTP client that answers
 /// every request with 400.
@@ -97,6 +132,8 @@ void main() {
       expect(PlatformFeatures.trayVisibilitySetting, isTrue);
       expect(PlatformFeatures.routeBasedLeakProtection, isTrue);
       expect(PlatformFeatures.commandShortcuts, isTrue);
+      expect(PlatformFeatures.applicationMenu, isTrue);
+      expect(PlatformFeatures.windowPresentation, isTrue);
       expect(PlatformFeatures.nativeApiResolver, isTrue);
       expect(PlatformFeatures.systemVpnControls, isTrue);
       expect(PlatformFeatures.apiUnderKillSwitch, isTrue);
@@ -116,6 +153,8 @@ void main() {
       expect(PlatformFeatures.trayVisibilitySetting, isFalse);
       expect(PlatformFeatures.routeBasedLeakProtection, isFalse);
       expect(PlatformFeatures.commandShortcuts, isFalse);
+      expect(PlatformFeatures.applicationMenu, isFalse);
+      expect(PlatformFeatures.windowPresentation, isFalse);
       expect(PlatformFeatures.systemVpnControls, isFalse);
       expect(PlatformFeatures.apiUnderKillSwitch, isFalse);
     });
@@ -215,14 +254,29 @@ void main() {
 
         final messenger =
             TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-        messenger.setMockMethodCallHandler(
-          const MethodChannel('fuzevpn/window'),
-          (call) async => throw PlatformException(code: 'extension_busy'),
-        );
-        expect(
-          await const WindowBridge().uninstallNetworkExtension(),
-          NetworkExtensionUninstallStatus.failed,
-        );
+        for (final (answer, status) in [
+          (
+            () => 'restart_required',
+            NetworkExtensionUninstallStatus.uninstalledAfterRestart,
+          ),
+          (
+            () => throw PlatformException(code: 'extension_uninstall_failed'),
+            NetworkExtensionUninstallStatus.extensionKept,
+          ),
+          (
+            () => throw PlatformException(code: 'network_protection_failed'),
+            NetworkExtensionUninstallStatus.failed,
+          ),
+        ]) {
+          messenger.setMockMethodCallHandler(
+            const MethodChannel('fuzevpn/window'),
+            (call) async => answer(),
+          );
+          expect(
+            await const WindowBridge().uninstallNetworkExtension(),
+            status,
+          );
+        }
 
         withHostPlatform(HostPlatform.windows);
         expect(
@@ -349,10 +403,11 @@ void main() {
 
   group('network extension errors', () {
     const messages = {
-      'extension_approval_required': 'Autorisez l’extension réseau FuzeVPN dans Réglages Système > Général > Ouverture et extensions, puis réessayez.',
+      'extension_approval_required': 'Autorisez l’extension réseau FuzeVPN dans Réglages Système, puis réessayez. Depuis macOS 15 : Général > Ouverture et extensions. macOS 13 et 14 : Confidentialité et sécurité.',
+      'extension_blocked_by_policy': 'La configuration de ce Mac interdit l’extension réseau FuzeVPN. Contactez l’administrateur du Mac.',
       'extension_install_failed': 'L’installation de l’extension réseau FuzeVPN a échoué. Réinstallez FuzeVPN puis réessayez.',
-      'application_location_required':
-          'Déplacez FuzeVPN dans le dossier Applications, puis rouvrez-le.',
+      'extension_restart_required': 'Redémarrez votre Mac pour terminer l’installation de l’extension réseau FuzeVPN, puis reconnectez-vous.',
+      'application_location_required': 'Quittez FuzeVPN, copiez-le dans le dossier Applications, puis ouvrez cette copie.',
       'vpn_permission_denied': 'Autorisez FuzeVPN à ajouter une configuration VPN lorsque macOS le demande, puis réessayez.',
     };
 
@@ -360,6 +415,18 @@ void main() {
       for (final entry in messages.entries) {
         expect(wireGuardPlatformErrorMessage(entry.key), entry.value);
         expect(openVpnPlatformErrorMessage(entry.key), entry.value);
+      }
+    });
+
+    test('a refusal of the OpenVPN server is not a failed handshake', () {
+      const refusals = {
+        'openvpn_auth_failed':
+            'Le serveur OpenVPN a refusé la connexion de cet appareil.',
+        'openvpn_client_halted': 'Le serveur OpenVPN a interrompu la connexion. Réessayez dans quelques instants.',
+      };
+      for (final MapEntry(key: code, value: message) in refusals.entries) {
+        expect(openVpnPlatformErrorMessage(code), message);
+        expect(diagnosticCode(code), code);
       }
     });
 
@@ -372,7 +439,15 @@ void main() {
         'installation_required',
       );
       expect(
+        diagnosticCode('extension_restart_required'),
+        'installation_required',
+      );
+      expect(
         diagnosticCode('extension_install_failed'),
+        'installation_required',
+      );
+      expect(
+        diagnosticCode('extension_blocked_by_policy'),
         'installation_required',
       );
       expect(
@@ -382,16 +457,31 @@ void main() {
       expect(diagnosticCode('vpn_permission_denied'), 'permission_denied');
     });
 
-    test('the local trace records the reportable category', () async {
-      final first = DiagnosticLog.recentLines.length;
+    test('the local trace names the exact refusal and the system error; the '
+        'reports get its category', () async {
+      withHostPlatform(HostPlatform.macos);
+      final observed = <String?>[];
+      final cancel = DiagnosticLog.observe((_, _, code) => observed.add(code));
+      addTearDown(cancel);
+      final marker = 'macos_refusal_mark';
+      await DiagnosticLog.record(area: 'trace_test', event: marker);
       await DiagnosticLog.recordFailure(
         area: 'wireguard',
         event: 'connect',
-        error: PlatformException(code: 'vpn_permission_denied'),
+        error: PlatformException(
+          code: 'vpn_permission_denied',
+          details: {'stage': 'vpn_configuration', 'os_error': 5},
+        ),
       );
-      final line = DiagnosticLog.recentLines.skip(first).single;
-      expect(line, contains('code=permission_denied'));
-      expect(line, isNot(contains('native_operation_failed')));
+      final line = DiagnosticLog.recentLines
+          .skipWhile((line) => !line.endsWith(' event=$marker'))
+          .last;
+      expect(line, contains(' code=vpn_permission_denied '));
+      expect(line, contains(' stage=vpn_configuration '));
+      expect(line, contains(' os_error=5 '));
+      expect(line, isNot(contains('windows_error')));
+      // A refusal of the user is not an incident: the report must see it.
+      expect(observed.last, 'permission_denied');
     });
   });
 
@@ -426,7 +516,155 @@ void main() {
       expect(hosts, ['api-bootstrap.invalid']);
     });
 
+    test('the token and a readable ClientHello open each connection', () async {
+      withHostPlatform(HostPlatform.macos);
+      final server = await _server();
+      addTearDown(() => server.close(force: true));
+      server.listen((request) async {
+        request.response.persistentConnection = false;
+        request.response.write(
+          '{"user_id":"test","email":"test@example.invalid"}',
+        );
+        await request.response.close();
+      });
+      // The relay: takes the token off, then copies both ways.
+      final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(relay.close);
+      final greetings = <Uint8List>[];
+      relay.listen((client) async {
+        final upstream = await Socket.connect(
+          InternetAddress.loopbackIPv4,
+          server.port,
+        );
+        unawaited(upstream.cast<List<int>>().pipe(client).catchError((_) {}));
+        final greeting = BytesBuilder();
+        var open = false;
+        client.listen(
+          (data) {
+            if (open) return upstream.add(data);
+            greeting.add(data);
+            final bytes = greeting.toBytes();
+            if (bytes.length < 37 ||
+                bytes.length < 37 + ((bytes[35] << 8) | bytes[36])) {
+              return;
+            }
+            open = true;
+            greetings.add(bytes);
+            upstream.add(bytes.sublist(32));
+          },
+          onError: (_) => upstream.destroy(),
+          onDone: upstream.destroy,
+        );
+      });
+      final token = List.generate(32, (index) => (index * 37 + 5) & 0xff);
+      final hex = [
+        for (final byte in token) byte.toRadixString(16).padLeft(2, '0'),
+      ].join();
+      final api = ApiClient(
+        baseUri: Uri.parse('https://api-bootstrap.invalid'),
+        resolveApiAddresses: () async => ['127.0.0.1:${relay.port}/$hex'],
+        securityContext: _clientContext(),
+      );
+      addTearDown(api.close);
+      expect((await api.me('synthetic')).userId, 'test');
+      expect((await api.me('synthetic')).userId, 'test');
+      expect(greetings, hasLength(2));
+      for (final greeting in greetings) {
+        expect(greeting.sublist(0, 32), token);
+        expect(_clientHelloNames(Uint8List.sublistView(greeting, 32)), [
+          'api-bootstrap.invalid',
+        ]);
+      }
+      expect(DiagnosticLog.recentLines.join('\n'), isNot(contains(hex)));
+    });
+
+    test('a relay closed since the last request gives way to the new path, '
+        'and the request leaves once', () async {
+      withHostPlatform(HostPlatform.macos);
+      final server = await _server();
+      addTearDown(() => server.close(force: true));
+      final requests = <String>[];
+      server.listen((request) async {
+        requests.add('${request.method} ${request.uri.path}');
+        await request.drain<void>();
+        request.response.persistentConnection = false;
+        request.response.write(
+          request.uri.path == '/v1/me'
+              ? '{"user_id":"test","email":"test@example.invalid"}'
+              : '{"access_token":"synthetic",'
+                    '"expires_at":"2030-01-01T00:00:00Z"}',
+        );
+        await request.response.close();
+      });
+      // The extension keeps the listener of its relay for the next block.
+      final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(relay.close);
+      var tunnel = false;
+      var refused = 0;
+      relay.listen((client) async {
+        if (tunnel) {
+          refused++;
+          return client.destroy();
+        }
+        final upstream = await Socket.connect(
+          InternetAddress.loopbackIPv4,
+          server.port,
+        );
+        unawaited(upstream.cast<List<int>>().pipe(client).catchError((_) {}));
+        client.listen(
+          upstream.add,
+          onError: (_) => upstream.destroy(),
+          onDone: upstream.destroy,
+        );
+      });
+      var resolutions = 0;
+      final api = ApiClient(
+        baseUri: Uri.parse('https://api-bootstrap.invalid:${server.port}'),
+        resolveApiAddresses: () async {
+          resolutions++;
+          return [tunnel ? '127.0.0.1' : '127.0.0.1:${relay.port}'];
+        },
+        securityContext: _clientContext(),
+      );
+      addTearDown(api.close);
+      expect((await api.me('synthetic')).userId, 'test');
+      expect(resolutions, 1);
+
+      // The extension resumed the tunnel by itself: nothing told this window.
+      tunnel = true;
+      await api.login(email: 'synthetic@example.invalid', password: 's');
+      expect(refused, 1);
+      expect(resolutions, 2);
+      expect(requests, ['GET /v1/me', 'POST /v1/auth/login']);
+    });
+
+    test('a relay that fails as soon as it is given is not asked for '
+        'twice', () async {
+      withHostPlatform(HostPlatform.macos);
+      final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(relay.close);
+      relay.listen((client) => client.destroy());
+      var resolutions = 0;
+      final api = ApiClient(
+        baseUri: Uri.parse('https://api-bootstrap.invalid'),
+        resolveApiAddresses: () async {
+          resolutions++;
+          return ['127.0.0.1:${relay.port}'];
+        },
+        securityContext: _clientContext(),
+      );
+      addTearDown(api.close);
+      await expectLater(api.me('synthetic'), throwsA(isA<IOException>()));
+      expect(resolutions, 1);
+    });
+
     for (final value in [
+      '127.0.0.1:44/',
+      '127.0.0.1:44/00',
+      '127.0.0.1:44/${'0' * 63}g',
+      '127.0.0.1:44/${'0' * 66}',
+      '127.0.0.1/${'0' * 64}',
+      '10.0.0.1:443/${'0' * 64}',
       '127.0.0.1:0',
       '127.0.0.1:65536',
       '127.0.0.1:',

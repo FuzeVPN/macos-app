@@ -2,8 +2,9 @@
 //
 // VPN status notifications (`showNotification`) through the user
 // notification center. One request identifier, so each status replaces the
-// previous one; no sound. Authorization is requested lazily on the first
-// notification. A click on a notification shows the window.
+// previous one; no sound. Authorization is requested when the user turns the
+// notifications on, else on the first notification. A click on a notification
+// shows the window.
 
 import AppKit
 import Foundation
@@ -58,6 +59,11 @@ final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
         center.add(request) { error in completion(error == nil) }
     }
 
+    /// `clearNotification`: what the last one said is over.
+    func clear() {
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [Self.requestIdentifier])
+    }
+
     /// `granted`, `denied` or `not_determined`.
     func authorization(completion: @escaping (String) -> Void) {
         UNUserNotificationCenter.current().getNotificationSettings { settings in
@@ -66,14 +72,32 @@ final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    /// macOS asks the user once. After a refusal, only System Settings can
+    /// allow the notifications: their pane opens instead.
     func requestAuthorization(completion: @escaping (String) -> Void) {
         let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert]) { _, _ in
-            center.getNotificationSettings { settings in
-                let value = Self.name(settings.authorizationStatus)
-                DispatchQueue.main.async { completion(value) }
+        center.getNotificationSettings { settings in
+            let status = settings.authorizationStatus
+            guard status == .notDetermined else {
+                DispatchQueue.main.async {
+                    if status == .denied { Self.openSystemSettings() }
+                    completion(Self.name(status))
+                }
+                return
+            }
+            center.requestAuthorization(options: [.alert]) { _, _ in
+                self.authorization(completion: completion)
             }
         }
+    }
+
+    /// System Settings > Notifications, on the entry of FuzeVPN where macOS
+    /// reads the identifier.
+    private static func openSystemSettings() {
+        let pane = "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+        let identifier = Bundle.main.bundleIdentifier ?? "com.fuzevpn.mac"
+        guard let url = URL(string: "\(pane)?id=\(identifier)") else { return }
+        _ = NSWorkspace.shared.open(url)
     }
 
     private static func name(_ status: UNAuthorizationStatus) -> String {

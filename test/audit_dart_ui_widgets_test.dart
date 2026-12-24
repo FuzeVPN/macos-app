@@ -7,7 +7,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/native_tunnel_errors.dart'
+    show otherAccountSessionMessage;
 import 'package:fuzevpn_macos/core/platform_features.dart';
+import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/window_bridge.dart';
 import 'package:fuzevpn_macos/core/windows_update_controller.dart';
 import 'package:fuzevpn_macos/l10n/app_localizations.dart';
@@ -50,7 +53,10 @@ class _Controller extends AppController {
   }
 
   bool ownedByAnotherUser = false;
+  bool anotherAccountsVpn = false;
+  bool lacksKillSwitch = false;
   bool signingIn = false;
+  bool? busy;
   RuntimeReleaseStatus releaseStatus = RuntimeReleaseStatus.released;
   int releaseCalls = 0;
   DeviceForgetResult forgetResult = DeviceForgetResult.forgotten;
@@ -61,7 +67,13 @@ class _Controller extends AppController {
   @override
   bool get runtimeOwnedByAnotherUser => ownedByAnotherUser;
   @override
+  bool get usesAnotherAccountsVpn => anotherAccountsVpn;
+  @override
+  bool get anotherAccountsVpnLacksKillSwitch => lacksKillSwitch;
+  @override
   bool get isSigningIn => signingIn;
+  @override
+  bool get isConnectionBusy => busy ?? super.isConnectionBusy;
 
   @override
   Future<RuntimeReleaseStatus> releaseRuntimeAsAdministrator({
@@ -188,6 +200,25 @@ void main() {
       expect(find.text('Impossible de joindre FuzeVPN.'), findsOneWidget);
     });
 
+    testWidgets('a refusal without an error says what it waits for', (
+      tester,
+    ) async {
+      final controller = _Controller()
+        ..forgetResult = DeviceForgetResult.failed
+        ..busy = true;
+      await _pump(tester, controller);
+      await _tap(tester, find.byTooltip('Mon compte'));
+      await _tap(tester, find.byKey(const ValueKey('account-forget-device')));
+      await _tap(
+        tester,
+        find.byKey(const ValueKey('account-forget-device-confirm')),
+      );
+      expect(
+        find.text('Veuillez patienter pendant l’opération VPN en cours.'),
+        findsOneWidget,
+      );
+    });
+
     testWidgets('is unavailable while another account holds the runtime', (
       tester,
     ) async {
@@ -198,6 +229,68 @@ void main() {
       await tester.ensureVisible(button);
       expect(tester.widget<ButtonStyleButton>(button).onPressed, isNull);
     });
+  });
+
+  testWidgets('macOS: the VPN of another account of the Mac is named', (
+    tester,
+  ) async {
+    withHostPlatform(HostPlatform.macos);
+    const exposed =
+        'Votre kill switch ne le protège pas : si ce VPN s’interrompt, votre trafic passe en clair.';
+    const advice =
+        'Pour utiliser vos réglages, déconnectez-le, puis connectez-vous.';
+    final controller = _Controller()
+      ..anotherAccountsVpn = true
+      ..vpnStatus = VpnStatus.connected
+      ..activeProtocol = VpnProtocol.wireGuard;
+    await _pump(tester, controller);
+    // The settings of this account, whatever they are, tell nothing of it.
+    for (final settings in [
+      SplitTunnelSettings.disabled,
+      SplitTunnelSettings.disabled.copyWith(
+        enabled: true,
+        mode: SplitTunnelMode.include,
+        includedRanges: [SplitTunnelRange.tryParse('198.51.100.0/24')!],
+      ),
+    ]) {
+      controller
+        ..splitTunnel = settings
+        ..notifyListeners();
+      await tester.pumpAndSettle();
+      expect(find.text('VPN connecté'), findsOneWidget);
+      expect(find.text('Protégé'), findsNothing);
+      expect(find.text('Protection partielle'), findsNothing);
+      expect(find.text(otherAccountSessionMessage), findsOneWidget);
+    }
+    expect(find.text(advice), findsOneWidget);
+    expect(find.text('Déconnecter').hitTestable(), findsWidgets);
+
+    // The refusal of an automatic request says the same: once is enough.
+    controller
+      ..lacksKillSwitch = true
+      ..errorMessage = otherAccountSessionMessage
+      ..notifyListeners();
+    await tester.pumpAndSettle();
+    expect(find.text(otherAccountSessionMessage), findsOneWidget);
+    expect(find.text(exposed), findsOneWidget);
+    expect(find.text(advice), findsOneWidget);
+
+    // Once it blocks, the state says that, and the card whose VPN it is.
+    controller
+      ..vpnStatus = VpnStatus.blocked
+      ..activeProtocol = null
+      ..notifyListeners();
+    await tester.pumpAndSettle();
+    expect(find.text('Trafic bloqué'), findsOneWidget);
+    expect(find.text(otherAccountSessionMessage), findsOneWidget);
+    expect(find.text('$exposed $advice'), findsOneWidget);
+
+    controller
+      ..anotherAccountsVpn = false
+      ..errorMessage = null
+      ..notifyListeners();
+    await tester.pumpAndSettle();
+    expect(find.text(otherAccountSessionMessage), findsNothing);
   });
 
   group('administrator release of another account’s runtime', () {

@@ -15,35 +15,42 @@ enum LaunchAtLogin {
         SMAppService.mainApp.status == .enabled
     }
 
-    /// true when the requested state is now in effect.
-    static func set(_ enabled: Bool) -> Bool {
+    enum Outcome {
+        /// The requested state is in effect.
+        case applied
+        /// Registered, but the user turned FuzeVPN off in Login Items: only
+        /// they can allow it again, in the pane opened by `set`.
+        case approvalRequired
+        case failed
+    }
+
+    static func set(_ enabled: Bool) -> Outcome {
         let service = SMAppService.mainApp
         if enabled {
-            if service.status == .enabled { return true }
-            do {
-                try service.register()
-            } catch {
-                if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-                return false
-            }
-            if service.status == .requiresApproval {
-                // The user disabled FuzeVPN in Login Items: only they can
-                // allow it again, in the pane opened here.
+            if service.status == .enabled { return .applied }
+            // The status after the call decides: `register` throws as well
+            // when only the approval is missing.
+            try? service.register()
+            switch service.status {
+            case .enabled:
+                return .applied
+            case .requiresApproval:
                 SMAppService.openSystemSettingsLoginItems()
-                return false
+                return .approvalRequired
+            default:
+                return .failed
             }
-            return service.status == .enabled
         }
         switch service.status {
         case .notRegistered, .notFound:
-            return true
+            return .applied
         default:
             do {
                 try service.unregister()
             } catch {
-                return false
+                return .failed
             }
-            return service.status != .enabled
+            return service.status == .enabled ? .failed : .applied
         }
     }
 }

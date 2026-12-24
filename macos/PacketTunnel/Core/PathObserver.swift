@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 //
-// Observes the physical network with NWPathMonitor. The provider's own
-// sockets are not routed into its tunnel, so the monitor of this process
-// reports the physical interfaces; tunnel interfaces are skipped anyway.
-// The index feeds IP_BOUND_IF for the outer sockets (OpenVPN, the Stealth
-// relay's entry connections, direct DNS); the interface feeds
+// Observes the physical network with NWPathMonitor. macOS is expected to
+// keep the provider's own sockets out of its tunnel, so the monitor of this
+// process reports the physical interfaces; tunnel interfaces are skipped
+// anyway. The index feeds IP_BOUND_IF for the outer sockets (OpenVPN, the
+// Stealth relay's entry connections, direct DNS); the interface feeds
 // requiredInterface for the API relay. The Stealth relay receives each
 // reported change through fuze_stealth_path_changed.
+//
+// The monitor may not tell another network on the same interface, and macOS
+// keeps a connection from an address that is gone open without a word: the
+// addresses are followed in SCDynamicStore.
 
 import Foundation
 import Network
+import SystemConfiguration
 
 final class PathObserver {
     struct State: Equatable {
@@ -18,22 +23,53 @@ final class PathObserver {
         var interfaceName: String?
     }
 
-    private let monitor = NWPathMonitor()
+    /// What the connections of the physical interface rely on.
+    struct Addressing: Equatable {
+        /// Without the link-local ones.
+        var ipv4: Set<String> = []
+        /// Also without those macOS replaces by itself (temporary) or stops
+        /// using (deprecated): the stable one of a network tells it apart.
+        var ipv6: Set<String> = []
+        var routers: Set<String> = []
+    }
+
+    /// What the callback of the store reaches, which can outlive the observer.
+    private final class Link {
+        weak var observer: PathObserver?
+
+        init(_ observer: PathObserver) { self.observer = observer }
+    }
+
+    /// A new address comes with several changes of the store.
+    private static let addressBurst = DispatchTimeInterval.milliseconds(500)
+
+    /// Created by each start(): a cancelled monitor never runs again.
+    private var monitor: NWPathMonitor?
     private let queue = DispatchQueue(label: "com.fuzevpn.mac.tunnel.path")
     private let lock = NSLock()
     private var state = State()
     private var interface: NWInterface?
+    private var ipv6Only = false
     private var started = false
     /// Whether the first path since start() was seen: only that one is not
     /// reported.
     private var delivered = false
-    private var onChange: ((State, State) -> Void)?
+    private var onChange: ((State) -> Void)?
+    private var store: SCDynamicStore?
+    // `queue` only.
+    private var addressing = Addressing()
+    private var addressCheckScheduled = false
+
+    deinit {
+        if let store = store { _ = SCDynamicStoreSetDispatchQueue(store, nil) }
+    }
 
     /// `onChange` runs on a private queue after every change of the
     /// physical interface or of its availability, the return of an
     /// interface after a period without one included (not for the first
-    /// path).
-    func start(onChange: @escaping (State, State) -> Void) {
+    /// path), and after the loss of an address its connections can use.
+    func start(onChange: @escaping (State) -> Void) {
+        let monitor = NWPathMonitor()
         lock.lock()
         if started {
             lock.unlock()
@@ -41,7 +77,9 @@ final class PathObserver {
         }
         started = true
         delivered = false
+        self.monitor = monitor
         self.onChange = onChange
+        store = makeStore()
         lock.unlock()
         monitor.pathUpdateHandler = { [weak self] path in
             self?.update(path)
@@ -51,11 +89,18 @@ final class PathObserver {
 
     func stop() {
         lock.lock()
-        let wasStarted = started
+        let running = monitor
+        let followed = store
+        monitor = nil
+        store = nil
         started = false
         onChange = nil
         lock.unlock()
-        if wasStarted { monitor.cancel() }
+        running?.cancel()
+        if let followed = followed {
+            // On the queue, which may be reading it.
+            queue.async { _ = SCDynamicStoreSetDispatchQueue(followed, nil) }
+        }
     }
 
     var current: State {
@@ -69,6 +114,14 @@ final class PathObserver {
         lock.lock()
         defer { lock.unlock() }
         return interface
+    }
+
+    /// Whether the physical network carries IPv6 and no IPv4. Not part of
+    /// `State`: a change of it alone is not reported.
+    var isIpv6Only: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ipv6Only
     }
 
     private static func isTunnel(_ interface: NWInterface) -> Bool {
@@ -93,10 +146,104 @@ final class PathObserver {
         delivered = true
         state = next
         interface = physical
+        ipv6Only = next.satisfied && path.supportsIPv6 && !path.supportsIPv4
         let handler = onChange
         lock.unlock()
-        if !first && previous != next {
-            handler?(previous, next)
+        guard first || previous != next else {
+            scheduleAddressCheck()
+            return
         }
+        addressing = readAddressing(of: next)
+        if !first { handler?(next) }
+    }
+
+    // MARK: Addresses
+
+    /// The store, whose changes of addresses arrive on `queue`. Without it
+    /// only the changes of the path are reported.
+    private func makeStore() -> SCDynamicStore? {
+        let link = Link(self)
+        var context = SCDynamicStoreContext(
+            version: 0,
+            info: Unmanaged.passUnretained(link).toOpaque(),
+            retain: { UnsafeRawPointer(Unmanaged<Link>.fromOpaque($0).retain().toOpaque()) },
+            release: { Unmanaged<Link>.fromOpaque($0).release() },
+            copyDescription: nil)
+        let created = withExtendedLifetime(link) {
+            SCDynamicStoreCreate(nil, "com.fuzevpn.mac.tunnel.path" as CFString, { _, _, info in
+                guard let info = info else { return }
+                Unmanaged<Link>.fromOpaque(info).takeUnretainedValue().observer?.scheduleAddressCheck()
+            }, &context)
+        }
+        guard let store = created else { return nil }
+        let patterns = ["State:/Network/Interface/[^/]+/IPv[46]", "State:/Network/Service/[^/]+/IPv4"]
+        _ = SCDynamicStoreSetNotificationKeys(store, nil, patterns as CFArray)
+        _ = SCDynamicStoreSetDispatchQueue(store, queue)
+        return store
+    }
+
+    private func scheduleAddressCheck() {
+        guard !addressCheckScheduled else { return }
+        addressCheckScheduled = true
+        queue.asyncAfter(deadline: .now() + PathObserver.addressBurst) { [weak self] in
+            guard let self = self else { return }
+            self.addressCheckScheduled = false
+            self.checkAddresses()
+        }
+    }
+
+    private func checkAddresses() {
+        lock.lock()
+        let current = state
+        let handler = onChange
+        lock.unlock()
+        let previous = addressing
+        addressing = readAddressing(of: current)
+        if current.satisfied && PathObserver.endsConnections(from: previous, to: addressing) {
+            handler?(current)
+        }
+    }
+
+    private func readAddressing(of state: State) -> Addressing {
+        lock.lock()
+        let store = self.store
+        lock.unlock()
+        guard let store = store, let name = state.interfaceName else { return Addressing() }
+        return PathObserver.addressing(interfaceName: name, keys: { pattern in
+            SCDynamicStoreCopyKeyList(store, pattern as CFString) as? [String] ?? []
+        }, value: { key in
+            SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any]
+        })
+    }
+
+    static func addressing(interfaceName: String, keys: (String) -> [String],
+                           value: (String) -> [String: Any]?) -> Addressing {
+        var result = Addressing()
+        let ipv4 = value("State:/Network/Interface/\(interfaceName)/IPv4")?["Addresses"] as? [String] ?? []
+        result.ipv4 = Set(ipv4.filter { !$0.hasPrefix("169.254.") })
+        let settings = value("State:/Network/Interface/\(interfaceName)/IPv6")
+        let ipv6 = settings?["Addresses"] as? [String] ?? []
+        let flags = settings?["Flags"] as? [Int] ?? []
+        for (index, address) in ipv6.enumerated() where !address.lowercased().hasPrefix("fe80") {
+            // IN6_IFF_TEMPORARY and IN6_IFF_DEPRECATED (netinet6/in6_var.h).
+            if index < flags.count && flags[index] & (0x80 | 0x10) != 0 { continue }
+            result.ipv6.insert(address)
+        }
+        for key in keys("State:/Network/Service/[^/]+/IPv4") {
+            guard let service = value(key), service["InterfaceName"] as? String == interfaceName,
+                  let router = service["Router"] as? String else { continue }
+            result.routers.insert(router)
+        }
+        return result
+    }
+
+    /// Whether connections opened under `previous` may be dead under
+    /// `current`: an address or a router is gone. An address that comes in
+    /// addition ends none, but the first IPv4 one may give a way to a server
+    /// that had none.
+    static func endsConnections(from previous: Addressing, to current: Addressing) -> Bool {
+        !previous.ipv4.isSubset(of: current.ipv4) || !previous.ipv6.isSubset(of: current.ipv6) ||
+            !previous.routers.isSubset(of: current.routers) ||
+            (previous.ipv4.isEmpty && !current.ipv4.isEmpty)
     }
 }

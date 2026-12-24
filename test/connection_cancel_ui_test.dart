@@ -295,6 +295,31 @@ void main() {
     });
   }
 
+  testWidgets('the Locations page asks to wait while a server cannot be '
+      'chosen', (tester) async {
+    window(tester, const Size(1080, 1000));
+    const wait = 'Veuillez patienter pendant l’opération VPN en cours.';
+    const change =
+        'Changer d’emplacement interrompra le VPN pendant la reconnexion.';
+    final app = _HeroController()
+      ..runOperation(VpnStatus.connecting, protectionArmed: true)
+      ..selectSection(AppSection.locations);
+    await _pump(tester, app);
+    expect(find.text(wait), findsOneWidget);
+    expect(find.text(change), findsNothing);
+
+    app
+      ..busy = false
+      ..cancellable = false
+      ..commandRunning = false
+      ..vpnStatus = VpnStatus.blocked
+      ..selectSection(AppSection.locations);
+    await tester.pumpAndSettle();
+    expect(find.text(wait), findsNothing);
+    expect(find.text(change), findsOneWidget);
+    await _dispose(tester, app);
+  });
+
   testWidgets('the extra Disconnect appears in no known state', (tester) async {
     window(tester, const Size(1080, 640));
     for (final status in VpnStatus.values) {
@@ -308,13 +333,20 @@ void main() {
   testWidgets('the startup attempt shows its live state and an enabled '
       'Disconnect before the controller is initialized', (tester) async {
     window(tester, const Size(1080, 640));
-    final app = _HeroController()
-      ..isInitialized = false
-      ..vpnStatus = VpnStatus.blocked;
+    final app = _HeroController()..isInitialized = false;
     await _pump(tester, app);
     // Nothing runs yet: the state is still being read, nothing to act on.
     expect(find.text('Vérification de la protection…'), findsOneWidget);
     expect(_primaryEnabled(tester), isFalse);
+
+    // Read as blocked, it can be ended before the account has loaded.
+    app
+      ..vpnStatus = VpnStatus.blocked
+      ..selectSection(AppSection.connection);
+    await tester.pump();
+    expect(find.text('Trafic bloqué'), findsOneWidget);
+    expect(_primaryLabel(tester), 'Déconnecter');
+    expect(_primaryEnabled(tester), isTrue);
 
     app
       ..runOperation(VpnStatus.preparing, protectionArmed: true)

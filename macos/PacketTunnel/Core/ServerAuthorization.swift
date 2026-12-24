@@ -57,7 +57,9 @@ enum ServerAuthorization {
     }
 
     /// Empty until the backend publishes its attestation key. Adding a key
-    /// enables verification of every attestation that names it.
+    /// enables verification of every attestation that names it, in the
+    /// restore record too: a record of a key that is no longer pinned is
+    /// refused, and blocks until the application connects.
     static let pinnedKeys: [PinnedKey] = []
     static let requireAttestation = false
     /// An attestation is a short-lived statement about one configuration.
@@ -67,11 +69,16 @@ enum ServerAuthorization {
         var keys: [PinnedKey]
         var requireAttestation: Bool
         var nowUnix: Int64
+        /// The request was accepted before, within the lifetime of its
+        /// attestation: a session restored weeks later, without the
+        /// application to fetch another one, still connects. Everything else
+        /// is checked again.
+        var acceptedBefore = false
     }
 
-    static func productionPolicy() -> Policy {
+    static func productionPolicy(acceptedBefore: Bool = false) -> Policy {
         Policy(keys: pinnedKeys, requireAttestation: requireAttestation,
-               nowUnix: Int64(Date().timeIntervalSince1970))
+               nowUnix: Int64(Date().timeIntervalSince1970), acceptedBefore: acceptedBefore)
     }
 
     // MARK: Helpers
@@ -265,7 +272,7 @@ enum ServerAuthorization {
         guard let key = policy.keys.first(where: { !$0.id.isEmpty && $0.id == request.attestationKeyId }) else {
             return (.attestationUnknownKey, carried)
         }
-        if expires <= policy.nowUnix { return (.attestationExpired, carried) }
+        if expires <= policy.nowUnix && !policy.acceptedBefore { return (.attestationExpired, carried) }
         if expires - policy.nowUnix > maximumAttestationLifetimeSeconds { return (.attestationMalformed, carried) }
         if !verifyP256Sha256(publicKey: key.publicKey, message: canonicalPayload(request), signature: signature) {
             return (.attestationInvalid, carried)

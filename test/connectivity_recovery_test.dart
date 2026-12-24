@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'native_protection_status_fixture.dart';
 
@@ -11,11 +12,15 @@ import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/api_client.dart';
 import 'package:fuzevpn_macos/core/diagnostic_log.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/native_tunnel_errors.dart';
 import 'package:fuzevpn_macos/core/openvpn_bridge.dart';
+import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/core/secure_store.dart';
 import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/window_bridge.dart';
 import 'package:fuzevpn_macos/core/wireguard_bridge.dart';
+
+import 'support/desktop_platforms.dart';
 
 const location = Location(
   id: 'frankfurt-01',
@@ -53,6 +58,21 @@ Future<void> pumpNativeRecovery(WidgetTester tester) async {
 
 // The fingerprint the client keeps of a CSR: never the CSR itself.
 String _sha256(String csrPem) => sha256.convert(utf8.encode(csrPem)).toString();
+
+/// A connectivity hint on a lost tunnel starts its reconnection at once. On
+/// macOS, behind the kill switch, the tunnel may have been turned off outside
+/// the application: the hint starts nothing, and the health monitor confirms
+/// the loss first.
+Future<void> pumpConfirmedLoss(
+  WidgetTester tester,
+  AppController controller,
+) async {
+  if (!PlatformFeatures.systemVpnControls) return;
+  expect(controller.vpnStatus, VpnStatus.connected);
+  for (var second = 0; second < 15; second++) {
+    await tester.pump(const Duration(seconds: 1));
+  }
+}
 
 // Runs a command while fake time passes, so that a regression waiting on a
 // native recovery fails the expectations that follow instead of hanging.
@@ -99,13 +119,17 @@ class _RestingGuard {
   }
 }
 
-void main() {
+void main() => desktopPlatforms(_tests);
+
+void _tests() {
   testWidgets(
     'regroupe les événements réseau et reconnecte WireGuard une fois',
     (tester) async {
       final clock = _Clock();
       final window = _ConnectivityWindow();
-      final wireGuard = _RecoveryWireGuard()..connected = true;
+      final wireGuard = _RecoveryWireGuard()
+        ..connected = true
+        ..protectionActive = true;
       final openVpn = _RecoveryOpenVpn();
       final controller = AppController(
         api: _RecoveryApi(),
@@ -137,6 +161,7 @@ void main() {
       await window.emit(WindowsConnectivityEvent.networkAvailable);
       await tester.pump(const Duration(seconds: 3));
       await tester.pump();
+      await pumpConfirmedLoss(tester, controller);
 
       expect(wireGuard.connectCalls, 1);
       expect(controller.vpnStatus, VpnStatus.connected);
@@ -170,7 +195,11 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
       await tester.pump();
 
-      expect(openVpn.importCalls, 1);
+      // On macOS the extension carries the running tunnel over the sleep.
+      expect(
+        openVpn.importCalls,
+        PlatformFeatures.tunnelFollowsNetwork ? 0 : 1,
+      );
       expect(controller.vpnStatus, VpnStatus.connected);
       expect(controller.activeProtocol, VpnProtocol.openVpn);
       controller.dispose();
@@ -224,6 +253,7 @@ void main() {
     wireGuard.connected = false;
     await window.emit(WindowsConnectivityEvent.networkAvailable);
     await tester.pump(const Duration(seconds: 3));
+    await pumpConfirmedLoss(tester, controller);
     await pumpNativeRecovery(tester);
 
     expect(controller.vpnStatus, VpnStatus.blocked);
@@ -268,8 +298,11 @@ void main() {
     await controller.initialize();
     clock.advance(const Duration(seconds: 11));
 
+    // On macOS, only a tunnel that did not survive the sleep is rebuilt.
+    if (PlatformFeatures.tunnelFollowsNetwork) openVpn.connected = false;
     await window.emit(WindowsConnectivityEvent.systemResumed);
     await tester.pump(const Duration(seconds: 2));
+    await pumpConfirmedLoss(tester, controller);
     await pumpNativeRecovery(tester);
 
     expect(controller.vpnStatus, VpnStatus.blocked);
@@ -287,7 +320,9 @@ void main() {
       ..cacheAvailable = false
       ..protectionActive = true;
     final controller = AppController(
-      api: _RecoveryApi(),
+      // Out of reach: on macOS, a blocked window that reaches the service
+      // connects again by itself.
+      api: _RecoveryApi()..unreachable = true,
       store: _RecoveryStore(protocol: 'openvpn'),
       wireguard: _RecoveryWireGuard(),
       openVpn: openVpn,
@@ -474,7 +509,9 @@ void main() {
       ..protectionActive = true
       ..failDisconnect = true;
     final controller = AppController(
-      api: _RecoveryApi(),
+      // Out of reach: on macOS, a blocked window that reaches the service
+      // connects again by itself.
+      api: _RecoveryApi()..unreachable = true,
       store: _RecoveryStore(protocol: 'wireguard'),
       wireguard: wireGuard,
       openVpn: _RecoveryOpenVpn(),
@@ -653,6 +690,40 @@ void main() {
     expect(controller.requiresExplicitDisconnect, isTrue);
   });
 
+  for (final killSwitch in [true, false]) {
+    test('un profil OpenVPN renouvelé qui ne se connecte pas n’est pas annoncé '
+        'comme un renouvellement échoué (kill switch $killSwitch)', () async {
+      final trace = <String>[];
+      final openVpn = _RecoveryOpenVpn(trace: trace)
+        ..available = true
+        ..importFailureCode = (_) => 'openvpn_no_server_response';
+      final controller = AppController(
+        api: _RecoveryApi(trace: trace),
+        store: _RecoveryStore(protocol: 'openvpn', killSwitch: killSwitch),
+        wireguard: _RecoveryWireGuard(trace: trace),
+        openVpn: openVpn,
+        window: _ConnectivityWindow(),
+      );
+      addTearDown(controller.dispose);
+      await controller.initialize();
+
+      await controller.renewOpenVpnProfile();
+
+      expect(trace, contains('api.openvpn_renew'));
+      expect(openVpn.importCalls, 1);
+      expect(
+        controller.vpnStatus,
+        killSwitch ? VpnStatus.blocked : VpnStatus.error,
+      );
+      expect(
+        controller.errorMessage,
+        killSwitch
+            ? 'La connexion VPN a échoué. Le kill switch bloque toujours le trafic réseau.'
+            : openVpnPlatformErrorMessage('openvpn_no_server_response'),
+      );
+    });
+  }
+
   testWidgets(
     'reporte l’actualisation des adresses API jusqu’à la fin de la connexion',
     (tester) async {
@@ -683,6 +754,11 @@ void main() {
       }
       expect(wireGuard.connectCalls, 1);
       expect(controller.isConnectionBusy, isTrue);
+      // On macOS, each native step that moves the path to the service also
+      // refreshes it: the protection just prepared, then the tunnel.
+      final moves = PlatformFeatures.apiUnderKillSwitch ? 1 : 0;
+      expected += moves;
+      expect(api.bootstrapInvalidations, expected);
 
       // The adapter coming up fires hints while the native connect still
       // holds the privileged worker: a forced resolution would queue there.
@@ -694,7 +770,7 @@ void main() {
       await connecting;
       expect(controller.vpnStatus, VpnStatus.connected);
       expect(controller.isConnectionBusy, isFalse);
-      expect(api.bootstrapInvalidations, ++expected);
+      expect(api.bootstrapInvalidations, expected + 1 + moves);
       controller.dispose();
     },
   );
@@ -1049,6 +1125,226 @@ void main() {
         },
       );
 
+      testWidgets('API injoignable, un certificat qui expire dans les 14 jours '
+          'porte encore la reconnexion automatique, et son renouvellement '
+          'reste dû (${mode(killSwitch)})', (tester) async {
+        final clock = _Clock();
+        final api = _RecoveryApi(clock: clock)
+          ..storedNotAfter = clock.value.add(const Duration(days: 20));
+        final openVpn = _RecoveryOpenVpn();
+        final controller = await connectOpenVpn(
+          clock,
+          api,
+          openVpn,
+          killSwitch: killSwitch,
+        );
+        final guard = _RestingGuard(controller);
+        clock.advance(const Duration(days: 10));
+        api.unreachable = true;
+        openVpn.connected = false;
+        for (var second = 0; second < 20; second++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        await pumpNativeRecovery(tester);
+
+        guard.expectResting(tester);
+        expect(api.countedRenewals, 0);
+        if (!killSwitch) {
+          // This runtime retains nothing to resume from without it: the
+          // attempt that follows the return of the API renews.
+          expect(openVpn.reconnectCalls, 0);
+          expect(controller.vpnStatus, VpnStatus.error);
+          expect(controller.errorMessage, isNotNull);
+          api.unreachable = false;
+          for (var second = 0; second < 400; second++) {
+            await tester.pump(const Duration(seconds: 1));
+          }
+          await pumpNativeRecovery(tester);
+          guard.expectResting(tester);
+          expect(api.countedRenewals, 1);
+          expect(openVpn.importedNotAfter.last, api.renewedNotAfter);
+          expect(controller.vpnStatus, VpnStatus.connected);
+          controller.dispose();
+          return;
+        }
+        expect(openVpn.reconnectCalls, 1);
+        expect(controller.vpnStatus, VpnStatus.connected);
+        expect(controller.errorMessage, isNull);
+        expect(controller.deviceEnrollmentIssue, isNull);
+
+        // The API answers again: the next interruption renews first.
+        api.unreachable = false;
+        openVpn.connected = false;
+        for (var second = 0; second < 20; second++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        await pumpNativeRecovery(tester);
+        guard.expectResting(tester);
+        expect(openVpn.reconnectCalls, 1);
+        expect(api.countedRenewals, 1);
+        expect(openVpn.importedNotAfter.last, api.renewedNotAfter);
+        expect(controller.vpnStatus, VpnStatus.connected);
+        controller.dispose();
+      });
+
+      for (final (name, failure) in <(String, Exception)>[
+        ('sans réponse', const SocketException('Simulated offline')),
+        (
+          'en erreur 503',
+          const ApiException(
+            statusCode: 503,
+            errorCode: 'service_unavailable',
+            observedHttpStatus: 503,
+          ),
+        ),
+      ]) {
+        testWidgets('la liste des appareils lue puis OpenVPN $name, le '
+            'certificat encore valide porte chaque reconnexion automatique '
+            'de macOS (${mode(killSwitch)})', (tester) async {
+          final clock = _Clock();
+          final api = _RecoveryApi(clock: clock)
+            ..storedNotAfter = clock.value.add(const Duration(days: 20));
+          final openVpn = _RecoveryOpenVpn();
+          final controller = await connectOpenVpn(
+            clock,
+            api,
+            openVpn,
+            killSwitch: killSwitch,
+          );
+          final guard = _RestingGuard(controller);
+          Future<void> loseTunnel() async {
+            openVpn.connected = false;
+            for (var second = 0; second < 30; second++) {
+              await tester.pump(const Duration(seconds: 1));
+            }
+            await pumpNativeRecovery(tester);
+            guard.expectResting(tester);
+          }
+
+          clock.advance(const Duration(days: 10));
+          api.openVpnFailure = failure;
+          await loseTunnel();
+
+          // The renewal was asked with its new key, and the key in use stays.
+          expect(api.renewCalls, isPositive);
+          expect(openVpn.pendingCsr, isNotNull);
+          if (!killSwitch) {
+            // This runtime retains nothing to resume from without it.
+            expect(controller.vpnStatus, VpnStatus.error);
+            expect(controller.errorMessage, isNotNull);
+            controller.dispose();
+            return;
+          }
+          if (PlatformFeatures.isWindows) {
+            // Its runtime has given up what it resumes from.
+            expect(openVpn.reconnectCalls, 0);
+            expect(controller.vpnStatus, VpnStatus.blocked);
+            expect(controller.errorMessage, isNotNull);
+            controller.dispose();
+            return;
+          }
+          expect(openVpn.reconnectCalls, 1);
+          expect(controller.vpnStatus, VpnStatus.connected);
+          expect(controller.errorMessage, isNull);
+          expect(controller.deviceEnrollmentIssue, isNull);
+
+          // The whole service is then out of reach.
+          api.unreachable = true;
+          await loseTunnel();
+          expect(openVpn.reconnectCalls, 2);
+          expect(controller.vpnStatus, VpnStatus.connected);
+          expect(api.countedRenewals, 0);
+          expect(openVpn.disconnectCalls, 0);
+          controller.dispose();
+        });
+      }
+
+      testWidgets('un refus de l’abonnement ne fait pas reprendre le '
+          'certificat à renouveler (${mode(killSwitch)})', (tester) async {
+        final clock = _Clock();
+        final api = _RecoveryApi(clock: clock)
+          ..storedNotAfter = clock.value.add(const Duration(days: 20));
+        final openVpn = _RecoveryOpenVpn();
+        final controller = await connectOpenVpn(
+          clock,
+          api,
+          openVpn,
+          killSwitch: killSwitch,
+        );
+        final guard = _RestingGuard(controller);
+        clock.advance(const Duration(days: 10));
+        api.accessDenied = true;
+        openVpn.connected = false;
+        for (var second = 0; second < 20; second++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        await pumpNativeRecovery(tester);
+
+        guard.expectResting(tester);
+        expect(openVpn.reconnectCalls, 0);
+        expect(
+          controller.deviceEnrollmentIssue?.kind,
+          DeviceEnrollmentIssueKind.subscriptionRequired,
+        );
+        expect(controller.vpnStatus, isNot(VpnStatus.connected));
+        controller.dispose();
+      });
+
+      // Only a retained protection keeps a certificate that the server can
+      // refuse while the API is out of reach.
+      if (killSwitch) {
+        testWidgets('un certificat à renouveler que le serveur VPN refuse '
+            'laisse l’essai suivant le renouveler (${mode(killSwitch)})', (
+          tester,
+        ) async {
+          final clock = _Clock();
+          final api = _RecoveryApi(clock: clock)
+            ..storedNotAfter = clock.value.add(const Duration(days: 20));
+          final openVpn = _RecoveryOpenVpn()
+            ..reconnectFailureCode = 'openvpn_client_certificate_rejected';
+          final controller = await connectOpenVpn(
+            clock,
+            api,
+            openVpn,
+            killSwitch: killSwitch,
+          );
+          final guard = _RestingGuard(controller);
+          clock.advance(const Duration(days: 10));
+          api.unreachable = true;
+          openVpn.connected = false;
+          for (var second = 0; second < 60; second++) {
+            await tester.pump(const Duration(seconds: 1));
+          }
+          await pumpNativeRecovery(tester);
+
+          guard.expectResting(tester);
+          // A refused certificate is not tried again.
+          expect(openVpn.reconnectCalls, 1);
+          expect(api.countedRenewals, 0);
+          expect(controller.vpnStatus, VpnStatus.blocked);
+
+          // The API answers again: the next attempt renews, because of the
+          // refusal.
+          api.unreachable = false;
+          for (var second = 0; second < 400; second++) {
+            await tester.pump(const Duration(seconds: 1));
+          }
+          await pumpNativeRecovery(tester);
+
+          guard.expectResting(tester);
+          expect(openVpn.reconnectCalls, 1);
+          expect(api.countedRenewals, 1);
+          expect(
+            openVpnTrace('started').last,
+            contains('code=certificate_invalid stage=certificate_renewal'),
+          );
+          expect(openVpn.importedNotAfter.last, api.renewedNotAfter);
+          expect(controller.vpnStatus, VpnStatus.connected);
+          expect(openVpn.disconnectCalls, 0);
+          controller.dispose();
+        });
+      }
+
       testWidgets('après un 429, aucun renouvellement n’est renvoyé avant '
           'l’instant donné, et le certificat encore valide porte le tunnel '
           '(${mode(killSwitch)})', (tester) async {
@@ -1158,6 +1454,50 @@ void main() {
         },
       );
     }
+
+    testWidgets(
+      'macOS : les essais espacés d’une longue panne s’arrêtent sur un refus '
+      'que seul l’utilisateur peut lever',
+      (tester) async {
+        if (!PlatformFeatures.endlessReconnect) {
+          markTestSkipped('macOS only: on Windows the attempts end');
+          return;
+        }
+        final clock = _Clock();
+        final api = _RecoveryApi(clock: clock)
+          ..storedNotAfter = clock.value.add(const Duration(days: 20));
+        final openVpn = _RecoveryOpenVpn();
+        final controller = await connectOpenVpn(
+          clock,
+          api,
+          openVpn,
+          killSwitch: true,
+        );
+        clock.advance(const Duration(days: 10));
+        api.accessDenied = true;
+        openVpn.connected = false;
+        for (var second = 0; second < 180; second++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(controller.vpnStatus, VpnStatus.blocked);
+        expect(
+          controller.deviceEnrollmentIssue?.kind,
+          DeviceEnrollmentIssueKind.subscriptionRequired,
+        );
+        // The quick attempts asked the server again each time.
+        final asked = api.subscriptionCalls;
+        expect(asked, greaterThanOrEqualTo(5));
+        for (var second = 0; second < 660; second++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(api.subscriptionCalls, asked);
+        expect(
+          controller.deviceEnrollmentIssue?.kind,
+          DeviceEnrollmentIssueKind.subscriptionRequired,
+        );
+        controller.dispose();
+      },
+    );
 
     testWidgets(
       'une réponse perdue est rejouée avec le même CSR après un redémarrage '
@@ -1302,6 +1642,10 @@ class _RecoveryStore extends SecureStore {
   @override
   Future<bool> ipv4Only() async => false;
 
+  // Read on macOS only. An unmocked channel never answers in fake time.
+  @override
+  Future<String?> menuBarIcon() async => null;
+
   _RecoveryStore({
     required this.protocol,
     bool automaticReconnect = true,
@@ -1396,13 +1740,30 @@ class _RecoveryApi extends ApiClient {
   _RecoveryApi({this.trace, this.clock})
     : super(baseUri: Uri.parse('http://localhost/'));
 
+  // No request reaches the server.
+  bool unreachable = false;
+  // The answer of the OpenVPN requests alone.
+  Exception? openVpnFailure;
+  bool accessDenied = false;
+  int subscriptionCalls = 0;
+
+  void _reach() {
+    if (unreachable) throw const SocketException('Simulated offline');
+  }
+
   @override
-  Future<Subscription> subscription(String token) async => const Subscription(
-    status: SubscriptionStatus.active,
-    hasAccess: true,
-    renewsAutomatically: false,
-    cancelAtPeriodEnd: false,
-  );
+  Future<Subscription> subscription(String token) async {
+    subscriptionCalls++;
+    _reach();
+    return Subscription(
+      status: accessDenied
+          ? SubscriptionStatus.expired
+          : SubscriptionStatus.active,
+      hasAccess: !accessDenied,
+      renewsAutomatically: false,
+      cancelAtPeriodEnd: false,
+    );
+  }
 
   final List<String>? trace;
   final _Clock? clock;
@@ -1474,12 +1835,21 @@ class _RecoveryApi extends ApiClient {
   }
 
   @override
-  Future<List<Location>> locations() async => catalogue;
+  Future<List<Location>> locations() async {
+    _reach();
+    return catalogue;
+  }
+
   @override
-  Future<UserProfile> me(String token) async => profile;
+  Future<UserProfile> me(String token) async {
+    _reach();
+    return profile;
+  }
+
   @override
   Future<DeviceList> devices(String token) async {
     trace?.add('api.devices');
+    _reach();
     return DeviceList(
       limit: 2,
       devices: [
@@ -1541,6 +1911,8 @@ class _RecoveryApi extends ApiClient {
   }) async {
     createCalls++;
     trace?.add('api.openvpn_profile');
+    _reach();
+    if (openVpnFailure case final failure?) throw failure;
     if (csrPem == storedCsr && _storedValid) return _activation(deviceId);
     countedCreates++;
     if (storedCsr != null) {
@@ -1565,6 +1937,8 @@ class _RecoveryApi extends ApiClient {
     renewCalls++;
     renewedCsrs.add(csrPem);
     trace?.add('api.openvpn_renew');
+    _reach();
+    if (openVpnFailure case final failure?) throw failure;
     if (failRenew) {
       throw const ApiException(
         statusCode: 503,
@@ -1698,6 +2072,7 @@ class _RecoveryOpenVpn extends OpenVpnBridge
   String activeCsr = 'csr-not-logged';
   String? pendingCsr;
   int _keys = 0;
+  bool _cacheGivenUp = false;
 
   @override
   void configureNetworkProtection({
@@ -1727,7 +2102,7 @@ class _RecoveryOpenVpn extends OpenVpnBridge
 
   @override
   Future<bool> reconnect() async {
-    if (!protectionActive || !cacheAvailable) return false;
+    if (!protectionActive || !cacheAvailable || _cacheGivenUp) return false;
     reconnectCalls++;
     importCalls++;
     trace?.add('openvpn.reconnect');
@@ -1772,6 +2147,9 @@ class _RecoveryOpenVpn extends OpenVpnBridge
   }) async {
     renewCsrCalls++;
     trace?.add('openvpn.renew_csr');
+    // A new pending key: Windows gives up the cache of the active one, macOS
+    // keeps it (see macos_native_contract_test.dart).
+    if (pendingCsr == null && PlatformFeatures.isWindows) _cacheGivenUp = true;
     return pendingCsr ??= 'renew-csr-${++_keys}-not-logged';
   }
 
@@ -1807,6 +2185,7 @@ class _RecoveryOpenVpn extends OpenVpnBridge
       throw PlatformException(code: 'openvpn_connection_timeout');
     }
     connected = true;
+    _cacheGivenUp = false;
     protectionActive = appliedKillSwitch;
     // CONNECTED promotes the pending key whose certificate this is.
     final csr = server?.csrOf(activation);

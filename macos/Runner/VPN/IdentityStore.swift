@@ -12,6 +12,10 @@
 //   openvpn_identity_v1         OVI1 record (openvpn_identity_record.h)
 //   openvpn_pending_identity_v1 OVI1 record of a renewal in progress
 //
+// These items hold the records of the account signed in last. Unlike
+// Windows, the keys of the other accounts that signed in on this Mac are
+// kept, each in "<item>.<account>" (switchAccount).
+//
 // Private keys leave the application only inside the `secret` of a
 // connect-class request to the packet tunnel extension. Nothing here logs.
 
@@ -87,6 +91,12 @@ enum IdentityKeychain {
     }
 }
 
+/// The Keychain operations of a change of account, replaced in the tests.
+struct IdentityItems {
+    var read: (String) -> IdentityKeychain.ReadResult = { IdentityKeychain.read($0) }
+    var write: (String, Data) -> OSStatus = { IdentityKeychain.write($0, $1) }
+    var delete: (String) -> OSStatus = { IdentityKeychain.delete($0) }
+}
 
 // MARK: - WireGuard identity
 
@@ -240,28 +250,136 @@ enum IdentityStore {
         try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
 
+    // MARK: Change of account
+
+    static func keptItem(_ item: String, of account: String) -> String { "\(item).\(account)" }
+
+    /// The account of a record of `item` that can be used, else nil.
+    private static func recordAccount(_ data: Data, in item: String) -> String? {
+        switch item {
+        case wireGuardItem:
+            return decodeWireGuard(data)?.account
+        case amneziaWgIdentityItem:
+            guard let object = jsonObject(data), isVersionOne(object),
+                  let account = object["account"] as? String, FuzeValidation.isAccountID(account),
+                  let privateKey = object["privateKey"] as? String,
+                  WireGuardKeys.publicKey(of: privateKey) != nil else { return nil }
+            return account
+        default:
+            guard let identity = OpenVpnIdentity.decode(data), identity.isValid else { return nil }
+            return identity.account
+        }
+    }
+
+    /// Puts the keys that `account` left on this Mac back in use, and keeps
+    /// those of the account it replaces for its return: each one finds its
+    /// own device again, and never uses a key of the other. A damaged record
+    /// stays in place for its reader to report. A failure loses no key. The
+    /// WireGuard item, which names the account in use, comes last: until
+    /// then the items may be those of both accounts, and the next call does
+    /// what is left, whichever of the two signs in.
+    static func switchAccount(to account: String, items: IdentityItems = IdentityItems()) -> TunnelError? {
+        for item in [amneziaWgIdentityItem, openVpnActiveItem, openVpnPendingItem, wireGuardItem] {
+            if let error = switchItem(item, to: account, items: items) { return error }
+        }
+        return nil
+    }
+
+    /// switchAccount for one item: afterwards it holds the record of
+    /// `account`, none, or a damaged one. Comes before every new key, which
+    /// then never replaces the only copy of another account's.
+    static func switchItem(
+        _ item: String,
+        to account: String,
+        items: IdentityItems = IdentityItems()
+    ) -> TunnelError? {
+        let kept = keptItem(item, of: account)
+        var replaced = false
+        switch items.read(item) {
+        case .failure(let status):
+            return keychainFailure(status)
+        case .missing:
+            break
+        case .found(var data):
+            defer { IdentityKeychain.wipe(&data) }
+            guard let previous = recordAccount(data, in: item) else { return nil }
+            if previous == account {
+                // Never newer than the record in use, and it must not come
+                // back once the account has erased that one.
+                _ = items.delete(kept)
+                return nil
+            }
+            let status = items.write(keptItem(item, of: previous), data)
+            guard status == errSecSuccess else { return keychainFailure(status) }
+            replaced = true
+        }
+        if replaced, item == amneziaWgIdentityItem {
+            let status = items.delete(amneziaWgProfileItem)
+            guard status == errSecSuccess else { return keychainFailure(status) }
+        }
+        var restored = false
+        switch items.read(kept) {
+        case .failure(let status):
+            return keychainFailure(status)
+        case .missing:
+            break
+        case .found(var data):
+            defer { IdentityKeychain.wipe(&data) }
+            if recordAccount(data, in: item) == account {
+                let status = items.write(item, data)
+                guard status == errSecSuccess else { return keychainFailure(status) }
+                restored = true
+            }
+        }
+        if replaced, !restored {
+            let status = items.delete(item)
+            guard status == errSecSuccess else { return keychainFailure(status) }
+        }
+        // A copy left here goes at the next change of account.
+        _ = items.delete(kept)
+        return nil
+    }
+
     // MARK: WireGuard
 
-    /// The stored identity, nil when there is none. A Keychain error or a
-    /// damaged item (bad account, key, or a public key that does not match
-    /// the private key) is `storage_failure`, as on Windows.
-    static func readWireGuard() -> Result<WireGuardIdentity?, TunnelError> {
-        switch IdentityKeychain.read(wireGuardItem) {
+    /// The stored identity, nil when there is none. A Keychain error is
+    /// `storage_failure`. A damaged item (bad account, key, or a public key
+    /// that does not match the private key) is `key_unavailable`: only a new
+    /// identity helps, which the window then offers.
+    static func readWireGuard(items: IdentityItems = IdentityItems()) -> Result<WireGuardIdentity?, TunnelError> {
+        switch items.read(wireGuardItem) {
         case .missing:
             return .success(nil)
         case .failure(let status):
             return .failure(keychainFailure(status))
         case .found(var data):
             defer { IdentityKeychain.wipe(&data) }
-            guard let object = jsonObject(data), isVersionOne(object),
-                  let account = object["account"] as? String, FuzeValidation.isAccountID(account),
-                  let privateKey = object["privateKey"] as? String,
-                  let publicKey = object["publicKey"] as? String,
-                  FuzeValidation.isWireGuardKey(publicKey),
-                  WireGuardKeys.publicKey(of: privateKey) == publicKey else {
-                return .failure(TunnelError.stage("storage_failure", "keychain_item"))
+            guard let identity = decodeWireGuard(data) else {
+                return .failure(TunnelError.stage("key_unavailable", "keychain_item"))
             }
-            return .success(WireGuardIdentity(account: account, privateKey: privateKey, publicKey: publicKey))
+            return .success(identity)
+        }
+    }
+
+    private static func decodeWireGuard(_ data: Data) -> WireGuardIdentity? {
+        guard let object = jsonObject(data), isVersionOne(object),
+              let account = object["account"] as? String, FuzeValidation.isAccountID(account),
+              let privateKey = object["privateKey"] as? String,
+              let publicKey = object["publicKey"] as? String,
+              FuzeValidation.isWireGuardKey(publicKey),
+              WireGuardKeys.publicKey(of: privateKey) == publicKey else { return nil }
+        return WireGuardIdentity(account: account, privateKey: privateKey, publicKey: publicKey)
+    }
+
+    /// The pair of `account` in use, created when there is none.
+    static func wireGuard(for account: String) -> Result<WireGuardIdentity, TunnelError> {
+        switch readWireGuard() {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let identity?) where identity.account == account:
+            return .success(identity)
+        case .success:
+            return createWireGuard(account: account)
         }
     }
 
@@ -303,8 +421,8 @@ enum IdentityStore {
         case found(account: String, privateKey: String?)
     }
 
-    private static func readAmneziaWgRecord() -> AmneziaWgRecord {
-        switch IdentityKeychain.read(amneziaWgIdentityItem) {
+    private static func readAmneziaWgRecord(items: IdentityItems = IdentityItems()) -> AmneziaWgRecord {
+        switch items.read(amneziaWgIdentityItem) {
         case .missing:
             return .missing
         case .failure:
@@ -320,14 +438,17 @@ enum IdentityStore {
     /// AmneziaWgIdentity of wireguard_tunnel.cpp. Returns the private and
     /// public keys for `account`; with `create`, and only while no AmneziaWG
     /// engine runs, replaces a missing identity or another account's
-    /// identity (deleting the saved profile first). nil means
-    /// `key_unavailable`.
+    /// identity, which is kept for its return (deleting the saved profile
+    /// first). nil means `key_unavailable`.
     static func amneziaWgIdentity(
         account: String,
         create: Bool,
-        engineRunning: Bool
+        engineRunning: Bool,
+        items: IdentityItems = IdentityItems()
     ) -> (privateKey: String, publicKey: String)? {
-        let record = readAmneziaWgRecord()
+        if create, !engineRunning,
+           switchItem(amneziaWgIdentityItem, to: account, items: items) != nil { return nil }
+        let record = readAmneziaWgRecord(items: items)
         switch record {
         case .unreadable:
             return nil
@@ -342,12 +463,12 @@ enum IdentityStore {
             break
         }
         guard create, !engineRunning, let keys = WireGuardKeys.generate(),
-              IdentityKeychain.delete(amneziaWgProfileItem) == errSecSuccess,
+              items.delete(amneziaWgProfileItem) == errSecSuccess,
               var data = encode(["v": 1, "account": account, "privateKey": keys.privateKey]) else {
             return nil
         }
         defer { IdentityKeychain.wipe(&data) }
-        guard IdentityKeychain.write(amneziaWgIdentityItem, data) == errSecSuccess else { return nil }
+        guard items.write(amneziaWgIdentityItem, data) == errSecSuccess else { return nil }
         return (keys.privateKey, keys.publicKey)
     }
 

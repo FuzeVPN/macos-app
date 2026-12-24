@@ -18,10 +18,6 @@ import os
 final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
     static let settingsTimeout: TimeInterval = 20
     static let stopTimeout: TimeInterval = 10
-    /// Delays between replays of the restore record; the last one repeats.
-    static let replayRetryDelays: [TimeInterval] = [5, 15, 30, 60, 120, 300]
-    /// Network-change and wake retries start at least this far apart.
-    static let replayMinimumIntervalMs: UInt64 = 5_000
 
     let localTrace: LocalTrace
     let restoreRecord: RestoreRecord
@@ -42,34 +38,51 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
     private(set) var wireGuard: WireGuardController!
     private(set) var openVpn: OpenVpnController!
 
+    /// Held while the phase and the drain that follows it change; taken
+    /// before `stateLock`.
+    private let sessionLock = NSLock()
+
     // Session state, guarded by `stateLock`.
     let stateLock = NSLock()
     private(set) var owner: TunnelOwner = .none
     private(set) var phase: TunnelPhase = .standby
     private(set) var engineRunning = false
     private(set) var peerHealthy: Bool?
+    private(set) var splitRangesUnrouted = false
+    /// Told apart by every change of the owner's phase.
+    private var sessionSerial: UInt64 = 0
     var connectInFlight = false
     var pendingSerial = 0
-    private var lastStandbyPlan: RoutePlan?
+    private var planInForce = PlanInForce()
     private(set) var appliedDns: [String] = []
     /// Interface addresses of the last settings applied without error.
     private(set) var appliedIpv4: [String] = []
     private(set) var appliedIpv6: [String] = []
     private var cachedUtun: Int32 = -1
-    var apiAddresses: (addresses: [String], at: UInt64)?
     /// "wireguard" or "openvpn" while a cancellable request is served.
     var cancellableFamily: String?
     /// stopTunnel began: nothing starts and nothing is written any more.
     var stopping = false
     /// The restore record is replayed until the application takes over.
     var replayPending = false
+    /// The work queue serves a replay, which gives way to a request that
+    /// takes the recovery over (`replayInterrupted`).
+    var replayInFlight = false
+    var replayInterrupted = false
+    /// Requests that take the recovery over, waiting or being served.
+    var pendingTakeovers = 0
+    /// Last request of the application (monotonic ms).
+    var applicationSeenAtMs: UInt64 = 0
     /// startTunnel refused a start without a request: nothing to stop.
     private var startRefused = false
+    /// When the application announced that it restarts the session
+    /// (TunnelMethod.sessionRestarting).
+    var restartAnnouncedAtMs: UInt64?
 
-    // Replay of the restore record, used on the work queue only.
-    private var replayAttempts = 0
-    private var lastReplayAtMs: UInt64 = 0
-    private var replayTimer: DispatchWorkItem?
+    // Recovery without the application, used on the work queue only.
+    private var recoverySchedule = RecoverySchedule()
+    /// The next recovery step; nil when none is due.
+    private var recoveryTimer: DispatchWorkItem?
 
     override init() {
         let directory = ExtensionStorage.directory()
@@ -77,11 +90,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
         restoreRecord = RestoreRecord(directory: directory)
         ledger = SessionLedger(directory: directory)
         super.init()
+        // A lookup or a relayed connection can outlive the provider, which macOS
+        // releases after stopTunnel while the process goes on.
         let resolver = DirectResolver(
-            interfaceIndex: { [unowned self] in self.physicalInterfaceIndex() },
-            interfaceName: { [unowned self] in self.pathObserver.current.interfaceName })
+            interfaceIndex: { [weak self] in self?.physicalInterfaceIndex() ?? 0 },
+            interfaceName: { [weak self] in self?.pathObserver.current.interfaceName },
+            ipv6Only: { [weak self] in self?.pathObserver.isIpv6Only ?? false })
         self.resolver = resolver
-        relay = ApiRelay(physicalInterface: { [unowned self] in self.pathObserver.physicalInterface })
+        relay = ApiRelay(physicalInterface: { [weak self] in self?.pathObserver.physicalInterface })
         domainRoutes = SplitDomainRoutes()
         openVpn = OpenVpnController(host: self)
         wireGuard = WireGuardController(host: self, services: WireGuardServices(
@@ -137,13 +153,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
     func utunFileDescriptor() -> Int32? {
         stateLock.lock()
         let cached = cachedUtun
+        let stopped = stopping
         stateLock.unlock()
+        // The process outlives the session: from now on, a utun may be the
+        // next session's.
+        guard !stopped else { return nil }
         if cached >= 0 && PacketTunnelProvider.interfaceName(of: cached) != nil { return cached }
         let found = fz_find_utun_fd()
         guard found >= 0 else { return nil }
         stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !stopping else { return nil }
         cachedUtun = found
-        stateLock.unlock()
         return found
     }
 
@@ -166,78 +187,62 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
         return PacketTunnelProvider.interfaceName(of: fd)
     }
 
-    func applyNetworkSettings(_ settings: NEPacketTunnelNetworkSettings?, ifCurrent isCurrent: @escaping () -> Bool,
+    /// The completions run on `settingsQueue`: the next settings wait for
+    /// them.
+    func applyNetworkSettings(_ plan: RoutePlan, ifCurrent isCurrent: @escaping () -> Bool,
                               completion: @escaping (Error?) -> Void) {
-        // Now, so that a standby asked from here on is applied after these
-        // settings; and at their turn, after a standby that comes before.
-        forgetStandbyPlan()
-        applySerialized(settings, ifCurrent: { [weak self] in
-            guard isCurrent() else { return false }
-            self?.forgetStandbyPlan()
-            return true
-        }, completion: completion)
-    }
-
-    private func forgetStandbyPlan() {
-        stateLock.lock()
-        lastStandbyPlan = nil
-        stateLock.unlock()
-    }
-
-    /// Applies settings one at a time; completions run on NE's queue.
-    private func applySerialized(_ settings: NEPacketTunnelNetworkSettings?,
-                                 ifCurrent isCurrent: @escaping () -> Bool,
-                                 completion: @escaping (Error?) -> Void) {
         settingsQueue.async { [weak self] in
             guard let self = self, isCurrent() else {
                 completion(NSError(domain: TunnelIPC.errorDomain, code: Int(ECANCELED)))
                 return
             }
-            let done = DispatchSemaphore(value: 0)
-            let servers = settings?.dnsSettings?.servers ?? []
-            let ipv4 = settings?.ipv4Settings?.addresses ?? []
-            let ipv6 = settings?.ipv6Settings?.addresses ?? []
-            self.setTunnelNetworkSettings(settings) { [weak self] error in
+            self.stateLock.lock()
+            let begun = self.planInForce.begin(plan)
+            self.stateLock.unlock()
+            guard let number = begun else {
+                completion(nil)
+                return
+            }
+            let answer = WireGuardWaitSlot<Error?>()
+            self.setTunnelNetworkSettings(RoutePlanner.networkSettings(plan)) { [weak self] error in
                 if error == nil, let self = self {
                     self.stateLock.lock()
-                    self.appliedDns = servers
-                    self.appliedIpv4 = ipv4
-                    self.appliedIpv6 = ipv6
+                    if self.planInForce.accepted(plan, number: number) {
+                        self.appliedDns = plan.dnsServers ?? []
+                        self.appliedIpv4 = plan.ipv4.map { [$0.address] } ?? []
+                        self.appliedIpv6 = plan.ipv6.map { [$0.address] } ?? []
+                    }
                     self.stateLock.unlock()
                 }
-                completion(error)
-                done.signal()
+                answer.fill(error)
             }
-            if done.wait(timeout: .now() + PacketTunnelProvider.settingsTimeout) == .timedOut {
+            guard let result = answer.wait(timeout: PacketTunnelProvider.settingsTimeout) else {
                 TunnelLog.provider.error("provider settings_timeout")
+                completion(NSError(domain: TunnelIPC.errorDomain, code: Int(ETIMEDOUT)))
+                return
             }
+            completion(result ?? nil)
         }
     }
 
     func enterStandby(completion: @escaping (TunnelError?) -> Void) {
         let plan = RoutePlanner.standbyPlan(options.current, learned: [])
         stateLock.lock()
-        let unchanged = lastStandbyPlan == plan
+        let serial = sessionSerial
         stateLock.unlock()
-        if unchanged {
-            markStandby()
-            completion(nil)
-            return
-        }
-        applySerialized(RoutePlanner.networkSettings(plan), ifCurrent: { true }) { [weak self] error in
+        applyNetworkSettings(plan, ifCurrent: { true }) { [weak self] error in
             guard let self = self else {
                 completion(TunnelError("tunnel_failure"))
                 return
             }
             if let error = error {
                 TunnelLog.provider.error("provider standby_settings_failed")
-                completion(PacketTunnelProvider.settingsFailure(error))
+                let failure = PacketTunnelProvider.settingsFailure(error)
+                self.localTrace.record(area: "broker", event: "standby_failed", code: failure.code)
+                completion(failure)
                 return
             }
-            self.stateLock.lock()
-            self.lastStandbyPlan = plan
-            self.stateLock.unlock()
-            self.markStandby()
+            self.markStandby(ifSerial: serial)
             completion(nil)
         }
     }
@@ -247,12 +252,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
         WireGuardFailure.networkProtectionFailure(osError: (error as NSError).code).error()
     }
 
-    private func markStandby() {
-        stateLock.lock()
-        let currentOwner = owner
-        stateLock.unlock()
-        updateSession(owner: currentOwner, phase: .standby, engineRunning: false)
-        updatePeerHealth(nil)
+    /// Leaves alone a session whose phase changed since `serial`: standby
+    /// settings can be answered after their wait ended, during the next
+    /// connection.
+    private func markStandby(ifSerial serial: UInt64) {
+        setSession(owner: nil, phase: .standby, engineRunning: false, ifSerial: serial)
     }
 
     /// Standby re-application from the provider's own handlers; waits.
@@ -279,11 +283,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
     }
 
     func updateSession(owner newOwner: TunnelOwner, phase newPhase: TunnelPhase, engineRunning running: Bool) {
+        setSession(owner: newOwner, phase: newPhase, engineRunning: running, ifSerial: nil)
+    }
+
+    /// nil keeps the owner; `expected` changes nothing once the phase
+    /// changed since that serial.
+    private func setSession(owner newOwner: TunnelOwner?, phase newPhase: TunnelPhase, engineRunning running: Bool,
+                            ifSerial expected: UInt64?) {
+        // One change at a time, so that the drain ends as the last phase
+        // wants it.
+        sessionLock.lock()
         stateLock.lock()
-        owner = newOwner
+        if let expected = expected, expected != sessionSerial {
+            stateLock.unlock()
+            sessionLock.unlock()
+            return
+        }
+        sessionSerial &+= 1
+        if let newOwner = newOwner { owner = newOwner }
         phase = newPhase
         engineRunning = running
-        if !running { peerHealthy = nil }
+        if !running {
+            peerHealthy = nil
+            splitRangesUnrouted = false
+        }
         stateLock.unlock()
         if newPhase == .standby {
             // Drain only in standby: no engine reads the utun.
@@ -291,10 +314,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
         } else {
             drain.stop()
         }
+        sessionLock.unlock()
         if newPhase == .tunnel {
             // The control plane is reachable through the tunnel again.
             relay.deactivate()
-            clearApiAddresses()
         }
     }
 
@@ -304,66 +327,77 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
         stateLock.unlock()
     }
 
+    func updateUnroutedRanges(_ unrouted: Bool) {
+        stateLock.lock()
+        splitRangesUnrouted = unrouted
+        stateLock.unlock()
+    }
+
     func trace(area: String, event: String, code: String?) {
         localTrace.record(area: area, event: event, code: code)
     }
 
-    func engineDidStopUnexpectedly(owner stoppedOwner: TunnelOwner, error: TunnelError) {
+    func engineDidStopUnexpectedly(owner stoppedOwner: TunnelOwner, error: TunnelError,
+                                   ifCurrent isCurrent: @escaping () -> Bool) {
         TunnelLog.provider.error("provider engine_stopped \(error.code, privacy: .public)")
-        stateLock.lock()
-        engineRunning = false
-        peerHealthy = nil
-        stateLock.unlock()
-        let current = options.current
-        if current.killSwitch || current.ipv4Only {
-            // Keep the protection; the application reconnects or disconnects.
-            enterStandby { failure in
-                if failure != nil {
-                    TunnelLog.provider.error("provider standby_after_stop_failed")
-                }
+        // On the work queue: a connection in progress ends first, and what
+        // it leaves is checked where nothing can change it.
+        workQueue.async { [weak self] in
+            guard let self = self, !self.isStopping, isCurrent() else { return }
+            self.stateLock.lock()
+            let ended = self.owner == stoppedOwner && self.phase == .tunnel
+            if ended {
+                self.engineRunning = false
+                self.peerHealthy = nil
             }
-        } else {
-            cancelTunnelWithError(error.nsError)
+            self.stateLock.unlock()
+            if ended { self.settleStoppedEngine(owner: stoppedOwner, error: error) }
         }
+    }
+
+    /// The engine of the tunnel is gone (work queue only). Without the kill
+    /// switch the session ends, also with IPv4 only: its standby would block
+    /// IPv6 alone, under a VPN that macOS shows connected.
+    private func settleStoppedEngine(owner stoppedOwner: TunnelOwner, error: TunnelError) {
+        guard options.current.killSwitch else {
+            cancelTunnelWithError(error.nsError)
+            return
+        }
+        // Before the standby settings, which the system may refuse: the
+        // session no longer claims a tunnel, a prepare arms the standby and
+        // the API relay can start.
+        updateSession(owner: stoppedOwner, phase: .standby, engineRunning: false)
+        if enterStandbyAndWait() != nil {
+            TunnelLog.provider.error("provider standby_after_stop_failed")
+        }
+        // Nothing else leaves this standby while the application is closed.
+        // A request of the application that waits already does.
+        stateLock.lock()
+        let takenOver = pendingTakeovers > 0
+        if !takenOver { replayPending = true }
+        stateLock.unlock()
+        guard !takenOver else { return }
+        scheduleRecovery(afterMs: recoverySchedule.delayAfterEngineStop(nowMs: MonotonicClock.nowMs()))
     }
 
     func physicalInterfaceIndex() -> UInt32 {
         pathObserver.current.interfaceIndex
     }
 
+    func isPhysicalNetworkAvailable() -> Bool {
+        pathObserver.current.satisfied
+    }
+
     // MARK: Lifecycle
 
     override func startTunnel(options startOptions: [String: NSObject]?,
                               completionHandler: @escaping (Error?) -> Void) {
-        // Nothing of an earlier stop carries over (NE normally creates a
-        // provider per session; this does not depend on it).
         reopenAfterStop()
+        dropAbandonedRecord()
         let (persistedOwner, persistedProtection) = persistedConfiguration()
+        // Decided before anything runs, so that a refused start starts
+        // nothing and applies no network settings.
         let decision: OnDemandStart
-        if startOptions?[TunnelIPC.startOptionKey] == nil {
-            // Without the application (on demand, System Settings, the VPN
-            // menu, scutil): decided before anything runs, so that a refused
-            // start leaves no trace and applies no network settings.
-            decision = RestorePolicy.onDemandStart(
-                previous: ledger.load(), boot: BootSession.current(), released: persistedRelease(),
-                killSwitch: persistedProtection.killSwitch, hasRecord: restoreRecord.exists)
-            if case .refuse(let code) = decision {
-                refuseStart(code, completion: completionHandler)
-                return
-            }
-        } else {
-            decision = .standby
-        }
-        FuzeEngine.installLogger()
-        localTrace.stage("broker_ready")
-        pathObserver.start { [weak self] previous, current in
-            guard let self = self else { return }
-            for controller in self.controllers { controller.defaultPathDidChange() }
-            self.clearApiAddresses()
-            if current.satisfied && (!previous.satisfied || current.interfaceIndex != previous.interfaceIndex) {
-                self.retryReplaySoon()
-            }
-        }
         var request: TunnelRequest?
         if let raw = startOptions?[TunnelIPC.startOptionKey] {
             guard let text = raw as? String, let data = text.data(using: .utf8),
@@ -372,9 +406,39 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
                 completionHandler(TunnelError("invalid_request", details: ["stage": .string("start_options")]).nsError)
                 return
             }
-            request = decoded
+            if RestorePolicy.isAbandoned(
+                decoded, epoch: savedConfiguration?[TunnelIPC.configurationEpochKey] as? String,
+                released: persistedRelease()) {
+                refuseStart(RestorePolicy.startRequiresApp, completion: completionHandler)
+                return
+            }
+            if (startOptions?[TunnelIPC.startResumeKey] as? NSNumber)?.boolValue == true,
+               RestorePolicy.refusesResume(
+                   previous: ledger.load(), boot: BootSession.current(), released: persistedRelease()) {
+                refuseStart(RestorePolicy.stoppedOutsideApp, completion: completionHandler)
+                return
+            }
+            decision = .standby
+            request = strengthened(decoded, by: persistedProtection)
+        } else {
+            // Without the application (on demand, System Settings, the VPN
+            // menu, scutil).
+            decision = RestorePolicy.onDemandStart(
+                previous: ledger.load(), boot: BootSession.current(), released: persistedRelease(),
+                killSwitch: persistedProtection.killSwitch, hasRecord: restoreRecord.exists)
+            if case .refuse(let code) = decision {
+                refuseStart(code, completion: completionHandler)
+                return
+            }
         }
-        workQueue.async { [weak self] in
+        FuzeEngine.installLogger()
+        localTrace.stage("broker_ready")
+        pathObserver.start { [weak self] current in
+            guard let self = self else { return }
+            for controller in self.controllers { controller.defaultPathDidChange() }
+            if current.satisfied { self.recoverAfterNetworkChange() }
+        }
+        workQueue.async { [weak self, request] in
             guard let self = self else {
                 completionHandler(TunnelError("tunnel_failure").nsError)
                 return
@@ -388,39 +452,84 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
         }
     }
 
-    /// A new start: not stopping, nothing sealed or cancelled.
+    /// A new start: not stopping, nothing sealed or cancelled. NE normally
+    /// creates a provider per session. Should it ever reuse one, what the
+    /// last session left must not pass for the protection of this one; the
+    /// engines were stopped with it, and nothing else is reset.
     private func reopenAfterStop() {
         stateLock.lock()
         stopping = false
         replayPending = false
         startRefused = false
+        restartAnnouncedAtMs = nil
+        planInForce.forget()
+        owner = .none
+        phase = .standby
+        engineRunning = false
+        peerHealthy = nil
+        sessionSerial &+= 1
         stateLock.unlock()
+        drain.reopen()
         cancellation.reopen()
         restoreRecord.reopen()
         ledger.reopen()
     }
 
-    /// A start without a request that the restore policy refuses: no
-    /// network settings are applied, so nothing is blocked. After a release
-    /// the record goes, and the release outlives a restart.
+    /// A restore record that the application gave up while no session ran to
+    /// be told (RestorePolicy.isCurrent). An unreadable configuration says
+    /// nothing about it.
+    private func dropAbandonedRecord() {
+        guard let saved = savedConfiguration, let record = restoreRecord.load(),
+              !RestorePolicy.isCurrent(record, epoch: saved[TunnelIPC.configurationEpochKey] as? String) else {
+            return
+        }
+        TunnelLog.provider.info("provider restore_record_abandoned")
+        restoreRecord.delete()
+    }
+
+    /// A start without the user that the restore policy refuses: the
+    /// extension applies no network settings. With includeAllNetworks, macOS
+    /// may drop traffic all the same while the on-demand rule is on, which
+    /// only the application or the removal of the configuration ends.
     private func refuseStart(_ code: String, completion: @escaping (Error?) -> Void) {
         if code == RestorePolicy.stoppedOutsideApp {
-            restoreRecord.delete()
-            ledger.markReleased()
+            ledger.confirmRelease(marked: persistedRelease(), deleting: restoreRecord)
         }
         stateLock.lock()
         startRefused = true
         stateLock.unlock()
         TunnelLog.provider.info("provider on_demand_refused \(code, privacy: .public)")
+        localTrace.record(area: "broker", event: "start_refused", code: code, once: true)
         completion(TunnelError(code).nsError)
+    }
+
+    /// The start request with every protection of the configuration `saved`
+    /// that it leaves out. Any process may start the session, and what macOS
+    /// does with its start options is not known; the application always
+    /// saves the configuration first, so its own requests change nothing
+    /// here. A difference is not refused: it could also be a save that this
+    /// process does not see yet, and the connection that follows carries its
+    /// own options. After a release, nothing is owed.
+    private func strengthened(_ request: TunnelRequest, by saved: SessionProtection) -> TunnelRequest {
+        guard !persistedRelease(), var arguments = request.args?.objectValue,
+              let asked = SessionProtection.decode(ArgumentMap(arguments)) else { return request }
+        let protection = asked.atLeast(saved)
+        guard protection != asked else { return request }
+        TunnelLog.provider.error("provider start_options_mismatch")
+        arguments.merge(protection.arguments) { _, stronger in stronger }
+        var result = request
+        result.args = .object(arguments)
+        return result
     }
 
     /// First request of the session (a prepare-class request).
     private func startWithRequest(_ request: TunnelRequest, completion: @escaping (Error?) -> Void) {
+        noteApplicationRequest()
         processSerial(request) { reply in
             if reply.ok {
                 self.ledger.markRunning()
                 completion(nil)
+                self.followStandby()
             } else {
                 completion((reply.error ?? TunnelError("tunnel_failure")).nsError)
             }
@@ -433,7 +542,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
                                protection persistedProtection: SessionProtection,
                                completion: @escaping (Error?) -> Void) {
         options.current = persistedProtection
-        setOwner(persistedOwner)
+        // The owner of the connection to restore: the saved one may be that
+        // of a later attempt that never connected.
+        let restoredOwner = decision == .replay
+            ? restoreRecord.load().flatMap { RestorePolicy.owner(ofRecord: $0.method) } : nil
+        setOwner(restoredOwner ?? persistedOwner)
         if let error = enterStandbyAndWait() {
             completion(error.nsError)
             return
@@ -448,82 +561,150 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
             stateLock.unlock()
         }
         completion(nil)
-        guard decision == .replay else { return }
-        workQueue.async { [weak self] in
-            self?.replayRestoreRecord()
-        }
+        if decision == .replay { scheduleRecovery(afterMs: 0) }
     }
 
-    /// Replays the restore record (work queue only). A failure is tried
-    /// again after 5 s, 15 s, 30 s, 1 min, 2 min, then every 5 min, and at
-    /// once on a network change or a wake, until a replay succeeds, the
-    /// record is gone, the session stops or the application takes over.
-    private func replayRestoreRecord() {
-        replayTimer?.cancel()
-        replayTimer = nil
+    // MARK: Recovery without the application (work queue only)
+
+    /// A session in standby that must not stay so: nobody disconnected it.
+    private var holdsStandby: Bool {
+        guard !ledger.isReleased else { return false }
         stateLock.lock()
-        let pending = replayPending && !stopping
-        stateLock.unlock()
-        guard pending, let record = restoreRecord.load() else {
+        defer { stateLock.unlock() }
+        return !stopping && phase == .standby && owner != .none
+    }
+
+    private func scheduleRecovery(afterMs delay: UInt64) {
+        recoveryTimer?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.recover()
+        }
+        recoveryTimer = item
+        workQueue.asyncAfter(deadline: .now() + .milliseconds(Int(delay)), execute: item)
+    }
+
+    /// One recovery step: standby settings the system refused are applied
+    /// again, then the restore record is replayed unless the application
+    /// drives the recovery. A failure is tried again after 5 s, 15 s, 30 s,
+    /// 1 min, 2 min, then every 5 min, and at once on a network change or a
+    /// wake (RecoverySchedule), until a replay succeeds, the record is gone,
+    /// the session stops or the application takes over. Without the kill
+    /// switch, the session ends once the application is gone.
+    private func recover() {
+        recoveryTimer?.cancel()
+        recoveryTimer = nil
+        guard holdsStandby else {
             endReplay()
             return
         }
-        lastReplayAtMs = MonotonicClock.nowMs()
-        processSerial(record) { reply in
-            if reply.ok {
-                self.endReplay()
-                return
-            }
-            TunnelLog.provider.error("provider restore_failed \(reply.error?.code ?? "unknown", privacy: .public)")
-            self.stateLock.lock()
-            let retry = self.replayPending && !self.stopping
-            self.stateLock.unlock()
-            guard retry else {
-                self.endReplay()
-                return
-            }
-            let delays = PacketTunnelProvider.replayRetryDelays
-            let delay = delays[min(self.replayAttempts, delays.count - 1)]
-            self.replayAttempts += 1
-            let item = DispatchWorkItem { [weak self] in
-                self?.replayRestoreRecord()
-            }
-            self.replayTimer = item
-            self.workQueue.asyncAfter(deadline: .now() + delay, execute: item)
+        let now = MonotonicClock.nowMs()
+        let killSwitch = options.current.killSwitch
+        if killSwitch && enterStandbyAndWait() != nil {
+            recoverySchedule.attemptStarted(nowMs: now)
+            scheduleRecovery(afterMs: recoverySchedule.delayAfterFailure())
+            return
         }
+        let hasRecord = restoreRecord.exists
+        stateLock.lock()
+        let step = RestorePolicy.recoveryStep(
+            killSwitch: killSwitch, hasRecord: hasRecord, replayPending: replayPending,
+            requestWaiting: pendingTakeovers > 0, applicationSilentForMs: now &- min(now, applicationSeenAtMs))
+        if step == .replay {
+            replayPending = true
+            replayInFlight = true
+            replayInterrupted = false
+        }
+        stateLock.unlock()
+        switch step {
+        case .wait: endReplay()
+        case .leaveToApplication(let delay): scheduleRecovery(afterMs: delay)
+        case .replay: replayRestoreRecord()
+        case .endSession:
+            TunnelLog.provider.info("provider idle_session_ended")
+            // With an error: an end without one is a stop of the user.
+            cancelTunnelWithError(TunnelError("tunnel_failure").nsError)
+        }
+    }
+
+    /// Replays the restore record, with the protection the session holds.
+    private func replayRestoreRecord() {
+        guard let record = restoreRecord.load() else {
+            endReplay()
+            return
+        }
+        recoverySchedule.attemptStarted(nowMs: MonotonicClock.nowMs())
+        localTrace.record(area: "broker", event: "restore_started")
+        var failure: TunnelError?
+        processSerial(RestorePolicy.replay(of: record, protection: options.current.arguments),
+                      acceptedBefore: true) { reply in
+            failure = reply.ok ? nil : (reply.error ?? TunnelError("tunnel_failure"))
+        }
+        guard let error = failure else {
+            endReplay()
+            return
+        }
+        TunnelLog.provider.error("provider restore_failed \(error.code, privacy: .public)")
+        stateLock.lock()
+        replayInFlight = false
+        let retry = replayPending && !stopping
+        stateLock.unlock()
+        // Otherwise the request that took over follows on this queue.
+        if retry { scheduleRecovery(afterMs: recoverySchedule.delayAfterFailure()) }
     }
 
     private func endReplay() {
         stateLock.lock()
         replayPending = false
+        replayInFlight = false
         stateLock.unlock()
-        replayAttempts = 0
     }
 
-    /// A newly satisfied path, another interface or a wake: a pending replay
-    /// is tried again now, at most every 5 s.
-    private func retryReplaySoon() {
+    /// A newly satisfied path, another interface or address, or a wake: a
+    /// recovery that is due is tried now, at most every 5 s. Without the kill switch there
+    /// is none, only the wait for the application.
+    private func recoverAfterNetworkChange() {
         workQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.stateLock.lock()
-            let pending = self.replayPending && !self.stopping
-            self.stateLock.unlock()
-            guard pending,
-                  MonotonicClock.nowMs() &- self.lastReplayAtMs >= PacketTunnelProvider.replayMinimumIntervalMs else {
-                return
-            }
-            self.replayRestoreRecord()
+            guard let self = self, self.recoveryTimer != nil, self.options.current.killSwitch else { return }
+            let delay = self.recoverySchedule.delayAfterNetworkChange(nowMs: MonotonicClock.nowMs())
+            self.scheduleRecovery(afterMs: delay)
         }
+    }
+
+    /// After a request that took the recovery over: a session it leaves in
+    /// standby is looked at again, in case the application is gone by then.
+    func followStandby() {
+        recoveryTimer?.cancel()
+        recoveryTimer = nil
+        guard holdsStandby else { return }
+        let current = options.current
+        let standby = RoutePlanner.standbyPlan(current, learned: [])
+        stateLock.lock()
+        let applied = planInForce.plan == standby
+        stateLock.unlock()
+        scheduleRecovery(
+            afterMs: applied || !current.killSwitch
+                ? RecoverySchedule.applicationSilenceMs : recoverySchedule.delayAfterFailure())
+    }
+
+    func noteApplicationRequest() {
+        let now = MonotonicClock.nowMs()
+        stateLock.lock()
+        applicationSeenAtMs = now
+        stateLock.unlock()
+    }
+
+    /// providerConfiguration as the application saved it last. Read when
+    /// needed: NE updates protocolConfiguration when the application saves.
+    private var savedConfiguration: [String: Any]? {
+        (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
     }
 
     /// Owner and protection saved by the application in providerConfiguration:
-    /// {"owner", "protection": {flags}, "split": {"mode", "routes", "domains",
-    /// "lan"} when a split policy is active}.
-    func persistedConfiguration() -> (TunnelOwner, SessionProtection) {
-        guard let tunnelProtocol = protocolConfiguration as? NETunnelProviderProtocol,
-              let configuration = tunnelProtocol.providerConfiguration else {
-            return (.none, .failClosed)
-        }
+    /// {"owner", "protection"}, the latter with the flags and the splitTunnel
+    /// keys of a prepare. An unreadable split policy leaves the LAN exception
+    /// at most.
+    private func persistedConfiguration() -> (TunnelOwner, SessionProtection) {
+        guard let configuration = savedConfiguration else { return (.none, .failClosed) }
         let persistedOwner = (configuration[TunnelIPC.configurationOwnerKey] as? String)
             .flatMap { TunnelOwner(rawValue: $0) } ?? TunnelOwner.none
         var value: JSONValue?
@@ -549,41 +730,31 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
             protection.split = SplitTunnelPolicy.decode(mode: "exclude", ranges: [], domains: [], allowLan: true)
                 ?? SplitTunnelPolicy()
         }
-        // The split policy is saved beside the flags; an unreadable one keeps
-        // the LAN-only policy above (never a wider exception).
-        if let split = configuration["split"] as? [String: Any],
-           let mode = split["mode"] as? String,
-           let policy = SplitTunnelPolicy.decode(
-               mode: mode,
-               ranges: split["routes"] as? [String] ?? [],
-               domains: split["domains"] as? [String] ?? [],
-               allowLan: split["lan"] as? Bool ?? false) {
-            protection.split = policy
-        }
         return (persistedOwner, protection)
     }
 
     /// The application's release marker in providerConfiguration (saved by
-    /// its explicit Disconnect or uninstall with on-demand off; the next
-    /// prepare or connect drops it). Read when needed: NE updates
-    /// protocolConfiguration when the application saves.
+    /// its explicit Disconnect, its uninstall or a first start that failed,
+    /// with on-demand off; the next prepare or connect drops it).
     func persistedRelease() -> Bool {
-        guard let tunnelProtocol = protocolConfiguration as? NETunnelProviderProtocol else { return false }
-        return tunnelProtocol.providerConfiguration?[TunnelIPC.configurationReleasedKey] as? Bool ?? false
+        savedConfiguration?[TunnelIPC.configurationReleasedKey] as? Bool ?? false
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         stateLock.lock()
         let refused = startRefused
+        let announcedAt = restartAnnouncedAtMs
         stopping = true
         replayPending = false
+        cachedUtun = -1
         stateLock.unlock()
         guard !refused else {
             completionHandler()
             return
         }
         localTrace.stage("shutdown_pending")
-        let kind = StopKind(reason)
+        let restart = RestorePolicy.isRestart(announcedMsAgo: announcedAt.map { MonotonicClock.nowMs() &- $0 })
+        let kind = RestorePolicy.stopKind(reason, restart: restart)
         let released = RestorePolicy.releasesAtStop(kind) || persistedRelease()
         // Sealed first: a connect or a start that ends after this point
         // writes neither the record nor a running session.
@@ -591,10 +762,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
         ledger.seal(kind, released: released)
         // Also cancels a connect that has not armed its token yet.
         cancellation.shutdown()
-        // A restart also stops with a user reason (a session one on a
-        // domain-joined Mac): the record stays, and the next start without
-        // the application decides (RestorePolicy). A release deletes it now.
-        if released { restoreRecord.delete() }
+        // A Mac that restarts also stops with a user reason (a session one
+        // when it is domain-joined): the record stays, and the next start
+        // without the application decides (RestorePolicy). A release deletes
+        // it now, and a stop that no restart followed deletes it later, even
+        // if nothing starts the session again.
+        if released {
+            restoreRecord.delete()
+        } else if kind == .user {
+            let delay = DispatchTimeInterval.milliseconds(Int(RestorePolicy.restartDurationMs))
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + delay
+            ) { [ledger = self.ledger, restoreRecord = self.restoreRecord] in
+                ledger.confirmRelease(marked: false, deleting: restoreRecord)
+            }
+        }
         TunnelLog.provider.info("provider stop_reason \(reason.rawValue, privacy: .public)")
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             let group = DispatchGroup()
@@ -606,9 +788,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
                 localTrace.stage("shutdown_unconfirmed")
             }
             FuzeEngine.stopAll()
-            drain.stop()
+            drain.close()
             relay.deactivate(release: true)
             domainRoutes.clear()
+            domainRoutes.forget()
             pathObserver.stop()
             // Nothing written since the seal; a release keeps no record.
             if released { restoreRecord.delete() }
@@ -629,9 +812,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
     }
 
     override func wake() {
-        clearApiAddresses()
         for controller in controllers { controller.systemDidWake() }
-        retryReplaySoon()
+        recoverAfterNetworkChange()
     }
 
     // MARK: App messages
@@ -640,13 +822,5 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
         receiveAppMessage(messageData) { reply in
             completionHandler?(reply.encoded())
         }
-    }
-
-    // MARK: API addresses
-
-    func clearApiAddresses() {
-        stateLock.lock()
-        apiAddresses = nil
-        stateLock.unlock()
     }
 }

@@ -195,6 +195,21 @@ void main() {
     expect(fixture.store.account, 'b');
   });
   test(
+    'a session that ends before its account is known leaves no event',
+    () async {
+      final fixture = _Fixture();
+      addTearDown(fixture.dispose);
+      Object? events() =>
+          fixture.controller.prepareManualReport()!.json['events'];
+      fixture.controller.recordEvent(
+        DiagnosticEvent(stage: 'guard_verify', event: 'end'),
+      );
+      expect(events(), isNotNull);
+      await fixture.controller.suspendSession();
+      expect(events(), isNull);
+    },
+  );
+  test(
     'success arriving after logout cannot add a receipt or restart delivery',
     () async {
       final fixture = _Fixture();

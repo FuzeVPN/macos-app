@@ -14,6 +14,7 @@ import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/api_client.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/openvpn_bridge.dart';
+import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/core/secure_store.dart';
 import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/window_bridge.dart';
@@ -23,6 +24,7 @@ import 'package:fuzevpn_macos/main.dart';
 
 import 'device_enrollment_error_test.dart' as enrollment;
 import 'support/controller_source.dart';
+import 'support/desktop_platforms.dart';
 
 const _location = Location(
   id: 'frankfurt-01',
@@ -294,6 +296,10 @@ class _CancelApi extends ApiClient {
 }
 
 class _CancelStore extends SecureStore {
+  // Read on macOS only. An unmocked channel never answers in fake time.
+  @override
+  Future<String?> menuBarIcon() async => null;
+
   String? removedDeviceAccountValue;
   @override
   Future<String?> removedDeviceAccount() async => removedDeviceAccountValue;
@@ -561,10 +567,19 @@ class _CancelWireGuard extends WireGuardBridge with _NativeState {
   @override
   Future<bool> isAmneziaWgAvailable() async => false;
 
-  // No connect interruption here (an older service or a portable
-  // copy): the caller waits for the call in flight, as before.
+  // Without [interruptible], no connect interruption (an older service or a
+  // portable copy): the caller waits for the call in flight, as before.
+  bool interruptible = false;
+  bool _interrupted = false;
+
   @override
-  Future<bool> cancelConnect() async => false;
+  Future<bool> cancelConnect() async {
+    if (!interruptible) return false;
+    log.add('wg.cancel');
+    _interrupted = connectGate.holding;
+    connectGate.open();
+    return true;
+  }
 
   _CancelWireGuard(this.log);
 
@@ -607,6 +622,10 @@ class _CancelWireGuard extends WireGuardBridge with _NativeState {
     connectCalls++;
     log.add('wg.connect');
     await connectGate.pass();
+    if (_interrupted) {
+      _interrupted = false;
+      throw PlatformException(code: 'connection_cancelled');
+    }
     if (failConnect) {
       connected = false;
       throw PlatformException(code: 'wireguard_start_failed');
@@ -761,7 +780,17 @@ Future<void> _settle(WidgetTester tester, AppController controller) async {
 String _label(bool killSwitch) =>
     killSwitch ? 'kill switch actif' : 'kill switch inactif';
 
-void main() {
+void main() => desktopPlatforms(_tests);
+
+/// The macOS runner never reports a missing runtime: the network extension
+/// is started by the system.
+bool _alwaysHasRuntime() {
+  if (!PlatformFeatures.isMacOS) return false;
+  markTestSkipped('Windows only: no privileged runtime process');
+  return true;
+}
+
+void _tests() {
   testWidgets('AUDIT-R1 changing protocol supersedes a pending retry', (
     tester,
   ) async {
@@ -1033,12 +1062,12 @@ void main() {
 
       final stopping = h.controller.disconnectVpn();
       expect(h.controller.vpnStatus, VpnStatus.disconnecting);
-      // The pause in flight (Retry-After: 10 s) is the only wait left.
-      await tester.pump(const Duration(seconds: 9));
-      expect(h.controller.isConnectionBusy, isTrue);
-      await tester.pump(const Duration(seconds: 1));
+      // The pause in flight (Retry-After: 10 s) ends with the cancellation.
+      await tester.pump();
+      expect(h.controller.vpnStatus, VpnStatus.disconnected);
       await stopping;
       await connecting;
+      await tester.pump(const Duration(seconds: 30));
 
       expect(h.api.createCalls, 1);
       expect(h.since(mark), ['wg.disconnect', 'ovpn.disconnect']);
@@ -1138,9 +1167,13 @@ void main() {
       expect(h.wireGuard.reconnectCalls, 1);
       expect(h.controller.isConnectionBusy, isFalse);
 
-      if (killSwitch) {
-        // Between attempts the retained kill switch offers Disconnect.
-        expect(h.controller.vpnStatus, VpnStatus.blocked);
+      if (killSwitch || PlatformFeatures.endlessReconnect) {
+        // Between attempts the retained kill switch offers Disconnect. So do,
+        // on macOS, the attempts themselves, which have no end.
+        expect(
+          h.controller.vpnStatus,
+          killSwitch ? VpnStatus.blocked : VpnStatus.error,
+        );
         expect(h.controller.canCancelConnection, isFalse);
         expect(h.controller.canDisconnectVpn, isTrue);
         await h.controller.disconnectVpn();
@@ -1319,6 +1352,7 @@ void main() {
         await again;
         expect(h.controller.vpnStatus, VpnStatus.blocked);
         expect(h.controller.errorMessage, _stillBlockedMessage);
+        expect(h.controller.canRetryWhileBlocked, isFalse);
         expect(h.wireGuard.protectionActive, isTrue);
 
         h.wireGuard.failDisconnect = false;
@@ -1354,6 +1388,7 @@ void main() {
       expect(h.statuses.skip(from), isNot(contains(VpnStatus.disconnected)));
       expect(h.controller.vpnStatus, VpnStatus.blocked);
       expect(h.controller.errorMessage, _stillBlockedMessage);
+      expect(h.controller.canRetryWhileBlocked, isFalse);
       expect(h.controller.requiresExplicitDisconnect, isTrue);
       h.guard.expectResting(tester);
 
@@ -1544,7 +1579,10 @@ void main() {
       await h.controller.retryRuntimeVerification();
       final joined = h.controller.quickConnect();
       await tester.pump();
-      expect(h.wireGuard.statusReads + h.openVpn.statusReads, reads);
+      // On macOS, the monitor's tick asks once whether the running command
+      // waits for the user's answer to a system request.
+      final asked = PlatformFeatures.systemVpnControls ? 1 : 0;
+      expect(h.wireGuard.statusReads + h.openVpn.statusReads, reads + asked);
       expect(h.controller.vpnStatus, VpnStatus.disconnecting);
 
       h.wireGuard.statusUnavailable = false;
@@ -1589,10 +1627,16 @@ void main() {
         await tester.pump(const Duration(seconds: 200));
         await _settle(tester, h.controller);
       }
-      expect(h.wireGuard.reconnectCalls, 9);
+      // On macOS the attempts go on, one every five minutes: two fall in
+      // these ten minutes, and no event adds one.
+      final slow = PlatformFeatures.endlessReconnect ? 2 : 0;
+      expect(h.wireGuard.reconnectCalls, 9 + slow);
       expect(h.controller.isConnectionBusy, isFalse);
-      // The retained state still offers its stop.
-      expect(h.controller.canDisconnectVpn, killSwitch);
+      // The retained state still offers its stop, as the slow attempts do.
+      expect(
+        h.controller.canDisconnectVpn,
+        killSwitch || PlatformFeatures.endlessReconnect,
+      );
       expect(h.wireGuard.protectionActive, killSwitch);
       h.guard.expectResting(tester);
 
@@ -1600,17 +1644,17 @@ void main() {
       await h.window.emit(WindowsConnectivityEvent.systemResumed);
       await tester.pump(const Duration(seconds: 2));
       await _settle(tester, h.controller);
-      expect(h.wireGuard.reconnectCalls, 10);
+      expect(h.wireGuard.reconnectCalls, 10 + slow);
       for (var restart = 1; restart <= 5; restart++) {
         await h.window.emit(WindowsConnectivityEvent.networkAvailable);
         await tester.pump(const Duration(seconds: 3));
         await _settle(tester, h.controller);
-        expect(h.wireGuard.reconnectCalls, 10 + restart);
+        expect(h.wireGuard.reconnectCalls, 10 + slow + restart);
       }
       await h.window.emit(WindowsConnectivityEvent.networkAvailable);
       await tester.pump(const Duration(seconds: 3));
       await _settle(tester, h.controller);
-      expect(h.wireGuard.reconnectCalls, 15);
+      expect(h.wireGuard.reconnectCalls, 15 + slow);
 
       // So does a successful connection. A tunnel the runtime reports up is
       // then left alone by every later event: a hint never rebuilds a
@@ -1630,12 +1674,22 @@ void main() {
       }
       // A tunnel the runtime reports down is still reconnected by each
       // event, well beyond five of them: the success opened a new episode.
+      // Behind the macOS kill switch, the health monitor confirms the loss
+      // first: the tunnel may have been turned off outside the application.
+      final confirmed = PlatformFeatures.systemVpnControls && killSwitch;
       for (var event = 1; event <= 7; event++) {
         h.clock.advance(const Duration(seconds: 13));
         h.wireGuard.connected = false;
         await h.window.emit(WindowsConnectivityEvent.networkAvailable);
         await tester.pump(const Duration(seconds: 3));
         await _settle(tester, h.controller);
+        if (confirmed) {
+          expect(h.wireGuard.reconnectCalls, connectedAfter + event - 1);
+          for (var second = 0; second < 15; second++) {
+            await tester.pump(const Duration(seconds: 1));
+          }
+          await _settle(tester, h.controller);
+        }
         expect(h.wireGuard.reconnectCalls, connectedAfter + event);
         expect(h.controller.vpnStatus, VpnStatus.connected);
       }
@@ -1645,26 +1699,28 @@ void main() {
 
     testWidgets('T17 ce qui arrête déjà le VPN ne s’annule pas, un '
         'changement de serveur si ($mode)', (tester) async {
-      // The update cleanup is itself a stop.
-      final updating = _Harness(killSwitch: killSwitch)
-        ..attachTunnel(VpnProtocol.wireGuard, killSwitch: killSwitch);
-      await updating.start();
-      updating.wireGuard.disconnectGate.arm();
-      final installing = updating.controller.installPreparedUpdate();
-      await updating.wireGuard.disconnectGate.reached;
-      expect(updating.controller.isInstallingUpdate, isTrue);
-      expect(updating.controller.isConnectionCommandRunning, isTrue);
-      expect(updating.controller.canCancelConnection, isFalse);
-      expect(updating.controller.canDisconnectVpn, isFalse);
-      await updating.controller.disconnectVpn();
-      expect(updating.controller.isStoppingVpn, isFalse);
-      expect(updating.wireGuard.disconnectCalls, 1);
-      updating.wireGuard.disconnectGate.open();
-      await installing;
-      updating.expectReleased();
-      updating.controller.dispose();
+      // The update cleanup is itself a stop. macOS has no in-app update.
+      if (PlatformFeatures.inAppUpdates) {
+        final updating = _Harness(killSwitch: killSwitch)
+          ..attachTunnel(VpnProtocol.wireGuard, killSwitch: killSwitch);
+        await updating.start();
+        updating.wireGuard.disconnectGate.arm();
+        final installing = updating.controller.installPreparedUpdate();
+        await updating.wireGuard.disconnectGate.reached;
+        expect(updating.controller.isInstallingUpdate, isTrue);
+        expect(updating.controller.isConnectionCommandRunning, isTrue);
+        expect(updating.controller.canCancelConnection, isFalse);
+        expect(updating.controller.canDisconnectVpn, isFalse);
+        await updating.controller.disconnectVpn();
+        expect(updating.controller.isStoppingVpn, isFalse);
+        expect(updating.wireGuard.disconnectCalls, 1);
+        updating.wireGuard.disconnectGate.open();
+        await installing;
+        updating.expectReleased();
+        updating.controller.dispose();
+      }
 
-      // So is the removal of this device.
+      // The removal of this device is one too.
       final revoking = _Harness(killSwitch: killSwitch)
         ..attachTunnel(VpnProtocol.wireGuard, killSwitch: killSwitch);
       await revoking.start();
@@ -1681,17 +1737,19 @@ void main() {
       revoking.expectReleased();
       revoking.controller.dispose();
 
-      // A runtime owned by another Windows session offers no stop.
+      // A runtime owned by another Windows session offers no stop. On macOS,
+      // any account may end the shared one.
+      final shared = PlatformFeatures.sharedVpnConfiguration;
       final foreign = _Harness(killSwitch: killSwitch)
         ..attachTunnel(VpnProtocol.wireGuard, killSwitch: true);
       foreign.wireGuard.ownedByAnotherUser = true;
       await foreign.start();
-      expect(foreign.controller.runtimeOwnedByAnotherUser, isTrue);
+      expect(foreign.controller.runtimeOwnedByAnotherUser, !shared);
       expect(foreign.controller.canCancelConnection, isFalse);
-      expect(foreign.controller.canDisconnectVpn, isFalse);
+      expect(foreign.controller.canDisconnectVpn, shared);
       await foreign.controller.disconnectVpn();
-      expect(foreign.wireGuard.disconnectCalls, 0);
-      expect(foreign.wireGuard.connected, isTrue);
+      expect(foreign.wireGuard.disconnectCalls, shared ? 1 : 0);
+      expect(foreign.wireGuard.connected, !shared);
       foreign.controller.dispose();
 
       // A location change begins by disconnecting, and then reconnects: it
@@ -1987,6 +2045,137 @@ void main() {
       });
     }
 
+    for (final removal in [false, true]) {
+      testWidgets(
+        'T20 ${removal ? 'la suppression de cet appareil' : 'la '
+                  'déconnexion du compte'} interrompt la connexion en cours au '
+        'lieu d’attendre sa fin ($mode)',
+        (tester) async {
+          final h = _Harness(killSwitch: killSwitch);
+          await h.start();
+          h.wireGuard
+            ..interruptible = true
+            ..connectGate.arm();
+          final connecting = h.controller.quickConnect();
+          await h.wireGuard.connectGate.reached;
+          final mark = h.log.length;
+
+          if (removal) {
+            expect(
+              await h.controller.revokeDevice(_device),
+              DeviceRevocationResult.revoked,
+            );
+            expect(h.controller.currentDeviceId, isNull);
+          } else {
+            await h.controller.signOut();
+            expect(h.controller.profile, isNull);
+          }
+          await connecting;
+          await _settle(tester, h.controller);
+
+          // The connection ends before anything else is asked for.
+          expect(h.since(mark).first, 'wg.cancel');
+          expect(h.since(mark), isNot(contains('wg.connect:done')));
+          expect(h.wireGuard.connectCalls, 1);
+          h.expectReleased();
+          // A sign-out goes on after its command, which the guard ignores.
+          if (removal) h.guard.expectResting(tester);
+          h.controller.dispose();
+        },
+      );
+    }
+
+    testWidgets('T20 une suppression refusée pendant une reconnexion '
+        'automatique la laisse reprendre ($mode)', (tester) async {
+      final h = _Harness(killSwitch: killSwitch)
+        ..attachTunnel(VpnProtocol.wireGuard, killSwitch: killSwitch);
+      await h.start();
+      await h.dropTunnel(VpnProtocol.wireGuard);
+      h.wireGuard
+        ..failReconnect = true
+        ..reconnectGate.arm();
+      await tester.pump(const Duration(seconds: 3));
+      await h.wireGuard.reconnectGate.reached;
+      h.api.offline = true;
+      final removal = h.controller.revokeDevice(_device);
+      h.wireGuard.reconnectGate.open();
+      expect(await removal, DeviceRevocationResult.failed);
+      await _settle(tester, h.controller);
+      expect(
+        h.controller.vpnStatus,
+        killSwitch ? VpnStatus.blocked : VpnStatus.disconnected,
+      );
+
+      h.api.offline = false;
+      h.wireGuard.failReconnect = false;
+      await tester.pump(const Duration(seconds: 10));
+      await _settle(tester, h.controller);
+      expect(h.wireGuard.reconnectCalls, 2);
+      expect(h.controller.vpnStatus, VpnStatus.connected);
+      h.guard.expectResting(tester);
+      h.controller.dispose();
+    });
+
+    testWidgets('T20 une suppression refusée pendant une connexion qui aboutit '
+        'quand même montre le tunnel ($mode)', (tester) async {
+      final h = _Harness(killSwitch: killSwitch);
+      await h.start();
+      h.wireGuard.connectGate.arm();
+      final connecting = h.controller.quickConnect();
+      await h.wireGuard.connectGate.reached;
+      h.api.offline = true;
+      final removal = h.controller.revokeDevice(_device);
+      await tester.pump(const Duration(seconds: 1));
+      expect(h.controller.vpnStatus, VpnStatus.disconnecting);
+      expect(h.log, isNot(contains('api.revoke')));
+
+      h.wireGuard.connectGate.open();
+      expect(await removal, DeviceRevocationResult.failed);
+      await connecting;
+      await _settle(tester, h.controller);
+      expect(h.wireGuard.connected, isTrue);
+      expect(h.controller.vpnStatus, VpnStatus.connected);
+      expect(h.controller.activeProtocol, VpnProtocol.wireGuard);
+      h.guard.expectResting(tester);
+      await h.controller.disconnectVpn();
+      h.expectReleased();
+      h.controller.dispose();
+    });
+
+    testWidgets('T20 une suppression de cet appareil refusée pendant une '
+        'connexion rend l’état natif ($mode)', (tester) async {
+      final h = _Harness(killSwitch: killSwitch);
+      await h.start();
+      h.wireGuard
+        ..interruptible = true
+        ..connectGate.arm();
+      final connecting = h.controller.quickConnect();
+      await h.wireGuard.connectGate.reached;
+      h.api.offline = true;
+
+      expect(
+        await h.controller.revokeDevice(_device),
+        DeviceRevocationResult.failed,
+      );
+      await connecting;
+      await _settle(tester, h.controller);
+      expect(h.controller.currentDeviceId, _device.deviceId);
+      expect(
+        h.controller.vpnStatus,
+        h.wireGuard.protectionActive
+            ? VpnStatus.blocked
+            : VpnStatus.disconnected,
+      );
+      h.guard.expectResting(tester);
+
+      // The protection stays, and so does the way out.
+      if (h.controller.requiresExplicitDisconnect) {
+        await h.controller.disconnectVpn();
+      }
+      h.expectReleased();
+      h.controller.dispose();
+    });
+
     for (final stop in ['disconnectVpn', 'toggleConnection']) {
       testWidgets('D5 après un arrêt explicite ($stop), une déconnexion qui '
           'échoue ensuite ne déclenche aucune reprise ($mode)', (tester) async {
@@ -2046,6 +2235,7 @@ void main() {
     testWidgets('sans moteur privilégié, la protection persistante est '
         'signalée, rien ne démarre le moteur et Déconnecter la retire '
         '(préférence : $mode)', (tester) async {
+      if (_alwaysHasRuntime()) return;
       final h = _Harness(killSwitch: killSwitch, autoConnect: true);
       // After a reboot before the service runs, or a portable relaunch.
       h.wireGuard
@@ -2093,6 +2283,7 @@ void main() {
 
     testWidgets('sans moteur privilégié, la reprise attend que le service '
         'soit observé puis reconnecte (préférence : $mode)', (tester) async {
+      if (_alwaysHasRuntime()) return;
       final h = _Harness(killSwitch: killSwitch);
       h.wireGuard
         ..protectionActive = true

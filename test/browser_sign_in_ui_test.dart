@@ -15,11 +15,16 @@ import 'package:fuzevpn_macos/main.dart';
 
 import 'support/audit_fixtures.dart' as fixture;
 
+class _Store extends fixture.ProbeStore {
+  @override
+  Future<void> saveAppLanguage(String value) async {}
+}
+
 class _BrowserUiController extends AppController {
   _BrowserUiController()
     : super(
         api: fixture.ProbeApi(),
-        store: fixture.ProbeStore(),
+        store: _Store(),
         wireguard: fixture.ProbeWireGuard(),
         openVpn: fixture.ProbeOpenVpn(),
         window: fixture.ProbeWindow(),
@@ -184,6 +189,38 @@ Future<void> _close(
 }
 
 void main() {
+  testWidgets('the language can be chosen before the sign-in', (tester) async {
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final controller = _BrowserUiController();
+    // The settings stay behind this window at the smallest size too.
+    await _openSignIn(tester, controller, size: const Size(420, 600), scale: 2);
+    final email = find.byType(TextField).first;
+    await tester.enterText(email, 'a@example.com');
+
+    await _tap(tester, const ValueKey('sign-in-language'));
+    await tester.pumpAndSettle();
+    expect(find.text('Français'), findsOneWidget);
+    await tester.ensureVisible(find.text('Español'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Español'));
+    await tester.pumpAndSettle();
+
+    expect(controller.language, AppLanguage.spanish);
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text(
+          AppStrings.forLanguage(AppLanguage.spanish).text('Adresse e-mail'),
+        ),
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('a@example.com'), findsOneWidget);
+    await _close(tester, controller);
+  });
+
   testWidgets('AUDIT-U01 - authentication success cannot confirm Quit', (
     tester,
   ) async {

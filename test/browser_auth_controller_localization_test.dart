@@ -57,6 +57,14 @@ void main() {
       'تم استلام التفويض',
     ),
     (AppLanguage.system, const Locale('zh', 'TW'), 'zh-Hant', false, '已收到授權'),
+    // No catalogue: the next preferred language of the user, here German.
+    (
+      AppLanguage.system,
+      const Locale('ca', 'ES'),
+      'de',
+      false,
+      'Autorisierung erhalten',
+    ),
     (
       AppLanguage.system,
       const Locale('zz', 'ZZ'),
@@ -69,7 +77,10 @@ void main() {
       '${scenario.$1.name} with Windows ${scenario.$2} selects callback text before start',
       () async {
         binding.platformDispatcher.localeTestValue = scenario.$2;
-        binding.platformDispatcher.localesTestValue = [scenario.$2];
+        binding.platformDispatcher.localesTestValue = [
+          scenario.$2,
+          if (scenario.$3 == 'de') const Locale('de'),
+        ];
         addTearDown(binding.platformDispatcher.clearLocaleTestValue);
         addTearDown(binding.platformDispatcher.clearLocalesTestValue);
         final auth = _AuthPageProbe();

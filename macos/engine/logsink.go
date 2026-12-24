@@ -20,6 +20,7 @@ const (
 	logWGBind        = "wg_bind"
 	logWGSend        = "wg_send"
 	logWGHandshake   = "wg_handshake"
+	logWGLoop        = "wg_loop"
 	logWGEngineError = "wg_engine_error"
 
 	// Engine.
@@ -30,6 +31,7 @@ const (
 	logProbeDNSFailed   = "probe_dns_failed"
 	logTapWakeFailed    = "tap_wake_failed"
 	logSplitTableFull   = "split_table_full"
+	logSplitPanic       = "split_panic"
 
 	// Stealth relay.
 	logXrayError           = "xray_error"
@@ -42,10 +44,10 @@ const (
 
 // allLogCodes lists every code the engine can emit (tests check the shape).
 var allLogCodes = []string{
-	logWGTunIO, logWGConfig, logWGStart, logWGBind, logWGSend, logWGHandshake, logWGEngineError,
+	logWGTunIO, logWGConfig, logWGStart, logWGBind, logWGSend, logWGHandshake, logWGLoop, logWGEngineError,
 	logAWGInvalidConfig, logWGInvalidConfig, logTunOpenFailed, logProbePassed, logProbeDNSFailed,
-	logTapWakeFailed, logSplitTableFull, logXrayError, logXrayWarning, logXrayDialRefused, logXrayBindFailed,
-	logXrayStopTimeout, logXrayVersionMismatch,
+	logTapWakeFailed, logSplitTableFull, logSplitPanic, logXrayError, logXrayWarning, logXrayDialRefused,
+	logXrayBindFailed, logXrayStopTimeout, logXrayVersionMismatch,
 }
 
 type logFunc func(level int32, code string)

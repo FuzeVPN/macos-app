@@ -33,6 +33,25 @@ void main() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
+  test('an OpenVPN attempt keeps its first and its last error', () {
+    final event = _nativeLine(
+      '2026-12-23T00:22:36.395Z area=openvpn '
+      'event=connection_attempt_snapshot stage=tls_active '
+      'last_event=GET_CONFIG first_error=openvpn_client_halted '
+      'last_error=openvpn_auth_failed failure_before_stop=openvpn_auth_failed '
+      'reconnects=1 engine_connect_ms=9000 success=0',
+    );
+    expect(DiagnosticSupport.sanitizeLocalNativeEvent(event), event);
+    final exported = DiagnosticSupport.sanitizeNativeEvent(event)!;
+    expect(exported, event);
+    expect(exported['first_error'], 'openvpn_client_halted');
+    expect(exported['last_error'], 'openvpn_auth_failed');
+    expect(
+      backendSupportViolations({'source': 'native', ...exported}),
+      isEmpty,
+    );
+  });
+
   test(
     'WireGuard preserves the local attempt and exports only v1 fields',
     () async {

@@ -26,24 +26,29 @@ architecture and macOS version you tested:
 - Go engine: `go vet ./...` and `go test -race ./...` in `macos/engine`, and
   `tools/build-engine.sh --test-only` (the tests against the patched
   Xray-core, as the engine is linked);
-- Swift: the RunnerTests through `xcodebuild test`, and an unsigned build with
+- Swift and Objective-C++: the RunnerTests (application) and TunnelTests
+  (network extension) through `xcodebuild test`, and an unsigned build with
   `tools/build-macos.sh --unsigned`;
 - after adding, moving or deleting a source file under `macos/`, regenerate
   the project with `python3 tools/xcode/generate_project.py`;
 - shell scripts: `bash -n`, and keep them compatible with the Bash 3.2 that
-  ships with macOS.
+  ships with macOS; for the build, signing and notarization scripts,
+  `bash tools/tests/release-scripts-test.sh`.
 
 A change to a security boundary (server authorization in the network
 extension, network protection, the restore record, the API relay, Keychain
 storage, signing or notarization) needs a test that executes the code, not
-only a search of its source text, and a description of the manual test on a
-signed build when the code only runs in the network extension.
+only a search of its source text. `macos/TunnelTests` compiles the sources of
+the network extension, so its decisions can be tested without a signed build:
+put them in functions that do not need a running tunnel. Describe the manual
+test on a signed build for what only runs in the extension.
 
-CI checks the scripts and the Xcode project, Dart analysis, catalogs and
-Flutter tests; tests the Go engine on Apple silicon and Intel runners; builds
-the unsigned universal application with its network extension and runs the
-Swift unit tests; and runs CodeQL on the workflows and C code. Public CI does
-not sign the application or establish a VPN connection.
+CI checks and tests the scripts, checks the Xcode project, the modified copies
+of upstream code, Dart analysis, catalogs and Flutter tests; tests the Go
+engine on Apple silicon and Intel runners; builds the unsigned universal
+application with its network extension and runs the native unit tests; and runs
+CodeQL on the workflows, C and Go code, and weekly on the Swift code. Public CI
+does not sign the application or establish a VPN connection.
 
 Keep existing third-party notices and generated-file conventions. Update JSON
 translation catalogs before regenerating Dart constants. If a contribution

@@ -6,8 +6,11 @@ import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/app_shell.dart';
 import 'package:fuzevpn_macos/app_theme.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/main.dart';
+
+import 'support/desktop_platforms.dart';
 
 class _DeviceController extends AppController {
   _DeviceController() {
@@ -177,4 +180,37 @@ void main() {
       controller.dispose();
     },
   );
+
+  for (final sameAccount in [true, false]) {
+    testWidgets(
+      'a removal confirmed after the page changed '
+      '${sameAccount ? 'is done' : 'never touches another account'}',
+      (tester) async {
+        withHostPlatform(HostPlatform.macos);
+        _setSize(tester, const Size(1080, 640));
+        final controller = _DeviceController();
+        await tester.pumpWidget(FuzeVpnApp(controller: controller));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('device-remove-device-1')));
+        await tester.pumpAndSettle();
+
+        if (!sameAccount) {
+          controller.profile = const UserProfile(
+            userId: 'another-user',
+            email: 'another@example.invalid',
+            firstName: 'Autre',
+            emailVerified: true,
+          );
+        }
+        controller.selectSection(AppSection.connection);
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Retirer'));
+        await tester.pumpAndSettle();
+        expect(controller.revoked, sameAccount ? ['device-1'] : isEmpty);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+        controller.dispose();
+      },
+    );
+  }
 }

@@ -11,6 +11,8 @@
 /// test/native_channel_contract_test.dart checks.
 library;
 
+import 'platform_features.dart';
+
 /// The user interrupted the native connect or dismissed Windows elevation.
 const connectionCancelledCode = 'connection_cancelled';
 
@@ -26,6 +28,27 @@ const connectionCancelledBlockedMessage =
 
 const otherSessionMessage =
     'Le VPN est utilisé par une autre session Windows. Fermez-le depuis cette session pour continuer.';
+
+/// The same on macOS, where the session may be disconnected from here.
+const otherAccountSessionMessage =
+    'Le VPN a été connecté depuis un autre compte de ce Mac, avec les réglages de ce compte.';
+
+/// macOS: nothing runs, but the rule of the kill switch is still on (see
+/// `AppController.restartsOnDemand`).
+const restartsOnDemandMessage =
+    'macOS peut relancer le VPN de lui-même, avec les réglages de la dernière connexion.';
+
+/// See `AppController.reconnectsByItself`.
+const reconnectsByItselfMessage =
+    'FuzeVPN va réessayer de se connecter de lui-même. Pour rester sans VPN, déconnectez-le.';
+
+/// macOS: see `AppController.vpnConfigurationRequested`.
+const vpnConfigurationRequestMessage =
+    'macOS vous demande d’autoriser la configuration VPN de FuzeVPN. Répondez à cette demande pour continuer.';
+String get runtimeOwnedByAnotherUserMessage =>
+    PlatformFeatures.sharedVpnConfiguration
+    ? otherAccountSessionMessage
+    : otherSessionMessage;
 const localIdentityUnavailableMessage =
     'L’identité VPN enregistrée sur ce PC est illisible. Créez-en une nouvelle pour cet appareil uniquement.';
 
@@ -45,14 +68,24 @@ const _windowsComponentUnavailableMessage =
 const _runtimeDetectionFailedMessage =
     'Windows n’a pas permis de vérifier l’installation de FuzeVPN.';
 
+/// macOS: the application does not run from the Applications folder, where
+/// alone macOS accepts its network extension.
+const applicationLocationRequiredCode = 'application_location_required';
+
 /// macOS network extension lifecycle (system extension approval and
 /// activation, application location, VPN configuration consent).
+// The pane moved in macOS 15: both places are named.
 const extensionApprovalRequiredMessage =
-    'Autorisez l’extension réseau FuzeVPN dans Réglages Système > Général > Ouverture et extensions, puis réessayez.';
+    'Autorisez l’extension réseau FuzeVPN dans Réglages Système, puis réessayez. Depuis macOS 15 : Général > Ouverture et extensions. macOS 13 et 14 : Confidentialité et sécurité.';
 const extensionInstallFailedMessage =
     'L’installation de l’extension réseau FuzeVPN a échoué. Réinstallez FuzeVPN puis réessayez.';
+const extensionBlockedByPolicyMessage =
+    'La configuration de ce Mac interdit l’extension réseau FuzeVPN. Contactez l’administrateur du Mac.';
+const extensionRestartRequiredMessage =
+    'Redémarrez votre Mac pour terminer l’installation de l’extension réseau FuzeVPN, puis reconnectez-vous.';
+// Quit first: opened while this one runs, the other copy hands over to it.
 const applicationLocationRequiredMessage =
-    'Déplacez FuzeVPN dans le dossier Applications, puis rouvrez-le.';
+    'Quittez FuzeVPN, copiez-le dans le dossier Applications, puis ouvrez cette copie.';
 const vpnPermissionDeniedMessage =
     'Autorisez FuzeVPN à ajouter une configuration VPN lorsque macOS le demande, puis réessayez.';
 
@@ -66,14 +99,25 @@ const wireGuardUnidentifiedErrorMessage =
 const openVpnUnidentifiedErrorMessage =
     'Une erreur OpenVPN non identifiée est survenue. Consultez le journal de diagnostic local.';
 
+/// macOS: what is left to do before the network extension can run, from the
+/// [code] of its activation or of a connection it refused, or null.
+String? networkExtensionNotice(String? code) => switch (code) {
+  'extension_approval_required' ||
+  'extension_restart_required' ||
+  'extension_install_failed' ||
+  'extension_blocked_by_policy' ||
+  applicationLocationRequiredCode => sharedRuntimeErrorMessage(code!),
+  _ => null,
+};
+
 /// Codes both channels share: the runtime and the privileged broker that
 /// forwards every command, whatever the protocol.
-String? _sharedRuntimeErrorMessage(String code) => switch (code) {
+String? sharedRuntimeErrorMessage(String code) => switch (code) {
   connectionCancelledCode => connectionCancelledMessage,
   tunnelActiveCode => _protectionUnconfirmedMessage,
   'split_tunnel_ranges_unrouted' => splitTunnelRangesUnroutedMessage,
   'installation_required' => _installationRequiredMessage,
-  'runtime_owned_by_another_user' => otherSessionMessage,
+  'runtime_owned_by_another_user' => runtimeOwnedByAnotherUserMessage,
   'storage_error' => _storageErrorMessage,
   'broker_unavailable' => _brokerUnavailableMessage,
   'runtime_detection_failed' => _runtimeDetectionFailedMessage,
@@ -84,14 +128,16 @@ String? _sharedRuntimeErrorMessage(String code) => switch (code) {
   'service_configuration_mismatch' ||
   'service_install_failed' => _windowsComponentUnavailableMessage,
   'extension_approval_required' => extensionApprovalRequiredMessage,
+  'extension_restart_required' => extensionRestartRequiredMessage,
   'extension_install_failed' => extensionInstallFailedMessage,
-  'application_location_required' => applicationLocationRequiredMessage,
+  'extension_blocked_by_policy' => extensionBlockedByPolicyMessage,
+  applicationLocationRequiredCode => applicationLocationRequiredMessage,
   'vpn_permission_denied' => vpnPermissionDeniedMessage,
   _ => null,
 };
 
 String wireGuardPlatformErrorMessage(String code) =>
-    _sharedRuntimeErrorMessage(code) ??
+    sharedRuntimeErrorMessage(code) ??
     switch (code) {
       'key_unavailable' => localIdentityUnavailableMessage,
       'storage_failure' =>
@@ -117,7 +163,7 @@ String wireGuardPlatformErrorMessage(String code) =>
     };
 
 String openVpnPlatformErrorMessage(String code) =>
-    _sharedRuntimeErrorMessage(code) ??
+    sharedRuntimeErrorMessage(code) ??
     switch (code) {
       'openvpn_dns_configuration_failed' =>
         'Windows n’a pas pu configurer le DNS du tunnel OpenVPN.',
@@ -125,7 +171,11 @@ String openVpnPlatformErrorMessage(String code) =>
       'openvpn_cleanup_failed' => 'Le nettoyage du tunnel OpenVPN n’a pas pu être confirmé. Réessayez la déconnexion.',
       'openvpn_stop_timeout' => 'L’arrêt du tunnel OpenVPN n’a pas pu être confirmé. La protection reste active. Réessayez la déconnexion.',
       'openvpn_driver_restart_required' => 'La mise à niveau du pilote OpenVPN nécessite un redémarrage de Windows. Redémarrez lorsque vous serez prêt.',
-      'openvpn_profile_rejected' || 'invalid_configuration' =>
+      'openvpn_dco_profile_incompatible' when PlatformFeatures.networkDriver =>
+        'Le profil reçu n’est pas compatible avec OpenVPN DCO.',
+      'openvpn_profile_rejected' ||
+      'invalid_configuration' ||
+      'openvpn_dco_profile_incompatible' =>
         'Le profil OpenVPN reçu est invalide sur cet ordinateur.',
       'openvpn_certificate_validation_failed' =>
         'Le certificat du serveur OpenVPN n’a pas pu être vérifié.',
@@ -135,6 +185,10 @@ String openVpnPlatformErrorMessage(String code) =>
       'openvpn_certificate_expired' || 'openvpn_client_certificate_rejected' => 'Le certificat VPN n’est pas confirmé. Réessayez la connexion VPN, puis contactez l’assistance si le problème persiste.',
       'openvpn_tls_handshake_failed' =>
         'La négociation sécurisée avec le serveur OpenVPN a échoué.',
+      // The server's own decisions, inside the secure session.
+      'openvpn_auth_failed' =>
+        'Le serveur OpenVPN a refusé la connexion de cet appareil.',
+      'openvpn_client_halted' => 'Le serveur OpenVPN a interrompu la connexion. Réessayez dans quelques instants.',
       'openvpn_no_server_response' =>
         'Le transport OpenVPN a démarré, mais le serveur n’a pas répondu.',
       'openvpn_dco_peer_failed' => 'L’adaptateur DCO est ouvert, mais le serveur n’a pas pu être configuré dans le pilote.',
@@ -142,10 +196,10 @@ String openVpnPlatformErrorMessage(String code) =>
         'OpenVPN Core s’est arrêté avant l’ouverture de la connexion réseau.',
       'openvpn_connection_timeout' =>
         'Le serveur OpenVPN n’a pas répondu à temps.',
-      'openvpn_adapter_failed' =>
+      'openvpn_adapter_failed' when PlatformFeatures.networkDriver =>
         'L’adaptateur OpenVPN DCO n’a pas pu être utilisé.',
-      'openvpn_dco_profile_incompatible' =>
-        'Le profil reçu n’est pas compatible avec OpenVPN DCO.',
+      'openvpn_adapter_failed' =>
+        'L’interface réseau du tunnel OpenVPN n’a pas pu être ouverte.',
       'openvpn_client_config_failed' =>
         'OpenVPN Core a refusé la configuration du client.',
       'openvpn_profile_crypto_failed' =>

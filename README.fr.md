@@ -49,11 +49,12 @@ shasum -a 256 -c SHA256SUMS
 
 Ouvrez le DMG et faites glisser **FuzeVPN** dans **Applications**. L’extension
 réseau ne peut être activée que depuis le dossier Applications. À la première
-connexion, macOS demande d’autoriser l’extension : ouvrez **Réglages Système →
-Général → Ouverture et extensions → Extensions réseau** (sous macOS 13 et 14 :
-**Réglages Système → Confidentialité et sécurité**), autorisez FuzeVPN, puis
-acceptez l’ajout de la configuration VPN. Les DMG publiés sont signés avec un
-certificat Developer ID, notariés par Apple et agrafés (« stapled »).
+ouverture de FuzeVPN, macOS demande d’autoriser l’extension : ouvrez **Réglages
+Système → Général → Ouverture et extensions → Extensions réseau** (sous
+macOS 13 et 14 : **Réglages Système → Confidentialité et sécurité**) et
+autorisez FuzeVPN. À la première connexion, acceptez l’ajout de la
+configuration VPN. Les DMG publiés sont signés avec un certificat Developer ID,
+notariés par Apple et agrafés (« stapled »).
 
 Pour supprimer FuzeVPN, déconnectez-vous, choisissez **Désinstaller l’extension
 réseau** dans la section **macOS** des réglages, quittez l’application puis
@@ -78,10 +79,10 @@ Voir les [versions prises en charge](SECURITY.md#supported-versions).
 
 ## Développement
 
-Les chaînes d’outils épinglées sont Flutter 3.47.9, Dart 3.13.7, Go 1.27.4 et
-Xcode 16.4 (16.0 ou ultérieur en local), sous macOS 14 ou ultérieur. Le
-bootstrap télécharge les dépendances publiques épinglées dans `.toolchain/` et
-les vérifie :
+Les chaînes d’outils épinglées sont Flutter 3.47.9, Dart 3.13.7, Go 1.27.5 et
+Xcode 16.4 (16.0 ou ultérieur en local). Xcode 16.0 demande macOS 14.5 ou
+ultérieur, et Xcode 16.4 macOS 15.3 ou ultérieur. Le bootstrap télécharge les
+dépendances publiques épinglées dans `.toolchain/` et les vérifie :
 
 ```sh
 tools/bootstrap-macos.sh
@@ -91,11 +92,13 @@ tools/build-macos.sh --unsigned
 
 Une version non signée (signature ad hoc) se compile et démarre, mais elle ne
 porte aucun des droits (« entitlements ») restreints : macOS refuse d’activer
-son extension réseau et aucun tunnel ne peut démarrer. Les tunnels exigent une
-version signée avec un certificat Developer ID ou de développement dont les
-profils d’approvisionnement portent les droits Network Extension et System
-Extension. Voir le
-[développement](docs/development.md) et les
+son extension réseau, donc aucun tunnel ne peut démarrer, et ne lui donne pas
+accès au trousseau, donc elle ne garde ni la session d’un compte, ni les
+réglages, ni les clés VPN. La connexion à un compte et les tunnels exigent une
+version signée avec un certificat de développement
+(`FUZE_SIGNING = development`) ou Developer ID, dont les profils
+d’approvisionnement portent les droits Network Extension et System Extension.
+Voir le [développement](docs/development.md) et les
 [versions signées](docs/releasing.md) (documentation en anglais).
 
 ## Documentation

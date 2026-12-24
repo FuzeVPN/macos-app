@@ -141,7 +141,7 @@ func TestAmneziaWGProfileRejectsUnsupportedRoutesAndOptions(t *testing.T) {
 		{`"S1":16`, `"S1":16,"I1":"<b 0x01>"`},
 		{`"mtu":1280`, `"mtu":1420`},
 		{`"192.0.2.10:51821"`, `"192.0.2.10:51820"`},
-		{`"192.0.2.10:51821"`, `"[2001:db8::10]:51821"`},
+		{`"192.0.2.10:51821"`, `"[fe80::10]:51821"`},
 		{`"mtu":1280`, `"mtu":1280,"presharedKey":"` + fixtureHeaderKey + `"`},
 		{`"H3":"3"`, `"H3":"2"`},
 		{`"S2":16`, `"S2":15`},
@@ -217,13 +217,27 @@ func TestDualStackProfileKeepsFamiliesAligned(t *testing.T) {
 		{dualStackAddresses, `"addresses":["10.240.0.2/32","fd0d:295d:995b:1234::2/128","fd0d:295d:995b:1234::3/128"]`},
 		{dualStackAddresses, `"addresses":["10.240.0.2/32","fd0d:295d:995b:1234::2/128","10.240.0.3/32"]`},
 		{dualStackAddresses, `"addresses":["10.240.0.2/24","fd0d:295d:995b:1234::2/128"]`},
-		// The resolvers and the endpoint stay IPv4.
+		// The resolvers stay IPv4; the endpoint keeps its port and is unicast.
 		{`"dns":["10.240.0.1"]`, `"dns":["fd0d:295d:995b:1234::1"]`},
-		{`"192.0.2.10:51821"`, `"[2001:db8::10]:51821"`},
+		{`"192.0.2.10:51821"`, `"[2001:db8::10]:51820"`},
+		{`"192.0.2.10:51821"`, `"[fe80::10]:51821"`},
+		{`"192.0.2.10:51821"`, `"[::ffff:192.0.2.10]:51821"`},
+		{`"192.0.2.10:51821"`, `"[64:ff9b::192.0.2.10%en0]:51821"`},
+		{`"192.0.2.10:51821"`, `"[::1]:51821"`},
 	} {
 		value := strings.Replace(dualStackFixture(), change[0], change[1], 1)
 		if _, err := decodeAmneziaWG([]byte(value)); err == nil {
 			t.Errorf("unexpectedly accepted change to %q", change[1])
+		}
+	}
+}
+
+func TestAmneziaWGEndpointBehindANAT64(t *testing.T) {
+	const endpoint = "[64:ff9b::c000:20a]:51821"
+	for _, fixture := range []string{awgFixture, dualStackFixture()} {
+		config, err := decodeAmneziaWG([]byte(strings.Replace(fixture, "192.0.2.10:51821", endpoint, 1)))
+		if err != nil || !strings.Contains(string(config.uapi()), "\nendpoint="+endpoint+"\n") {
+			t.Fatal("the IPv6 form of the endpoint was not accepted")
 		}
 	}
 }
@@ -358,6 +372,46 @@ func TestEndpointBindSendsToTheProfileEndpointOnly(t *testing.T) {
 	}
 	if err := bind.Send([][]byte{{1}}, allowed); err != nil {
 		t.Fatalf("could not send to the profile endpoint: %v", err)
+	}
+}
+
+// The relay behind the endpoint serves the socket the device sends from, and
+// no port that the device does not hold.
+func TestEndpointBindTellsTheRelayItsPort(t *testing.T) {
+	listener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	guard := &stealthGuard{}
+	bind := &endpointBind{Bind: conn.NewStdNetBind(), endpoint: listener.LocalAddr().String(), relay: guard}
+	endpoint, err := bind.ParseEndpoint(bind.endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var port uint16
+	for range 2 { // BindUpdate opens the same port again
+		if _, port, err = bind.Open(port); err != nil {
+			t.Fatal(err)
+		}
+		if err := bind.Send([][]byte{{1}}, endpoint); err != nil {
+			t.Fatal(err)
+		}
+		listener.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, source, err := listener.ReadFromUDP(make([]byte, 16))
+		if err != nil {
+			t.Fatal(err)
+		}
+		address, _ := netip.AddrFromSlice(source.IP)
+		if address.Unmap() != stealthRelayAddress || len(guard.clients) != 1 || !guard.clients[uint16(source.Port)] {
+			t.Fatalf("the device sent from %v, the relay serves %v", source, guard.clients)
+		}
+		if err := bind.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if len(guard.clients) != 0 || bind.Close() != nil {
+			t.Fatalf("the relay still serves %v once the device is closed", guard.clients)
+		}
 	}
 }
 

@@ -177,7 +177,7 @@ void main() {
       'saved session survives ${failure.runtimeType} and passive retry',
       () async {
         final api = _Api()..profileFailure = failure;
-        final store = _Store()..autoConnect = true;
+        final store = _Store();
         final wg = _WireGuard();
         final ov = _OpenVpn();
         final app = _controller(
@@ -315,7 +315,7 @@ void main() {
     'automatic bootstrap retry is passive and stops after three retries',
     (tester) async {
       final api = _Api()..profileFailure = _bootstrapFailure;
-      final store = _Store()..autoConnect = true;
+      final store = _Store();
       final wg = _WireGuard();
       final ov = _OpenVpn();
       final app = _controller(
@@ -342,11 +342,9 @@ void main() {
     },
   );
 
-  testWidgets('automatic retry recovers without invoking launch auto-connect', (
-    tester,
-  ) async {
+  testWidgets('automatic retry recovers without connecting', (tester) async {
     final api = _Api()..profileFailure = _bootstrapFailure;
-    final store = _Store()..autoConnect = true;
+    final store = _Store();
     final wg = _WireGuard();
     final ov = _OpenVpn();
     final app = _controller(api: api, store: store, wireguard: wg, openVpn: ov);

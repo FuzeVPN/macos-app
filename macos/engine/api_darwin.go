@@ -50,13 +50,13 @@ func fuze_free(p unsafe.Pointer) {
 }
 
 //export fuze_awg_start
-func fuze_awg_start(tunFD C.int32_t, profile *C.uint8_t, length C.size_t) C.int32_t {
-	return C.int32_t(tunnelStart(kindAmneziaWG, int32(tunFD), copyProfile(profile, length)))
+func fuze_awg_start(tunFD C.int32_t, profile *C.uint8_t, length C.size_t, boundIfIndex C.uint32_t) C.int32_t {
+	return C.int32_t(tunnelStart(kindAmneziaWG, int32(tunFD), copyProfile(profile, length), uint32(boundIfIndex)))
 }
 
 //export fuze_wg_start
-func fuze_wg_start(tunFD C.int32_t, profile *C.uint8_t, length C.size_t) C.int32_t {
-	return C.int32_t(tunnelStart(kindWireGuard, int32(tunFD), copyProfile(profile, length)))
+func fuze_wg_start(tunFD C.int32_t, profile *C.uint8_t, length C.size_t, boundIfIndex C.uint32_t) C.int32_t {
+	return C.int32_t(tunnelStart(kindWireGuard, int32(tunFD), copyProfile(profile, length), uint32(boundIfIndex)))
 }
 
 //export fuze_tunnel_status_get
@@ -73,6 +73,7 @@ func fuze_tunnel_status_get(handle C.int32_t, out *C.fuze_tunnel_status) C.int32
 	out.tx_bytes = C.uint64_t(status.sent)
 	out.probe_passed = C.int32_t(status.probePassed)
 	out.stopped_code = C.int32_t(status.stoppedCode)
+	out.refused_sends = C.uint64_t(status.refused)
 	return C.int32_t(codeOK)
 }
 
@@ -82,8 +83,13 @@ func fuze_tunnel_solicit(handle C.int32_t) C.int32_t {
 }
 
 //export fuze_tunnel_path_changed
-func fuze_tunnel_path_changed(handle C.int32_t) C.int32_t {
-	return C.int32_t(tunnelPathChanged(int32(handle)))
+func fuze_tunnel_path_changed(handle C.int32_t, boundIfIndex C.uint32_t) C.int32_t {
+	return C.int32_t(tunnelPathChanged(int32(handle), uint32(boundIfIndex), false))
+}
+
+//export fuze_tunnel_woke
+func fuze_tunnel_woke(handle C.int32_t, boundIfIndex C.uint32_t) C.int32_t {
+	return C.int32_t(tunnelPathChanged(int32(handle), uint32(boundIfIndex), true))
 }
 
 // cText reads a numeric address argument (at most 64 bytes are read).

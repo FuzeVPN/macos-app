@@ -218,6 +218,68 @@ func TestSplitGateHandles(t *testing.T) {
 	}
 }
 
+// The tunnel is built again after a wake or a drop: what an application still
+// uses goes on leading to the same host, until the session or the settings
+// change.
+func TestSplitGateKeepsItsSubstitutes(t *testing.T) {
+	t.Cleanup(stopAll)
+	open := func(config []byte) *splitMap {
+		t.Helper()
+		if engine.split != nil {
+			splitClose(engine.splitHandle)
+		}
+		if handle := splitOpen(config); handle < 0 || lookupSplit(handle) == nil {
+			t.Fatalf("open gave %d", handle)
+		}
+		include, _ := engine.split.(*splitMap)
+		return include
+	}
+	same := splitJSON(t, "include", nil)
+	gate := open(same)
+	gate.route(splitServer)
+	server := netip.AddrPortFrom(splitServer, 443)
+	direct := netip.MustParseAddrPort("10.66.0.2:50001")
+	send(t, gate, tcpPacket(direct, server, 1, 2, nil))
+	substitute := substituteOf(t, gate, "www.example.com", "203.0.113.1")
+	remote := netip.AddrPortFrom(substitute, 443)
+	reached := func(gate *splitMap) bool {
+		sent := send(t, gate, tcpPacket(splitClient, remote, 5, 0x18, []byte("data")))
+		if len(sent) == 0 {
+			return false
+		}
+		if _, to := endpoints(t, sent); to != splitServer {
+			t.Fatalf("a substitute leads to %v", to)
+		}
+		return true
+	}
+	for range 2 {
+		gate = open(same)
+		if !reached(gate) {
+			t.Fatal("a connection still open lost its server")
+		}
+		if from, _ := endpoints(t, receive(t, gate, tcpPacket(server, splitClient, 9, 0x18, []byte("data")))); from != substitute {
+			t.Fatalf("its server became %v", from)
+		}
+		if from, _ := endpoints(t, receive(t, gate, tcpPacket(server, direct, 9, 0x18, []byte("data")))); from != splitServer {
+			t.Fatal("a direct connection is translated")
+		}
+		if len(gate.routed) != 0 {
+			t.Fatal("the routes of the previous tunnel were kept")
+		}
+	}
+	for index, between := range []func(){
+		func() { open(splitJSON(t, "include", func(c *splitConfig) { c.Domains = []string{"example.net"} })) },
+		func() { open(splitJSON(t, "exclude", nil)) },
+		stopAll,
+	} {
+		between()
+		if gate = open(same); reached(gate) {
+			t.Fatalf("change %d kept the substitutes", index)
+		}
+		remote = netip.AddrPortFrom(substituteOf(t, gate, "www.example.com", "203.0.113.1"), 443)
+	}
+}
+
 // Tunnels started as the extension starts them, against a real peer in
 // memory. Two candidates share one gate, as when a first endpoint fails:
 // the application reaches the subdomain through the tunnel only, by the
@@ -258,12 +320,12 @@ func TestStartedTunnelTranslatesSubdomains(t *testing.T) {
 			gated := func(handle int32) []byte {
 				return fmt.Appendf(nil, `{"split":%d,%s`, handle, strings.TrimSpace(profile)[1:])
 			}
-			if code := tunnelStart(kindWireGuard, 3, gated(split+1)); code != codeInvalidConfig {
+			if code := tunnelStart(kindWireGuard, 3, gated(split+1), 0); code != codeInvalidConfig {
 				t.Fatalf("a tunnel started without its gate: %d", code)
 			}
 			profile = string(gated(split))
 		}
-		handle := tunnelStart(kindWireGuard, 3, []byte(profile))
+		handle := tunnelStart(kindWireGuard, 3, []byte(profile), 0)
 		if handle < 0 {
 			t.Fatalf("start gave %d", handle)
 		}
@@ -296,5 +358,65 @@ func TestStartedTunnelTranslatesSubdomains(t *testing.T) {
 		}
 		tunnelStop(handle)
 		peer.Close()
+	}
+}
+
+// brokenGate panics on every packet that ends with 0.
+type brokenGate struct{ splitGate }
+
+func (brokenGate) read(packet []byte) int {
+	last := int(packet[len(packet)-1])
+	return len(packet) / last * last
+}
+
+func (g brokenGate) inbound(packet []byte, _ func([]byte)) int { return g.read(packet) }
+func (g brokenGate) outbound(packet []byte) int                { return g.read(packet) }
+
+// A panic of the gate costs the packet: the tunnel goes on, and so does the
+// extension for a tunnel whose packets the engine does not carry.
+func TestSplitGatePanicDropsThePacket(t *testing.T) {
+	logs := recordLogs(t)
+	gatePanicLog.last.Store(0)
+	good, bad := make([]byte, ipv4HeaderLength), make([]byte, ipv4HeaderLength)
+	good[0], good[ipv4HeaderLength-1], bad[0] = 0x45, 1, 0x45
+
+	t.Cleanup(stopAll)
+	engine.Lock()
+	handle := registerLocked()
+	engine.split, engine.splitHandle = brokenGate{&splitMap{}}, handle
+	engine.Unlock()
+	if splitInbound(handle, bad) != 0 || splitOutbound(handle, bad) != 0 ||
+		splitInbound(handle, good) != ipv4HeaderLength || splitOutbound(handle, good) != ipv4HeaderLength {
+		t.Fatal("a panic of the gate did not stop the packet, or stopped the next one")
+	}
+
+	device := newTestTUN()
+	defer device.Close()
+	tapped := newTapTUN(device)
+	tapped.gate = brokenGate{}
+	written := make(chan error, 1)
+	go func() {
+		_, err := tapped.Write([][]byte{append(make([]byte, 16), bad...), append(make([]byte, 16), good...)}, 16)
+		written <- err
+	}()
+	if packet := <-device.channel.Inbound; !bytes.Equal(packet, good) {
+		t.Fatalf("the system received %v", packet)
+	}
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		packet []byte
+		want   int // 0: the device skips it
+	}{{bad, 0}, {good, len(good)}} {
+		go func() { device.channel.Outbound <- step.packet }()
+		sizes := make([]int, 1)
+		count, err := tapped.Read([][]byte{make([]byte, 64)}, sizes, 16)
+		if count != 1 || err != nil || sizes[0] != step.want {
+			t.Fatalf("the device read %d packets of %d bytes, %v", count, sizes[0], err)
+		}
+	}
+	if codes := logs.all(); len(codes) != 1 || codes[0] != logSplitPanic {
+		t.Fatalf("logged %v", codes)
 	}
 }

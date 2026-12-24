@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 
+import 'diagnostic_trace_vocabulary.dart';
 import 'diagnostics_models.dart';
 import 'platform_features.dart';
 import 'runtime_storage_diagnostics.dart';
@@ -34,21 +35,6 @@ class DiagnosticLog {
   static int _nextRequestId = 0;
   static Future<void>? _writer;
   static final _observers = <void Function(String, String, String?)>{};
-  static const _networkProtectionStages = {
-    'wfp_engine_open',
-    'wfp_transaction_begin',
-    'wfp_provider_add',
-    'wfp_filter_enum_create',
-    'wfp_filter_enum',
-    'wfp_filter_enum_destroy',
-    'wfp_filter_delete',
-    'wfp_sublayer_delete',
-    'wfp_provider_delete',
-    'wfp_sublayer_add',
-    'wfp_app_id',
-    'wfp_filter_add',
-    'wfp_transaction_commit',
-  };
 
   static List<String> get recentLines => List.unmodifiable(_recent);
 
@@ -148,6 +134,10 @@ class DiagnosticLog {
         '${Platform.pathSeparator}diagnostic.log';
   }
 
+  /// Every value is a word or a bounded number of [DiagnosticTraceVocabulary],
+  /// so that the reader keeps the line. [windowsError] is the error of the
+  /// running system: an errno, an NSError code or an OSStatus on macOS, where
+  /// the field is named `os_error`.
   static Future<void> record({
     required String area,
     required String event,
@@ -170,19 +160,22 @@ class DiagnosticLog {
   }) {
     final safeArea = _sanitize(area);
     final safeEvent = _sanitize(event);
-    // Local-only references take their reportable category here, so no trace
-    // line (and no support timeline built from it) ever carries them.
-    final safeCode = code == null
+    // The trace names the exact refusal; the observers, which feed the reports,
+    // get its reportable category.
+    final exact =
+        macOSExtensionTraceCodes.contains(code) ||
+        nativeTunnelTraceCodes.contains(code);
+    final reportedCode = code == null
         ? null
         : _sanitize(
-            openVpnClientCertificateTraceCodes.contains(code) ||
-                    macOSExtensionTraceCodes.contains(code)
+            exact || openVpnClientCertificateTraceCodes.contains(code)
                 ? diagnosticCode(code)
                 : code,
           );
+    final tracedCode = exact ? code : reportedCode;
     for (final observer in _observers.toList(growable: false)) {
       try {
-        observer(safeArea, safeEvent, safeCode);
+        observer(safeArea, safeEvent, reportedCode);
       } catch (_) {
         // Diagnostics are strictly best-effort and outside the VPN lifecycle.
       }
@@ -191,26 +184,28 @@ class DiagnosticLog {
       DateTime.now().toUtc().toIso8601String(),
       'area=$safeArea',
       'event=$safeEvent',
-      if (safeCode != null) 'code=$safeCode',
-      if (stage != null) 'stage=${_sanitize(stage)}',
-      if (_inRange(durationMs, 0, 86400000)) 'duration_ms=$durationMs',
-      if (_inRange(windowsError, -0x80000000, 0xffffffff))
-        'windows_error=$windowsError',
-      if (_inRange(tlsError, -0x80000000, 0x7fffffff)) 'tls_error=$tlsError',
-      if (_inRange(trustStatus, 0, 0xffffffff)) 'trust_status=$trustStatus',
-      if (_inRange(httpStatus, 100, 599)) 'http_status=$httpStatus',
-      if (_inRange(requestId, 1, 0x7fffffff)) 'request_id=$requestId',
+      ?_word('code', tracedCode),
+      ?_word('stage', stage),
+      ?_number('duration_ms', durationMs),
+      ?_number(
+        PlatformFeatures.isMacOS ? 'os_error' : 'windows_error',
+        windowsError,
+      ),
+      ?_number('tls_error', tlsError),
+      ?_number('trust_status', trustStatus),
+      ?_number('http_status', httpStatus),
+      ?_number('request_id', requestId),
       if (serverRequestId != null &&
-          RegExp(r'^[A-Za-z0-9._-]{1,64}$').stringMatch(serverRequestId) ==
-              serverRequestId)
-        'server_request_id=$serverRequestId',
-      if (_inRange(connectionId, 1, 0x7fffffff)) 'connection_id=$connectionId',
-      if (_inRange(attempt, 1, 32)) 'attempt=$attempt',
-      if (const {'ipv4', 'ipv6', 'system'}.contains(family)) 'family=$family',
-      if (errorKind != null) 'error_kind=${_sanitize(errorKind)}',
-      if (reason != null) 'reason=${_sanitize(reason)}',
-      if (_inRange(count, 0, 1000000)) 'count=$count',
-      if (_inRange(bytes, 0, 0x7fffffff)) 'bytes=$bytes',
+          DiagnosticTraceVocabulary.serverRequestId.hasMatch(serverRequestId))
+        '${DiagnosticTraceVocabulary.serverRequestIdField}=$serverRequestId',
+      ?_number('connection_id', connectionId),
+      ?_number('attempt', attempt),
+      if (family != null && DiagnosticTraceVocabulary.accepts('family', family))
+        'family=$family',
+      ?_word('error_kind', errorKind),
+      ?_word('reason', reason),
+      ?_number('count', count),
+      ?_number('bytes', bytes),
     ].join(' ');
 
     if (_recent.length == 1024) _recent.removeFirst();
@@ -246,7 +241,9 @@ class DiagnosticLog {
     int? httpStatus;
     if (error is DiagnosticFailureDetails) {
       final reference = error.diagnosticFailureCode;
-      code = _knownFailureCode(reference) ? reference : 'unexpected_error';
+      code = DiagnosticTraceVocabulary.failureCodes.contains(reference)
+          ? reference
+          : 'unexpected_error';
       kind = 'structured';
       windowsError = error.diagnosticWindowsError;
       httpStatus = error.diagnosticHttpStatus;
@@ -276,13 +273,12 @@ class DiagnosticLog {
       // diagnostic observer so cancellation cannot create a false incident.
       code =
           _nativeInterruptionCodes.contains(error.code) ||
-              _knownFailureCode(error.code)
+              DiagnosticTraceVocabulary.failureCodes.contains(error.code)
           ? error.code
           : 'native_operation_failed';
       kind = 'native_bridge';
       final details = error.details;
-      final value = details is Map ? details['win32_error'] : null;
-      if (value is int) windowsError = value;
+      windowsError = _nativeSystemError(details);
       // A pending adapter is the adapter creation stage, still under way.
       final reportedStage = details is Map ? details['stage'] : null;
       final nativeStage = reportedStage == 'adapter_pending'
@@ -294,16 +290,7 @@ class DiagnosticLog {
             'invalid_configuration',
             'tunnel_handshake_timeout',
           }.contains(error.code) &&
-          const {
-            'profile_create',
-            'adapter_create',
-            'addresses_apply',
-            'routes_apply',
-            'tunnel_start',
-            'handshake',
-            'network_check',
-            'postconditions',
-          }.contains(nativeStage)) {
+          DiagnosticTraceVocabulary.amneziaWgStages.contains(nativeStage)) {
         stage = nativeStage as String;
       }
       if (error.code == 'openvpn_connection_failed' &&
@@ -311,7 +298,7 @@ class DiagnosticLog {
         stage = 'openvpn_native_exception';
       }
       if (error.code == 'network_protection_failed' &&
-          _networkProtectionStages.contains(nativeStage)) {
+          DiagnosticTraceVocabulary.firewallStages.contains(nativeStage)) {
         stage = nativeStage as String;
       }
       if (error.code == 'invalid_configuration' &&
@@ -342,11 +329,12 @@ class DiagnosticLog {
             'broker_response_timeout',
             'installation_required',
           }.contains(error.code) &&
-          const {
-            'broker_connection',
-            'broker_write',
-            'broker_response',
-          }.contains(nativeStage)) {
+          DiagnosticTraceVocabulary.brokerStages.contains(nativeStage)) {
+        stage = nativeStage as String;
+      }
+      // macOS names its own steps, whatever the code: a refused VPN
+      // configuration and a session that did not start share the same one.
+      if (DiagnosticTraceVocabulary.macOSFailureStages.contains(nativeStage)) {
         stage = nativeStage as String;
       }
     } else if (error is FormatException || error is TypeError) {
@@ -378,27 +366,33 @@ class DiagnosticLog {
     );
   }
 
-  static bool _inRange(int? value, int minimum, int maximum) =>
-      value != null && value >= minimum && value <= maximum;
+  /// The system error of a native failure: `win32_error` on Windows,
+  /// `os_error` or the Keychain's `os_status` on macOS.
+  static int? _nativeSystemError(Object? details) {
+    if (details is! Map) return null;
+    for (final key in const ['win32_error', 'os_error', 'os_status']) {
+      final value = details[key];
+      if (value is int) return value;
+    }
+    return null;
+  }
 
-  static bool _knownFailureCode(String value) =>
-      diagnosticCodes.contains(value) ||
-      browserAuthTraceCodes.contains(value) ||
-      deviceEnrollmentTraceCodes.contains(value) ||
-      openVpnClientCertificateTraceCodes.contains(value) ||
-      macOSExtensionTraceCodes.contains(value) ||
-      const {
-        'api_resolver_invalid_response',
-        'runtime_detection_failed',
-        'runtime_owned_by_another_user',
-        'maintenance_in_progress',
-        'invalid_argument',
-        // An identity change refused while a tunnel or protection is active.
-        'tunnel_active',
-        // A connect the service cancelled at the user's request (L-Cancel);
-        // the native local trace accepts it too (diagnostics_local.cpp).
-        'connection_cancelled',
-      }.contains(value);
+  static String? _number(String field, int? value) =>
+      value != null && DiagnosticTraceVocabulary.inRange(field, value)
+      ? '$field=$value'
+      : null;
+
+  /// [value] when it is a word of [field]. Another native or server code is
+  /// still worth its category; nothing else of it may enter the trace.
+  static String? _word(String field, String? value) {
+    if (value == null) return null;
+    final safe = _sanitize(value);
+    return DiagnosticTraceVocabulary.accepts(field, safe)
+        ? '$field=$safe'
+        : field == 'code'
+        ? 'code=unknown_error'
+        : '$field=${DiagnosticTraceVocabulary.redacted}';
+  }
 
   /// Why the service refused a server configuration (stage
   /// server_authorization of invalid_configuration, docs/server-authorization.md).
@@ -426,8 +420,9 @@ class DiagnosticLog {
   /// Waits for diagnostics when explicitly needed, e.g. a local export/test.
   static Future<void> flush() => _writer ?? Future<void>.value();
 
-  static String _sanitize(String value) =>
-      _safeIdentifier.hasMatch(value) ? value : 'redacted';
+  static String _sanitize(String value) => _safeIdentifier.hasMatch(value)
+      ? value
+      : DiagnosticTraceVocabulary.redacted;
 
   static Future<void> _drain() async {
     try {

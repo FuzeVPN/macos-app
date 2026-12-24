@@ -370,15 +370,32 @@ void main() {
     expect(app.menuBarIconVisible, isFalse);
     expect(writes, ['write menu_bar_icon=false']);
 
-    // Disconnected: the extension can be removed.
-    await tester.ensureVisible(
-      find.byKey(const ValueKey('settings-uninstall-network-extension')),
+    // Disconnected: the extension can be removed, once confirmed.
+    final uninstall = find.byKey(
+      const ValueKey('settings-uninstall-network-extension'),
     );
+    await tester.ensureVisible(uninstall);
+    await tester.tap(uninstall);
+    await tester.pumpAndSettle();
+    expect(find.text('Désinstaller l’extension réseau ?'), findsOneWidget);
+    await tester.tap(find.text('Annuler'));
+    await tester.pumpAndSettle();
+    expect(windowCalls, isNot(contains('uninstallNetworkExtension')));
+    expect(app.networkExtensionMessage, isNull);
+
+    app
+      ..launchWithWindows = true
+      ..rebuild();
+    await tester.tap(uninstall);
+    await tester.pumpAndSettle();
     await tester.tap(
-      find.byKey(const ValueKey('settings-uninstall-network-extension')),
+      find.byKey(const ValueKey('uninstall-network-extension-confirm')),
     );
     await tester.pumpAndSettle();
     expect(windowCalls, contains('uninstallNetworkExtension'));
+    // Nor does FuzeVPN open at login any more.
+    expect(windowCalls.last, 'setLaunchAtStartup');
+    expect(app.launchWithWindows, isFalse);
     expect(
       find.text('L’extension réseau FuzeVPN a été désinstallée.'),
       findsOneWidget,

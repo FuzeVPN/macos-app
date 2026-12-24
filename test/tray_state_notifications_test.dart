@@ -9,6 +9,7 @@ import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/native_tunnel_errors.dart';
 import 'package:fuzevpn_macos/core/platform_features.dart';
+import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/tray_controller.dart';
 import 'package:fuzevpn_macos/core/window_bridge.dart';
 import 'package:fuzevpn_macos/core/windows_update_controller.dart';
@@ -20,6 +21,7 @@ import 'support/desktop_platforms.dart';
 class _Window extends WindowBridge {
   final notifications = <String>[];
   int shown = 0;
+  int cleared = 0;
   @override
   Future<void> show() async => shown++;
   @override
@@ -29,6 +31,8 @@ class _Window extends WindowBridge {
     required String title,
     required String message,
   }) async => notifications.add('$title|$message');
+  @override
+  Future<void> clearNotification() async => cleared++;
 }
 
 class _Store extends fixtures.ProbeStore {
@@ -68,7 +72,10 @@ class _TrayApp extends AppController {
   bool signingIn = false;
   bool stopping = false;
   bool resuming = false;
+  bool anotherAccountsVpn = false;
 
+  @override
+  bool get usesAnotherAccountsVpn => anotherAccountsVpn;
   @override
   bool get isConnectionCommandRunning => resuming;
   @override
@@ -161,6 +168,74 @@ void _tests() {
     app.changed();
     await tester.pump();
     expect(badges, hasLength(6));
+  });
+
+  final range = SplitTunnelRange.tryParse('198.51.100.0/24')!;
+  for (final (name, settings, status, message) in [
+    (
+      'inclusion',
+      SplitTunnelSettings.disabled.copyWith(
+        enabled: true,
+        mode: SplitTunnelMode.include,
+        includedRanges: [range],
+      ),
+      'VPN : protection partielle',
+      'Seules les adresses de votre liste passent par le VPN.',
+    ),
+    (
+      'exclusion',
+      SplitTunnelSettings.disabled.copyWith(
+        enabled: true,
+        excludedRanges: [range],
+      ),
+      'VPN : protégé',
+      'Votre connexion VPN est maintenant protégée.',
+    ),
+    (
+      'a full tunnel',
+      SplitTunnelSettings.disabled,
+      'VPN : protégé',
+      'Votre connexion VPN est maintenant protégée.',
+    ),
+  ]) {
+    testWidgets('the menu and the notification show the coverage of $name', (
+      tester,
+    ) async {
+      final (app, window, _) = await start(tester);
+      app.splitTunnel = settings;
+      await show(tester, app, VpnStatus.connecting);
+      await show(tester, app, VpnStatus.connected);
+      expect(app.tunnelLocation, isNull);
+      expect(menus.last.map((item) => item['label']), contains(status));
+      expect(badges.last, 'protected');
+      expect(window.notifications, ['VPN connecté|$message']);
+    });
+  }
+
+  testWidgets('the VPN of another account is never shown as protecting this '
+      'one', (tester) async {
+    final (app, window, _) = await start(tester);
+    app.anotherAccountsVpn = true;
+    for (final settings in [
+      SplitTunnelSettings.disabled,
+      SplitTunnelSettings.disabled.copyWith(
+        enabled: true,
+        mode: SplitTunnelMode.include,
+        includedRanges: [range],
+      ),
+    ]) {
+      app.splitTunnel = settings;
+      await show(tester, app, VpnStatus.connecting);
+      await show(tester, app, VpnStatus.connected);
+      expect(menus.last.map((item) => item['label']), contains('VPN connecté'));
+      expect(badges.last, 'none');
+      expect(window.notifications, [
+        'VPN connecté|$otherAccountSessionMessage',
+      ]);
+      window.notifications.clear();
+    }
+    await show(tester, app, VpnStatus.blocked);
+    expect(badges.last, 'blocked');
   });
 
   testWidgets('a failed connection that keeps Internet blocked is notified', (
@@ -379,6 +454,31 @@ void _tests() {
           'Le kill switch bloque toujours le trafic réseau. '
           'Réessayez la déconnexion.',
     ]);
+  });
+
+  testWidgets('the last notification goes once a Disconnect has ended', (
+    tester,
+  ) async {
+    final (app, window, _) = await start(tester);
+    await show(tester, app, VpnStatus.connected);
+    app.stopping = true;
+    await show(tester, app, VpnStatus.disconnecting);
+    // Refused: the message that says so stays.
+    await show(tester, app, VpnStatus.blocked);
+    expect(window.cleared, 0);
+    await show(tester, app, VpnStatus.disconnecting);
+    app.stopping = false;
+    await show(tester, app, VpnStatus.disconnected);
+    expect(window.cleared, 1);
+    app.changed();
+    await tester.pump();
+    expect(window.cleared, 1);
+
+    // An unexpected interruption is news: it stays.
+    await show(tester, app, VpnStatus.connected);
+    await show(tester, app, VpnStatus.disconnected);
+    expect(window.notifications.last, startsWith('VPN déconnecté|'));
+    expect(window.cleared, 1);
   });
 
   testWidgets('Connect is offered disabled while an account sign-in runs', (

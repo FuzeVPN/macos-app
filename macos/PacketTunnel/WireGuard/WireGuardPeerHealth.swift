@@ -11,17 +11,21 @@ struct WireGuardPeerStats: Equatable {
     var tx: UInt64 = 0
     var rx: UInt64 = 0
     var handshake: UInt64 = 0
+    /// Sends the system refused, which `tx` does not count.
+    var refused: UInt64 = 0
 
-    init(tx: UInt64 = 0, rx: UInt64 = 0, handshake: UInt64 = 0) {
+    init(tx: UInt64 = 0, rx: UInt64 = 0, handshake: UInt64 = 0, refused: UInt64 = 0) {
         self.tx = tx
         self.rx = rx
         self.handshake = handshake
+        self.refused = refused
     }
 
     init(_ status: EngineStatus) {
         tx = status.txBytes
         rx = status.rxBytes
         handshake = status.handshake
+        refused = status.refusedSends
     }
 }
 
@@ -36,8 +40,11 @@ struct WireGuardPeerHealth {
     private var pending = false
     private var stalled = false
 
-    /// One observation; false when the peer is considered unresponsive.
-    mutating func observe(_ current: WireGuardPeerStats, nowMs: UInt64) -> Bool {
+    /// One observation; false when the peer is considered unresponsive. With
+    /// a physical network, a send the system refuses (no route to the server's
+    /// address, no socket) is traffic without an answer too. Without one it
+    /// says nothing about the peer: the return of the network settles it.
+    mutating func observe(_ current: WireGuardPeerStats, networkAvailable: Bool = true, nowMs: UInt64) -> Bool {
         if current.handshake == 0 { return false }
         if !initialized || current.handshake != previous.handshake ||
             current.rx != previous.rx || current.tx < previous.tx {
@@ -47,7 +54,7 @@ struct WireGuardPeerHealth {
             // Two 25 s keepalive intervals plus sampling jitter. A longer
             // pause ends this run of traffic, even if the next sample has new TX.
             if pending && nowMs &- lastSend > WireGuardPeerHealth.pendingGapMs { pending = false }
-            if current.tx > previous.tx {
+            if current.tx > previous.tx || (networkAvailable && current.refused > previous.refused) {
                 if !pending { pendingSince = nowMs }
                 pending = true
                 lastSend = nowMs
@@ -84,8 +91,8 @@ struct WireGuardActivePeer {
         health.reset()
     }
 
-    mutating func observe(_ stats: WireGuardPeerStats, nowMs: UInt64) -> Bool {
+    mutating func observe(_ stats: WireGuardPeerStats, networkAvailable: Bool, nowMs: UInt64) -> Bool {
         if publicKey.isEmpty { return false }
-        return health.observe(stats, nowMs: nowMs)
+        return health.observe(stats, networkAvailable: networkAvailable, nowMs: nowMs)
     }
 }

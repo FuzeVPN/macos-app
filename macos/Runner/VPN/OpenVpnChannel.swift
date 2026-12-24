@@ -27,9 +27,9 @@ final class OpenVpnChannel {
     private let controller = TunnelController.shared
     private let log = Logger(subsystem: "com.fuzevpn.mac", category: "openvpn")
 
-    /// A new identity was created since the last successful import
-    /// (GetCsr's `reconnect_cache.reset()`): the extension's reconnect cache
-    /// belongs to a replaced key and must not be used. Main queue only.
+    /// The active identity was replaced or deleted since the last successful
+    /// import (GetCsr's `reconnect_cache.reset()`): the extension's reconnect
+    /// cache belongs to that key and must not be used. Main queue only.
     private var reconnectInvalidated = false
 
     static func register(with messenger: FlutterBinaryMessenger) {
@@ -69,7 +69,7 @@ final class OpenVpnChannel {
         let reply = OnceResult(result)
         let arguments = ChannelArguments(call)
         switch call.method {
-        case "isAvailable": reply.success(SystemExtensionActivator.shared.isExtensionBundlePresent)
+        case "isAvailable": reply.success(SystemExtensionActivator.shared.isOpenVpnPresent)
         case "isConnected": isConnected(reply)
         case "isNetworkProtectionActive": isNetworkProtectionActive(reply)
         case "networkProtectionStatus": networkProtectionStatus(reply)
@@ -170,7 +170,7 @@ final class OpenVpnChannel {
                     return
                 }
                 // Nothing to block without kill switch nor IPv4-only.
-                guard protection.retainsProtectionAfterFailure || self.controller.isSessionRunning else {
+                guard protection.blocksBeforeTunnel || self.controller.isSessionRunning else {
                     finish(.success(.null))
                     return
                 }
@@ -187,9 +187,8 @@ final class OpenVpnChannel {
     // MARK: reconnect
 
     private func reconnect(_ arguments: ChannelArguments?, reply: OnceResult) {
-        let ipv4Only = arguments?.object?["ipv4Only"]?.boolValue
         var forwarded: [String: JSONValue] = [:]
-        if let ipv4Only = ipv4Only { forwarded["ipv4Only"] = .bool(ipv4Only) }
+        if let ipv4Only = arguments?.object?["ipv4Only"]?.boolValue { forwarded["ipv4Only"] = .bool(ipv4Only) }
         attemptSerialized(reply) { attempt, finish in
             // OpenVpnCoreReconnect's preconditions on the local side: the
             // active identity is readable and belongs to the signed-in
@@ -206,7 +205,6 @@ final class OpenVpnChannel {
                 family: .openvpn,
                 arguments: .object(forwarded),
                 secret: secret,
-                ipv4Only: ipv4Only,
                 requiresConnectedStatus: false,
                 attempt: attempt,
                 completion: finish
@@ -224,6 +222,12 @@ final class OpenVpnChannel {
         }
         serialized(reply) { done in
             defer { done() }
+            // The key of another account is kept for its return.
+            let item = renew ? IdentityStore.openVpnPendingItem : IdentityStore.openVpnActiveItem
+            guard IdentityStore.switchItem(item, to: account) == nil else {
+                reply.failure(OpenVpnChannel.failure("openvpn_signer_unavailable"))
+                return
+            }
             switch IdentityStore.readOpenVpn(pending: renew) {
             case .failure:
                 reply.failure(OpenVpnChannel.failure("openvpn_signer_unavailable"))
@@ -235,7 +239,10 @@ final class OpenVpnChannel {
             default:
                 break
             }
-            self.reconnectInvalidated = true
+            // A pending key leaves the active one and its certificate, which
+            // still resume the tunnel when the renewal gets no answer
+            // (Windows gives its cache up for a pending key as well).
+            if !renew { self.reconnectInvalidated = true }
             let created: (privateKeyPem: String, csrPem: String)
             do {
                 created = try CSRBuilder.makeIdentity()
@@ -386,7 +393,8 @@ final class OpenVpnChannel {
     }
 
     /// OpenVpnCoreDeleteIdentity: stop the OpenVPN engine (when a session
-    /// runs), then delete both identity records.
+    /// runs, else give up the restore record it left), then delete both
+    /// identity records.
     private func deleteProfile(_ reply: OnceResult) {
         serialized(reply) { done in
             let deleteRecords: () -> Void = {
@@ -402,7 +410,7 @@ final class OpenVpnChannel {
             }
             self.controller.currentStatus { status in
                 guard TunnelController.isRunning(status) else {
-                    deleteRecords()
+                    self.controller.forgetRestoreRecord(completion: deleteRecords)
                     return
                 }
                 self.controller.send(

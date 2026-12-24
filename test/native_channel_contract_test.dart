@@ -397,10 +397,21 @@ void main() {
             methods.union(windowsOnly),
             '$name Dart calls (macOS mode)',
           );
+          // Same Windows set, plus the calls only the macOS runner sends,
+          // which Dart handles too.
+          final macOSOnlyCalls = _strings(channel['macOSOnlyNativeToDart']);
           _expectSame(
-            _strings(channel['nativeToDart']),
+            _strings(channel['nativeToDart']).difference(macOSOnlyCalls),
             _strings(windows['nativeToDart']),
             '$name native-to-Dart calls',
+          );
+          expect(
+            macOSOnlyCalls.difference({
+              for (final path in _strings(windows['dart']))
+                ..._dartHandledNativeCalls(_source(path)),
+            }),
+            isEmpty,
+            reason: '$name: macOS calls no Dart case handles',
           );
         });
 

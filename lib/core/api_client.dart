@@ -294,7 +294,9 @@ class ApiClient {
   }) : assert(connectionTimeout > Duration.zero),
        assert(requestTimeout > Duration.zero),
        assert(maxResponseBytes > 0),
-       _client = client ?? HttpClient(context: securityContext),
+       _suppliedClient = client != null,
+       _connectionTimeout = connectionTimeout,
+       _initialSecurityContext = securityContext,
        _baseUri = baseUri ?? Uri.parse(baseUrl),
        _requestTimeout = requestTimeout,
        _maxResponseBytes = maxResponseBytes,
@@ -307,7 +309,6 @@ class ApiClient {
                 securityContext == null
             ? WindowsTlsTrust().verifyApiCertificate
             : null);
-    _client.connectionTimeout = connectionTimeout;
     // Windows: the service resolves the API and permits these addresses
     // through its network protection. macOS: the network extension answers
     // with its loopback relay while the kill switch blocks this process.
@@ -317,6 +318,11 @@ class ApiClient {
                 _baseUri.origin == Uri.parse(baseUrl).origin
             ? WireGuardBridge().resolveApiAddresses
             : null);
+    _client = _configured(client ?? HttpClient(context: securityContext));
+  }
+
+  HttpClient _configured(HttpClient client) {
+    client.connectionTimeout = _connectionTimeout;
     if (_resolveApiAddresses != null) {
       // HTTP(S)_PROXY and NO_PROXY are ignored for the API, as they already
       // are for update downloads: HttpClient's default findProxy reads them
@@ -326,12 +332,12 @@ class ApiClient {
       // tunnel-aware resolver and the network protection permits this
       // process, whereas a proxy (often on the local network) would sit
       // outside the tunnel and see every request's destination.
-      _client.findProxy = (_) => 'DIRECT';
+      client.findProxy = (_) => 'DIRECT';
       // HttpClient's custom connection factory owns TLS as well as TCP.
       // Connect to a native-resolved IP, then authenticate the ORIGINAL URI
       // hostname with RawSecureSocket.secure (including SNI). Never accept an
       // invalid certificate or fall back to the shared Windows DNS resolver.
-      _client.connectionFactory = (uri, proxyHost, proxyPort) async {
+      client.connectionFactory = (uri, proxyHost, proxyPort) async {
         if (uri.origin != _baseUri.origin ||
             uri.scheme != 'https' ||
             proxyHost != null ||
@@ -344,9 +350,12 @@ class ApiClient {
         final attempt = _ResolvedApiConnection(
           uri: uri,
           resolve: _resolvedAddresses,
+          resolvedBefore: _keepsAddresses,
           context: _securityContext,
-          timeout: connectionTimeout,
+          timeout: _connectionTimeout,
           onFailure: invalidateBootstrapCache,
+          now: _retryAfterClock,
+          onDateRejected: () => _noteClock(wrong: true),
           recoverTlsTrust: _verifyApiCertificate == null
               ? null
               : (certificate) => _recoverApiTlsTrust(certificate, uri.host),
@@ -361,9 +370,15 @@ class ApiClient {
         return ConnectionTask.fromSocket(socket, attempt.cancel);
       };
     }
+    return client;
   }
+
   static const baseUrl = BrandConfig.apiBaseUrl;
-  final HttpClient _client;
+  late HttpClient _client;
+  // A client the caller supplied is the caller's to replace.
+  final bool _suppliedClient;
+  final Duration _connectionTimeout;
+  final SecurityContext? _initialSecurityContext;
   final Uri _baseUri;
   final Duration _requestTimeout;
   final int _maxResponseBytes;
@@ -383,6 +398,29 @@ class ApiClient {
   /// Asked once when an authenticated request is answered 401 unauthorized:
   /// a token it returns is used for a single retry of that request.
   Future<String?> Function(String rejectedToken)? retryTokenAfterUnauthorized;
+  Duration? _serverClockOffset;
+
+  /// How far the API's clock is ahead of this computer's, from the date of
+  /// its last answer. Null before the first one.
+  Duration? get serverClockOffset => _serverClockOffset;
+  ({DateTime at, Stopwatch age, bool wrong})? _clockCheck;
+
+  /// Whether the last exchange with the service showed a wrong date on this
+  /// computer: more than five minutes away from that of the answer, or outside
+  /// the validity of the certificate. Unknown again once the date was changed,
+  /// or the computer slept, until the next exchange.
+  bool get clockLooksWrong {
+    final check = _clockCheck;
+    if (check == null || !check.wrong) return false;
+    final elapsed = _retryAfterClock().difference(check.at);
+    return (elapsed - check.age.elapsed).abs() < const Duration(minutes: 1);
+  }
+
+  void _noteClock({required bool wrong}) => _clockCheck = (
+    at: _retryAfterClock(),
+    age: Stopwatch()..start(),
+    wrong: wrong,
+  );
   final Stopwatch _windowsUpdateLifetime = Stopwatch()..start();
   final _windowsUpdateCaches = <String, _WindowsUpdateCache>{};
 
@@ -560,6 +598,33 @@ class ApiClient {
     _addressAge = null;
   }
 
+  /// Makes the next requests open their own connection. One kept from before
+  /// a tunnel started, stopped or was suspended still has the previous path's
+  /// source address: its packets can be dropped without an error, and a
+  /// request sent on it would only end by its timeout.
+  ///
+  /// Requests already sent keep their connection until they are answered, as
+  /// closing it would leave the outcome of a change of state unknown.
+  void resetConnections() {
+    if (_closed || _suppliedClient) return;
+    final previous = _client;
+    _client = _configured(HttpClient(context: _initialSecurityContext));
+    previous.close();
+  }
+
+  /// Nothing has been sent while a connection opens: a request whose
+  /// connection [resetConnections] cancelled opens another one.
+  Future<HttpClientRequest> _open(String method, Uri uri) async {
+    while (true) {
+      final client = _client;
+      try {
+        return await client.openUrl(method, uri);
+      } catch (_) {
+        if (_closed || identical(client, _client)) rethrow;
+      }
+    }
+  }
+
   void close() {
     _closed = true;
     _client.close(force: true);
@@ -652,11 +717,16 @@ class ApiClient {
     return recovery;
   }
 
+  bool get _keepsAddresses {
+    final age = _addressAge;
+    return _addressResolution != null &&
+        age != null &&
+        age.elapsed < const Duration(seconds: 30);
+  }
+
   Future<List<_ApiEndpoint>> _resolvedAddresses() {
     final traceId = Zone.current[_apiTraceZoneKey] as int?;
-    if (_addressResolution != null &&
-        _addressAge != null &&
-        _addressAge!.elapsed < const Duration(seconds: 30)) {
+    if (_keepsAddresses) {
       unawaited(
         DiagnosticLog.record(
           area: 'api_transport',
@@ -1624,7 +1694,7 @@ class ApiClient {
       ),
     );
     try {
-      final opening = _client.openUrl(method, _baseUri.resolve(path));
+      final opening = _open(method, _baseUri.resolve(path));
       // Future.timeout does not cancel openUrl. Abort a request that arrives
       // after its caller has timed out, before adding any credentials.
       unawaited(
@@ -1699,6 +1769,7 @@ class ApiClient {
       activeRequest.abort();
       rethrow;
     }
+    _noteServerClock(response);
     _responseClocks[response] = clock;
     _responseRequestIds[response] = traceId;
     if (path == '/v1/locations') {
@@ -1744,6 +1815,16 @@ class ApiClient {
       );
     }
     return response;
+  }
+
+  void _noteServerClock(HttpClientResponse response) {
+    // An answer kept by a cache still carries the date it was made. (value()
+    // would throw if two caches each added their header.)
+    if (response.headers[HttpHeaders.ageHeader] != null) return;
+    final date = response.headers.date;
+    if (date == null) return;
+    final offset = _serverClockOffset = date.difference(_retryAfterClock());
+    _noteClock(wrong: offset.abs() > const Duration(minutes: 5));
   }
 
   Future<Map<String, dynamic>> _readJsonObject(
@@ -1875,17 +1956,25 @@ class _ResolvedApiConnection {
   _ResolvedApiConnection({
     required this.uri,
     required this.resolve,
+    required this.resolvedBefore,
     required this.context,
     required this.timeout,
     required this.onFailure,
+    required this.now,
+    required this.onDateRejected,
     this.recoverTlsTrust,
   });
 
   final Uri uri;
   final Future<List<_ApiEndpoint>> Function() resolve;
+
+  /// [resolve] gives an answer kept from an earlier request.
+  final bool resolvedBefore;
   final SecurityContext? context;
   final Duration timeout;
   final void Function() onFailure;
+  final DateTime Function() now;
+  final void Function() onDateRejected;
   final Future<SecurityContext?> Function(Uint8List)? recoverTlsTrust;
   bool _cancelled = false;
   final _cancellation = Completer<void>();
@@ -1948,8 +2037,16 @@ class _ResolvedApiConnection {
       );
       _checkCancelled();
       Object? lastError;
-      for (final endpoint
-          in addresses.isEmpty ? <_ApiEndpoint?>[null] : addresses) {
+      final endpoints = <_ApiEndpoint?>[
+        if (addresses.isEmpty) null else ...addresses,
+      ];
+      // The macOS extension closes its relay as soon as a tunnel is up, also
+      // when it resumes one by itself: a relay kept from an earlier request
+      // may lead nowhere, and only a new answer tells the path to take.
+      var mayAskAgain =
+          resolvedBefore && addresses.any((endpoint) => endpoint.port != null);
+      for (var index = 0; index < endpoints.length; index++) {
+        final endpoint = endpoints[index];
         // No endpoint: the runner confirmed that no runtime exists, so the
         // system resolver is safe for the original host.
         final Object address = endpoint?.address ?? uri.host;
@@ -1961,6 +2058,7 @@ class _ResolvedApiConnection {
           retryAddress = false;
           attempt++;
           Uint8List? rejectedCertificate;
+          var dateRejected = false;
           family = address is InternetAddress
               ? (address.type == InternetAddressType.IPv6 ? 'ipv6' : 'ipv4')
               : 'system';
@@ -1996,6 +2094,15 @@ class _ResolvedApiConnection {
             );
             _checkCancelled();
             final transport = _transport!;
+            final token = endpoint?.relayToken;
+            if (token != null) {
+              // Sent at once, and ahead of the TLS handshake: a fresh socket
+              // has room for it.
+              transport.setOption(SocketOption.tcpNoDelay, true);
+              if (transport.write(token) != token.length) {
+                throw const SocketException('API relay unavailable.');
+              }
+            }
             stage = 'tls_handshake';
             timer.reset();
             unawaited(
@@ -2012,16 +2119,21 @@ class _ResolvedApiConnection {
               transport,
               host: uri.host,
               context: activeContext,
-              onBadCertificate: recoverTlsTrust == null
-                  ? null
-                  : (certificate) {
-                      final der = certificate.der;
-                      if (der.isNotEmpty && der.length <= 65536) {
-                        rejectedCertificate ??= Uint8List.fromList(der);
-                      }
-                      // Inspection never accepts the rejected certificate.
-                      return false;
-                    },
+              onBadCertificate: (certificate) {
+                // macOS reports every rejection as the same failure: only
+                // the certificate tells a wrong date.
+                final date = now();
+                if (date.isBefore(certificate.startValidity) ||
+                    date.isAfter(certificate.endValidity)) {
+                  dateRejected = true;
+                }
+                final der = certificate.der;
+                if (der.isNotEmpty && der.length <= 65536) {
+                  rejectedCertificate ??= Uint8List.fromList(der);
+                }
+                // Inspection never accepts the rejected certificate.
+                return false;
+              },
             );
             // Keep the raw transport while TLS negotiates: Socket.secure would
             // detach its public TCP wrapper, making destroy() a no-op until the
@@ -2070,6 +2182,14 @@ class _ResolvedApiConnection {
             _socket?.destroy();
             _socket = null;
             _closeTransport();
+            if (error is TlsException &&
+                (dateRejected ||
+                    const {
+                      'certificate_expired',
+                      'certificate_not_yet_valid',
+                    }.contains(DiagnosticLog.tlsFailureReason(error)))) {
+              onDateRejected();
+            }
             if (!recoveryAttempted &&
                 error is TlsException &&
                 DiagnosticLog.tlsFailureReason(error) ==
@@ -2103,6 +2223,13 @@ class _ResolvedApiConnection {
             }
           }
         } while (retryAddress);
+        if (index == endpoints.length - 1 && mayAskAgain) {
+          mayAskAgain = false;
+          onFailure();
+          final latest = await resolve();
+          _checkCancelled();
+          endpoints.addAll(latest.isEmpty ? [null] : latest);
+        }
       }
       throw lastError ?? const SocketException('API connection unavailable.');
     } catch (error) {
@@ -2360,24 +2487,42 @@ class _ApiSocketConsumer implements StreamConsumer<List<int>> {
 /// extension resolved itself. TLS and its hostname check are end to end in
 /// both cases.
 final class _ApiEndpoint {
-  const _ApiEndpoint(this.address, [this.port]);
+  const _ApiEndpoint(this.address, [this.port, this.relayToken]);
 
   final InternetAddress address;
 
   /// Null for the API URI's own port.
   final int? port;
 
+  /// First bytes of every connection to the macOS relay, which serves this
+  /// application only. A secret: never logged.
+  final Uint8List? relayToken;
+
   String get key => port == null ? address.address : '${address.address}:$port';
+
+  static final _token = RegExp(r'^[0-9a-f]{64}$');
 
   static _ApiEndpoint? tryParse(String value) {
     final plain = InternetAddress.tryParse(value);
     if (plain != null) return _ApiEndpoint(plain);
     // Only an IPv4 loopback host with an explicit port is a relay. IPv6 and
-    // public addresses never carry a port: anything else is invalid.
-    final separator = value.lastIndexOf(':');
-    if (separator <= 0 || separator == value.length - 1) return null;
-    final host = InternetAddress.tryParse(value.substring(0, separator));
-    final portText = value.substring(separator + 1);
+    // public addresses never carry a port: anything else is invalid. An
+    // extension not updated yet gives no token.
+    final slash = value.indexOf('/');
+    final relay = slash < 0 ? value : value.substring(0, slash);
+    Uint8List? token;
+    if (slash >= 0) {
+      final text = value.substring(slash + 1);
+      if (!_token.hasMatch(text)) return null;
+      token = Uint8List.fromList([
+        for (var i = 0; i < text.length; i += 2)
+          int.parse(text.substring(i, i + 2), radix: 16),
+      ]);
+    }
+    final separator = relay.lastIndexOf(':');
+    if (separator <= 0 || separator == relay.length - 1) return null;
+    final host = InternetAddress.tryParse(relay.substring(0, separator));
+    final portText = relay.substring(separator + 1);
     if (host == null ||
         host.type != InternetAddressType.IPv4 ||
         !host.isLoopback ||
@@ -2387,6 +2532,6 @@ final class _ApiEndpoint {
     }
     final port = int.parse(portText);
     if (port < 1 || port > 65535) return null;
-    return _ApiEndpoint(host, port);
+    return _ApiEndpoint(host, port, token);
   }
 }
