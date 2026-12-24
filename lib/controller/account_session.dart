@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import 'dart:async';
+import 'dart:math';
 
 import '../core/models.dart';
 import 'controller_trace.dart';
@@ -18,6 +19,10 @@ class AccountSession {
   int epoch = 0;
   bool isSigningOut = false;
   bool isExpiring = false;
+
+  /// The service refused the saved session, or none is left while the VPN is
+  /// still in use: only a new sign-in brings the account back.
+  bool expired = false;
   bool signInInProgress = false;
   int signInGeneration = 0;
 
@@ -36,6 +41,16 @@ class AccountSession {
   Timer? _verificationTimer;
   int verificationRetries = 0;
   static const verificationDelays = [500, 1500, 3000];
+
+  /// While a kill switch blocks the traffic, nothing tells that the Internet
+  /// is back: the verification goes on, at the last of these delays.
+  static const blockedVerificationDelays = [
+    ...verificationDelays,
+    10000,
+    30000,
+    60000,
+    300000,
+  ];
 
   bool get verificationPending => validationPending || storageUnavailable;
   bool get hasScheduledVerification => _verificationTimer != null;
@@ -65,18 +80,20 @@ class AccountSession {
   }
 
   /// Schedules the next verification after the next of [delays]; false when
-  /// one is already scheduled or [delays] are used up. [onDue] runs unless
-  /// the session changed meanwhile.
+  /// one is already scheduled or [delays] are used up, unless [endless]
+  /// repeats the last one. [onDue] runs unless the session changed meanwhile.
   bool scheduleVerificationRetry(
     List<int> delays,
     bool Function(int scheduledEpoch) stillCurrent,
-    void Function(int scheduledEpoch) onDue,
-  ) {
-    if (_verificationTimer != null || verificationRetries >= delays.length) {
+    void Function(int scheduledEpoch) onDue, {
+    bool endless = false,
+  }) {
+    if (_verificationTimer != null ||
+        (!endless && verificationRetries >= delays.length)) {
       return false;
     }
     final scheduledEpoch = epoch;
-    final delay = delays[verificationRetries++];
+    final delay = delays[min(verificationRetries++, delays.length - 1)];
     _verificationTimer = Timer(Duration(milliseconds: delay), () {
       _verificationTimer = null;
       if (stillCurrent(scheduledEpoch)) onDue(scheduledEpoch);

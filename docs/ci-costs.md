@@ -19,8 +19,11 @@ repository public or private needs no workflow change.
 | Source checks: build scripts, pins and Xcode project (Linux) | push to `main`, version tag, pull request, manual run | same |
 | Source checks: Flutter, application, Go engine arm64 (macOS) | push to `main`, version tag, pull request, manual run | not on pushes to `main` |
 | Source checks: Go engine amd64 (`macos-15-intel`) | every event | version tag, manual run with **Also test the Go engine on Intel** |
-| CodeQL (Linux) | push and pull request to `main`, weekly, manual run | same |
-| Release (`macos-15`) | version tag, when `MACOS_SIGNED_RELEASES` is `true` | same |
+| CodeQL: C code and workflows (Linux) | push and pull request to `main`, weekly, manual run | same |
+| CodeQL: Go (`macos-15`) | push and pull request to `main`, weekly, manual run | weekly, manual run |
+| CodeQL: Swift (`macos-15`) | weekly, manual run | same |
+| Known vulnerabilities (`macos-15`) | weekly, manual run, push to `main` or pull request that changes a Go pin | same |
+| Release: build, then signing (`macos-15`) | version tag, when `MACOS_SIGNED_RELEASES` is `true` | same |
 
 - Neither Source checks nor CodeQL runs for a change that only touches
   `docs/**`, `README.md`, `README.fr.md`, `CONTRIBUTING.md` or `SECURITY.md`.
@@ -56,8 +59,8 @@ private repository: in a public one the Intel job always runs.
 
 - The [usage limits](https://docs.github.com/en/actions/reference/limits) of
   GitHub Free: 20 concurrent jobs, 5 of them on macOS, and 6 hours per job. A
-  full run of Source checks uses four macOS jobs, so a second run started at
-  the same time waits for free macOS slots.
+  full run of Source checks uses four macOS jobs and CodeQL a fifth, so
+  another run started at the same time waits for free macOS slots.
 - A repository may keep 10 GB of caches; these workflows used about 4.4 GB
   in December 2026.
 
@@ -97,11 +100,12 @@ Durations measured in December 2026, and what they would cost:
 | --- | --- | --- | --- |
 | Build scripts, pins and Xcode project | `ubuntu-latest` | 1 | $0.01 |
 | Flutter, analysis and translations | `macos-15` | 5 to 12 | $0.31 to $0.74 |
-| Unsigned application and Swift tests | `macos-15` | 6 to 7 | $0.37 to $0.43 |
+| Unsigned application and Swift tests (before `TunnelTests` was added) | `macos-15` | 6 to 7 | $0.37 to $0.43 |
 | Go engine (arm64) | `macos-15` | 2 | $0.12 |
 | Go engine (amd64) | `macos-15-intel` | 6 to 10 | $0.37 to $0.62 |
-| CodeQL (both languages) | `ubuntu-latest` | 6 to 15 | $0.04 to $0.09 |
-| Release | `macos-15` | not measured yet | |
+| CodeQL (C code and workflows) | `ubuntu-latest` | 6 to 15 | $0.04 to $0.09 |
+| CodeQL (Go), CodeQL (Swift), Known vulnerabilities | `macos-15` | not measured yet | |
+| Release, both jobs | `macos-15` | not measured yet | |
 
 | Event in a private repository | macOS minutes | Cost |
 | --- | --- | --- |
@@ -109,6 +113,9 @@ Durations measured in December 2026, and what they would cost:
 | Manual run without Intel | 13 to 21 | $0.81 to $1.31 |
 | Manual run with Intel, or a version tag (release workflow not included) | 19 to 31 | $1.18 to $1.93 |
 | Pull request: macOS jobs without Intel, plus CodeQL | 13 to 21 | $0.85 to $1.40 |
+
+The weekly runs of CodeQL (Go and Swift) and of Known vulnerabilities add their
+macOS minutes. Remove their `schedule` triggers if the allowance is short.
 
 In a private repository, check locally first, push grouped changes and start
 one manual run for the macOS checks rather than one per fix. Merge or close

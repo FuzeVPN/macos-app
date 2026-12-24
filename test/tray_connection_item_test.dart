@@ -95,6 +95,7 @@ void main() {
 
 void _tests() {
   late List<_Menu> menus;
+  late List<String> badges;
   late String tooltip;
 
   Future<(_TrayApp, TrayController)> start(
@@ -102,6 +103,7 @@ void _tests() {
     void Function(_TrayApp app)? arrange,
   }) async {
     menus = [];
+    badges = [];
     tooltip = '';
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       const MethodChannel('tray_manager'),
@@ -109,6 +111,9 @@ void _tests() {
         final arguments = call.arguments as Map<Object?, Object?>?;
         if (call.method == 'setToolTip') {
           tooltip = arguments!['toolTip']! as String;
+        }
+        if (call.method == 'setIconBadge') {
+          badges.add(arguments!['badge']! as String);
         }
         if (call.method == 'setContextMenu') {
           final menu = arguments!['menu']! as Map<Object?, Object?>;
@@ -232,6 +237,29 @@ void _tests() {
     expect(menus.last.status, 'VPN : préparation');
     expect(menus.last.label('connection'), 'Déconnecter');
     expect(menus.last.disabled('connection'), isFalse);
+    await click(tester, controller, 'connection');
+    expect(app.commands, ['disconnectVpn']);
+  });
+
+  testWidgets('a VPN that can be stopped is named while the account loads', (
+    tester,
+  ) async {
+    final (app, controller) = await start(
+      tester,
+      arrange: (app) => app
+        ..isInitialized = false
+        ..requiresDisconnect = true
+        ..vpnStatus = VpnStatus.connected,
+    );
+    expect(menus.last.status, 'VPN : protégé');
+    expect(badges.last, 'protected');
+    app
+      ..vpnStatus = VpnStatus.blocked
+      ..changed();
+    await tester.pump();
+    expect(menus.last.status, 'VPN : trafic bloqué');
+    expect(menus.last.tooltip, 'FuzeVPN — VPN : trafic bloqué');
+    expect(badges.last, 'blocked');
     await click(tester, controller, 'connection');
     expect(app.commands, ['disconnectVpn']);
   });

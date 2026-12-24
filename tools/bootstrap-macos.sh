@@ -4,7 +4,7 @@
 # Prepares the pinned macOS build toolchain in .toolchain/:
 #
 #   .toolchain/flutter          Flutter 3.47.9 (tag and commit verified)
-#   .toolchain/go1.27.4         Go for the host architecture (SHA-256 verified)
+#   .toolchain/go1.27.5         Go for the host architecture (SHA-256 verified)
 #   .toolchain/downloads        verified archives, reused by --offline
 #   .toolchain/pub-cache        PUB_CACHE of the locked Dart packages
 #   .toolchain/env.sh           exports PATH, PUB_CACHE and GOTOOLCHAIN=local

@@ -61,6 +61,11 @@ class AppDelegate: FlutterAppDelegate {
         return true
     }
 
+    /// "Settings…" of the application menu (MainMenu.xib).
+    @IBAction func openSettings(_ sender: Any?) {
+        AppLifecycle.shared.openSettings()
+    }
+
     override func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
         true
     }

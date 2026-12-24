@@ -289,6 +289,39 @@ void main() {
     },
   );
 
+  test('a request still opening its connection survives a reset', () async {
+    final server = await _server();
+    addTearDown(() => server.close(force: true));
+    server.listen((request) async {
+      request.response.write(
+        '{"user_id":"test","email":"test@example.invalid"}',
+      );
+      await request.response.close();
+    });
+    final resolving = Completer<void>();
+    final stale = Completer<List<String>>();
+    var resolutions = 0;
+    final api = ApiClient(
+      baseUri: Uri.parse('https://api-bootstrap.invalid:${server.port}'),
+      resolveApiAddresses: () {
+        if (resolutions++ > 0) return Future.value(['127.0.0.1']);
+        resolving.complete();
+        return stale.future;
+      },
+      securityContext: _clientContext(),
+      requestTimeout: const Duration(seconds: 5),
+    );
+    addTearDown(api.close);
+    final profile = api.me('synthetic');
+    await resolving.future;
+    await pumpEventQueue();
+    api.invalidateBootstrapCache();
+    api.resetConnections();
+    stale.complete(['127.0.0.1']);
+    expect((await profile).userId, 'test');
+    expect(resolutions, 2);
+  });
+
   test(
     'native IP does not bypass the requested hostname certificate check',
     () async {

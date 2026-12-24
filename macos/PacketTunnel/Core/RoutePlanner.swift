@@ -14,7 +14,9 @@
 //
 // Included domains (SplitDomainRoutes): the applications reach the addresses
 // of a listed domain and its subdomains through substitutes of `splitPool`,
-// routed into the tunnel by the first settings.
+// routed into the tunnel by the first settings. The listed names themselves
+// get their real addresses routed too, once the tunnel can ask for them:
+// with the kill switch, all the traffic enters the tunnel until then.
 
 import Foundation
 import NetworkExtension
@@ -33,9 +35,12 @@ struct RoutePlan: Equatable {
     var ipv6: FamilyRoutePlan?
     /// nil = no DNS settings (system resolvers untouched).
     var dnsServers: [String]?
-    /// Names asked to these resolvers; "" stands for every name.
+    /// Names asked to these resolvers; "" stands for every name, also while
+    /// the tunnel is not the primary interface (include mode).
     var matchDomains: [String] = [""]
     var mtu: Int
+    /// The session runs with enforceRoutes (TunnelRoutingMode).
+    var enforced = false
 
     /// Tunnel addresses as "address/length" (diagnostics).
     var addressFamilies: [String] {
@@ -43,6 +48,36 @@ struct RoutePlan: Equatable {
         if ipv4 != nil { result.append("ipv4") }
         if ipv6 != nil { result.append("ipv6") }
         return result
+    }
+}
+
+/// The plan the system applies, as far as its answers tell.
+struct PlanInForce {
+    /// nil while settings are applied, and after a refusal or no answer.
+    private(set) var plan: RoutePlan?
+    private var number: UInt64 = 0
+
+    /// The turn of `next` came: the number of this application, nil when
+    /// `next` is in force already.
+    mutating func begin(_ next: RoutePlan) -> UInt64? {
+        guard plan != next else { return nil }
+        number &+= 1
+        plan = nil
+        return number
+    }
+
+    /// The system accepted `applied`. False when other settings followed: an
+    /// answer that comes after the timeout says nothing about them.
+    mutating func accepted(_ applied: RoutePlan, number answered: UInt64) -> Bool {
+        guard answered == number else { return false }
+        plan = applied
+        return true
+    }
+
+    /// The settings went with their session.
+    mutating func forget() {
+        number &+= 1
+        plan = nil
     }
 }
 
@@ -65,6 +100,8 @@ enum RoutePlanner {
     static let standbyMtu = 1280
     static let wireGuardMtu = 1420
     static let amneziaWgMtu = 1280
+    /// Outer IPv6, UDP and WireGuard headers of one packet.
+    static let wireGuardOverhead = 80
     /// Remote address shown by the system; the real endpoint is never exposed.
     static let tunnelRemoteAddress = "127.0.0.1"
     /// Substitutes of the addresses of the included domains. Reserved by
@@ -77,6 +114,18 @@ enum RoutePlanner {
     /// The names of an include policy are answered with substitutes.
     static func substitutes(_ split: SplitTunnelPolicy) -> Bool {
         split.mode == .include && !split.domains.isEmpty
+    }
+
+    /// The first settings of a tunnel keep all the traffic in it until the
+    /// addresses of the listed names are routed: before that, an application
+    /// that does not ask the system's resolver would reach these names outside
+    /// the tunnel. The final settings must follow, whatever the lookup gave.
+    static func holdsUntilLookup(_ protection: SessionProtection) -> Bool {
+        protection.killSwitch && substitutes(protection.split)
+    }
+
+    private static func isEnforced(_ protection: SessionProtection) -> Bool {
+        TunnelRoutingMode(killSwitch: protection.killSwitch, splitActive: protection.split.isActive).enforceRoutes
     }
 
     private static func family(_ prefixes: [IpPrefix], ipv6: Bool) -> [IpPrefix] {
@@ -103,6 +152,7 @@ enum RoutePlanner {
     /// Those exclusions hold because a session with a split policy runs with
     /// enforceRoutes, never includeAllNetworks (TunnelRoutingMode).
     static func standbyPlan(_ protection: SessionProtection, learned: [IpPrefix]) -> RoutePlan {
+        let enforced = isEnforced(protection)
         if protection.killSwitch {
             let dnsHost = [IpPrefix.make(standbyDnsServer)]
             let ipv4 = FamilyRoutePlan(
@@ -117,7 +167,8 @@ enum RoutePlanner {
                 included: [IpPrefix.ipv6Default],
                 excluded: protection.ipv4Only ? [] : exclusions(protection, learned: learned, ipv6: true)
             )
-            return RoutePlan(ipv4: ipv4, ipv6: ipv6, dnsServers: [standbyDnsServer], mtu: standbyMtu)
+            return RoutePlan(ipv4: ipv4, ipv6: ipv6, dnsServers: [standbyDnsServer], mtu: standbyMtu,
+                             enforced: enforced)
         }
         if protection.ipv4Only {
             let ipv6 = FamilyRoutePlan(
@@ -126,27 +177,41 @@ enum RoutePlanner {
                 included: [IpPrefix.ipv6Default],
                 excluded: []
             )
-            return RoutePlan(ipv4: nil, ipv6: ipv6, dnsServers: nil, mtu: standbyMtu)
+            return RoutePlan(ipv4: nil, ipv6: ipv6, dnsServers: nil, mtu: standbyMtu, enforced: enforced)
         }
         // Transient state of a connect without protection: nothing captured.
-        return RoutePlan(ipv4: nil, ipv6: nil, dnsServers: nil, mtu: standbyMtu)
+        return RoutePlan(ipv4: nil, ipv6: nil, dnsServers: nil, mtu: standbyMtu, enforced: enforced)
     }
 
     // MARK: Tunnel
 
-    /// Final settings of a verified tunnel.
-    static func tunnelPlan(_ protection: SessionProtection, addressing: TunnelAddressing, learned: [IpPrefix]) -> RoutePlan {
+    /// MTU of plain WireGuard over a physical interface of `interfaceMtu` (0
+    /// or less: unknown). On one smaller than usual, 1420 would cut every
+    /// large packet in two, and some networks drop the pieces. Never larger
+    /// than 1420, whatever the interface: the rest of the way seldom takes
+    /// more. Never smaller than what IPv6 requires.
+    static func plainWireGuardMtu(interfaceMtu: Int32) -> Int {
+        guard interfaceMtu > 0 else { return wireGuardMtu }
+        return max(1280, min(wireGuardMtu, Int(interfaceMtu) - wireGuardOverhead))
+    }
+
+    /// Settings of a tunnel. `connecting`: those before the listed names were
+    /// looked up (`holdsUntilLookup`).
+    static func tunnelPlan(_ protection: SessionProtection, addressing: TunnelAddressing, learned: [IpPrefix],
+                           connecting: Bool = false) -> RoutePlan {
         let vpnDns = IpPrefix.hostPrefixes(addressing.dns)
         let split = protection.split
         let carriesIpv6 = addressing.ipv6 != nil && !protection.ipv4Only
+        let includesOnly = split.mode == .include && !(connecting && holdsUntilLookup(protection))
 
         // IPv4
         var ipv4Included: [IpPrefix]
         var ipv4Excluded: [IpPrefix] = []
-        if split.mode == .include {
-            // The provider's own sockets bypass the tunnel, so the endpoint
-            // stays inside the included ranges: other applications' traffic to
-            // the server address is tunnelled instead of leaking.
+        if includesOnly {
+            // macOS is expected to keep the provider's own sockets out of the
+            // tunnel (the engine drops its datagrams that come back), so the
+            // endpoint stays inside the included ranges: other applications'
+            // traffic to the server address is tunnelled instead of leaking.
             let pool = substitutes(split) ? [splitPool] : []
             ipv4Included = IpPrefix.normalize(
                 family(split.prefixes, ipv6: false) + family(learned, ipv6: false) + pool)
@@ -172,7 +237,7 @@ enum RoutePlanner {
         } else {
             let address = carriesIpv6 ? addressing.ipv6!.addressText : standbyIpv6Address
             let length = carriesIpv6 ? addressing.ipv6!.length : 128
-            if split.mode == .include {
+            if includesOnly {
                 var included = IpPrefix.normalize(family(split.prefixes, ipv6: true) + family(learned, ipv6: true))
                 for dns in family(vpnDns, ipv6: true) where !included.contains(dns) {
                     included.append(dns)
@@ -189,7 +254,8 @@ enum RoutePlanner {
                 )
             }
         }
-        var plan = RoutePlan(ipv4: ipv4, ipv6: ipv6, dnsServers: addressing.dns, mtu: addressing.mtu)
+        var plan = RoutePlan(ipv4: ipv4, ipv6: ipv6, dnsServers: addressing.dns, mtu: addressing.mtu,
+                             enforced: isEnforced(protection))
         // The system asks the resolvers with the most specific match only:
         // with "" alone, the physical ones match as well, and one of them
         // would give the real addresses when a VPN resolver is late.
@@ -198,6 +264,20 @@ enum RoutePlanner {
     }
 
     // MARK: Conversion
+
+    /// Under enforceRoutes, both halves of each family go with a default
+    /// route. Apple's documents disagree on whether the option protects a
+    /// default route from the more specific ones a network announces; it does
+    /// protect the others. The default route stays: it makes the tunnel the
+    /// primary interface. Every excluded range is more specific than a half.
+    static func includedRoutes(_ prefixes: [IpPrefix], enforced: Bool) -> [IpPrefix] {
+        guard enforced else { return prefixes }
+        return prefixes.flatMap { prefix -> [IpPrefix] in
+            guard prefix.length == 0 else { return [prefix] }
+            return [prefix] + (prefix.ipv6 ? ["::/1", "8000::/1"] : ["0.0.0.0/1", "128.0.0.0/1"])
+                .map { IpPrefix.make($0) }
+        }
+    }
 
     private static func ipv4Route(_ prefix: IpPrefix) -> NEIPv4Route {
         if prefix.length == 0 { return NEIPv4Route.default() }
@@ -220,14 +300,14 @@ enum RoutePlanner {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: tunnelRemoteAddress)
         if let family = plan.ipv4 {
             let ipv4 = NEIPv4Settings(addresses: [family.address], subnetMasks: [ipv4Mask(family.prefixLength)])
-            ipv4.includedRoutes = family.included.map { ipv4Route($0) }
+            ipv4.includedRoutes = includedRoutes(family.included, enforced: plan.enforced).map { ipv4Route($0) }
             ipv4.excludedRoutes = family.excluded.map { ipv4Route($0) }
             settings.ipv4Settings = ipv4
         }
         if let family = plan.ipv6 {
             let ipv6 = NEIPv6Settings(addresses: [family.address],
                                       networkPrefixLengths: [NSNumber(value: family.prefixLength)])
-            ipv6.includedRoutes = family.included.map { ipv6Route($0) }
+            ipv6.includedRoutes = includedRoutes(family.included, enforced: plan.enforced).map { ipv6Route($0) }
             ipv6.excludedRoutes = family.excluded.map { ipv6Route($0) }
             settings.ipv6Settings = ipv6
         }

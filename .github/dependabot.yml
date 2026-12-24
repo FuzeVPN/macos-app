@@ -19,7 +19,8 @@
 #   tools/dependency-pins.json, so only security updates are opened.
 # Not covered (no Dependabot ecosystem): the Flutter SDK clone pinned in the
 # workflows, the Go toolchain, Xcode, vcpkg ports, OpenSSL and OpenVPN 3; they
-# follow tools/dependency-pins.json and their advisories are tracked manually.
+# follow tools/dependency-pins.json. vulnerabilities.yml looks for the
+# advisories of the Go toolchain; the others are tracked manually.
 # "Dependabot security updates" must also be enabled in the repository
 # settings.
 version: 2

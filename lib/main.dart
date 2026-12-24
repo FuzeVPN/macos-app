@@ -4,6 +4,7 @@ import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart' show SemanticsBinding;
 
 import 'app_controller.dart';
 import 'app_exit.dart';
@@ -18,8 +19,18 @@ import 'core/window_bridge.dart';
 import 'l10n/app_localizations.dart';
 import 'l10n/framework_localizations.dart';
 
+/// macOS: Flutter does not read "Reduce motion" there, and its own animations
+/// (side menu, dialogs, menus) ask the binding, not [MediaQuery].
+mixin ReducedMotionBinding on SemanticsBinding {
+  @override
+  bool get disableAnimations =>
+      super.disableAnimations || WindowBridge.presentation.value.reduceMotion;
+}
+
+class _FuzeVpnBinding extends WidgetsFlutterBinding with ReducedMotionBinding {}
+
 Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
+  _FuzeVpnBinding();
   installGlobalErrorHandlers();
   final controller = AppController();
   final navigatorKey = GlobalKey<NavigatorState>();
@@ -39,6 +50,7 @@ Future<void> main() async {
       () => cleanUpForSessionEnd(controller),
     );
   }
+  await controller.loadMenuBarIcon();
   await TrayController(controller, onQuitRequested: confirmExit).initialize();
   runApp(FuzeVpnApp(controller: controller, navigatorKey: navigatorKey));
 }
@@ -97,11 +109,8 @@ Future<void> cleanUpForSessionEnd(
       controller.retainsBlockingProtection ||
       controller.runtimeVerificationPending;
   if (!portable || !engaged()) return;
-  final language = controller.language == AppLanguage.system
-      ? AppLanguageLocale.fromLocale(PlatformDispatcher.instance.locale)
-      : controller.language;
   await window.beginSessionEndCleanup(
-    AppStrings.forLanguage(language).text(
+    AppStrings.forLanguage(controller.language.resolved).text(
       'FuzeVPN arrête le VPN et retire ses protections avant la fin de la session.',
     ),
   );
@@ -156,12 +165,14 @@ class _FuzeVpnAppState extends State<FuzeVpnApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    unawaited(const WindowBridge().followPresentation());
     unawaited(_controller.initialize());
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    const WindowBridge().stopFollowingPresentation();
     if (widget.controller == null) {
       _controller.dispose();
     }
@@ -170,7 +181,11 @@ class _FuzeVpnAppState extends State<FuzeVpnApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _controller.renewSessionIfDue();
+    if (state != AppLifecycleState.resumed) return;
+    _controller.renewSessionIfDue();
+    _controller.refreshLocationsIfStale();
+    unawaited(_controller.refreshLaunchWithWindows());
+    unawaited(_controller.refreshNotificationPermission());
   }
 
   @override
@@ -185,18 +200,8 @@ class _FuzeVpnAppState extends State<FuzeVpnApp> with WidgetsBindingObserver {
       navigatorKey: widget.navigatorKey,
       title: BrandConfig.appName,
       debugShowCheckedModeBanner: false,
-      theme: AppTheme.light(
-        locale: AppStrings.resolveLocale(
-          _controller.language.locale ??
-              WidgetsBinding.instance.platformDispatcher.locale,
-        ),
-      ),
-      darkTheme: AppTheme.dark(
-        locale: AppStrings.resolveLocale(
-          _controller.language.locale ??
-              WidgetsBinding.instance.platformDispatcher.locale,
-        ),
-      ),
+      theme: AppTheme.light(locale: _controller.language.resolved.locale),
+      darkTheme: AppTheme.dark(locale: _controller.language.resolved.locale),
       themeMode: _controller.themeMode,
       locale: _controller.language.locale,
       supportedLocales: AppStrings.supportedLocales,
@@ -204,9 +209,92 @@ class _FuzeVpnAppState extends State<FuzeVpnApp> with WidgetsBindingObserver {
         AppLocalizations.delegate,
         ...appFrameworkLocalizationsDelegates,
       ],
-      localeResolutionCallback: (locale, supportedLocales) =>
-          AppStrings.resolveLocale(locale),
+      localeListResolutionCallback: (locales, supportedLocales) =>
+          AppLanguageLocale.fromLocales(locales).locale,
+      builder: (context, child) =>
+          _ApplicationMenu(child: _DisplayOptions(child: child!)),
       home: AppShell(controller: _controller),
     ),
+  );
+}
+
+/// macOS: gives the menu bar of the application the language of the interface,
+/// which the user can choose apart from the one of the system.
+class _ApplicationMenu extends StatefulWidget {
+  const _ApplicationMenu({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_ApplicationMenu> createState() => _ApplicationMenuState();
+}
+
+class _ApplicationMenuState extends State<_ApplicationMenu> {
+  Map<String, String>? _titles;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!PlatformFeatures.applicationMenu) return;
+    final material = MaterialLocalizations.of(context);
+    final titles = {
+      'about': context.tr('À propos de FuzeVPN'),
+      'settings': '${context.tr('Réglages')}…',
+      'services': context.tr('Services'),
+      'hide': context.tr('Masquer FuzeVPN'),
+      'hideOthers': context.tr('Masquer les autres'),
+      'showAll': context.tr('Tout afficher'),
+      'quit': context.tr('Quitter FuzeVPN'),
+      'edit': context.tr('Édition'),
+      'undo': context.tr('Annuler la saisie'),
+      'redo': context.tr('Rétablir la saisie'),
+      'cut': material.cutButtonLabel,
+      'copy': material.copyButtonLabel,
+      'paste': material.pasteButtonLabel,
+      'delete': context.tr('Supprimer'),
+      'selectAll': material.selectAllButtonLabel,
+      'view': context.tr('Présentation'),
+      'window': context.tr('Fenêtre'),
+      'close': context.tr('Fermer'),
+      'minimize': context.tr('Placer dans le Dock'),
+      'zoom': context.tr('Réduire/agrandir'),
+      'bringAllToFront': context.tr('Tout ramener au premier plan'),
+      'help': context.tr('Aide'),
+    };
+    if (mapEquals(titles, _titles)) return;
+    _titles = titles;
+    unawaited(const WindowBridge().setMenuTitles(titles));
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+/// Applies the display options of the system to every page and dialog: those
+/// Flutter reads by itself, and on macOS those the runner reports.
+class _DisplayOptions extends StatelessWidget {
+  const _DisplayOptions({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: WindowBridge.presentation,
+    child: child,
+    builder: (context, window, child) {
+      final media = MediaQuery.of(context);
+      final highContrast = media.highContrast || window.increaseContrast;
+      final theme = Theme.of(context);
+      return MediaQuery(
+        data: media.copyWith(
+          highContrast: highContrast,
+          disableAnimations: media.disableAnimations || window.reduceMotion,
+        ),
+        child: Theme(
+          data: highContrast ? AppTheme.highContrast(theme) : theme,
+          child: child!,
+        ),
+      );
+    },
   );
 }

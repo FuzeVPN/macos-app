@@ -76,6 +76,18 @@ VpnNotificationEvent? vpnNotificationEventFor({
   return null;
 }
 
+/// Whether a stop on purpose has just ended ([intentional], as above): what
+/// the last notification said, a connection or a stop that failed, is over.
+/// After an unexpected interruption the last one still informs the user.
+bool vpnNotificationIsOver({
+  required VpnStatus previous,
+  required VpnStatus current,
+  required bool intentional,
+}) =>
+    intentional &&
+    previous != VpnStatus.disconnected &&
+    current == VpnStatus.disconnected;
+
 /// The state badge drawn over the notification-area icon.
 enum TrayIconBadge {
   none('none'),
@@ -91,14 +103,18 @@ enum TrayIconBadge {
 }
 
 /// What the notification-area icon shows: the user sees the state without
-/// opening the window or hovering for the tooltip.
+/// opening the window or hovering for the tooltip. A tunnel connected from
+/// another account ([ofAnotherAccount]) has its settings, which this window
+/// does not know: it is not shown as protecting this one.
 TrayIconBadge trayIconBadgeFor({
   required VpnStatus status,
   required bool verificationPending,
   required bool initialized,
+  bool ofAnotherAccount = false,
 }) {
   if (verificationPending || !initialized) return TrayIconBadge.pending;
   return switch (status) {
+    VpnStatus.connected when ofAnotherAccount => TrayIconBadge.none,
     VpnStatus.connected => TrayIconBadge.protected,
     VpnStatus.preparing ||
     VpnStatus.connecting ||

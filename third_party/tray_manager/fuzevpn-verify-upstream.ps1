@@ -6,7 +6,8 @@
 # (https://pub.dev/api/archives/tray_manager-0.5.3.tar.gz): pass a downloaded
 # copy with -Archive, or -Download to fetch it into a new temporary directory.
 # Either way it is refused unless its SHA-256 is the pinned one.
-# Exit code 0: no undocumented difference. Windows PowerShell 5.1 and 7.
+# Exit code 0: no undocumented difference. Windows PowerShell 5.1, and
+# PowerShell 7 on Windows, macOS and Linux.
 [CmdletBinding()]
 param(
   [string]$Archive,
@@ -97,7 +98,9 @@ function Test-Omitted([string]$Path) {
 $work = Join-Path ([IO.Path]::GetTempPath()) ("tray-manager-upstream-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 try {
-  $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+  # On Windows the system tar, never the one of a Git or MSYS shell (GNU tar
+  # reads C:\ as a remote host); elsewhere the tar of the system.
+  $tar = if ($env:SystemRoot) { Join-Path $env:SystemRoot 'System32\tar.exe' } else { 'tar' }
   & $tar -xzf $Archive -C $work
   if ($LASTEXITCODE -ne 0) { throw "tar failed with exit code $LASTEXITCODE." }
 

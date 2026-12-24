@@ -369,10 +369,12 @@ String _localizedDeviceName(BuildContext context, VpnDevice device) =>
     : device.name;
 
 Future<void> _confirmRevocation(
-  BuildContext context,
+  BuildContext pageContext,
   AppController controller,
   VpnDevice device,
 ) async {
+  final context = _lastingContext(pageContext);
+  final userId = controller.profile?.userId;
   final isCurrentDevice = controller.isCurrentDevice(device);
   final confirmed = await _confirmVpnRemoval(
     context,
@@ -387,7 +389,7 @@ Future<void> _confirmRevocation(
               )
               .replaceAll('{device}', _localizedDeviceName(context, device)),
   );
-  if (confirmed != true || !context.mounted) return;
+  if (confirmed != true || controller.profile?.userId != userId) return;
 
   final result = await controller.revokeDevice(device);
   if (!context.mounted) return;

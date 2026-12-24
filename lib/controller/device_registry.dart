@@ -2,6 +2,19 @@
 import '../core/models.dart';
 import '../core/window_bridge.dart';
 
+/// How this PC knows which VPN server holds its device.
+enum DeviceServerEvidence {
+  /// Only from this PC's own records, which another client may have outdated.
+  recorded,
+
+  /// The service named the server, or the server answered this device.
+  confirmed,
+
+  /// A request that can move the device was sent and nothing has confirmed
+  /// its outcome: the device may be on either server.
+  uncertain,
+}
+
 /// The account's devices as last read from the server, and this PC's own
 /// binding among them. Owns the list, its loading state, the binding and the
 /// epochs that tell whether a device snapshot is still current; the
@@ -19,11 +32,37 @@ class DeviceRegistry {
   String? revokingDeviceId;
   String? errorMessage;
 
+  /// What a connection that needed the last refresh says when it got no
+  /// answer because of the network.
+  String? unreachableNotice;
+
   /// This PC's logical device on the account, as stored locally.
   String? currentDeviceId;
 
   /// A server binding kept in memory after the protected store refused it.
   String? unsavedDeviceId;
+
+  /// The account this PC's device belongs to. It outlives the session, like
+  /// the identity that enrolled the device.
+  ({String accountId, String deviceId})? owner;
+
+  /// How the server of this PC's device is known.
+  DeviceServerEvidence serverEvidence = DeviceServerEvidence.recorded;
+
+  /// The account on which a first WireGuard enrollment of this PC was sent
+  /// without an answer: it may hold a device this PC does not know of.
+  String? unansweredEnrollmentFor;
+
+  /// The same for a first AmneziaWG enrollment, and the server it named.
+  ({String accountId, Location location})? unansweredAmneziaWg;
+
+  /// This PC's device, when the user asked to remove it and the request got
+  /// no answer: the account may no longer hold it.
+  String? unansweredRemoval;
+
+  /// Ends with the requests in flight that can enroll or move this PC's
+  /// device, whatever their outcome.
+  Future<void> moving = Future.value();
 
   /// Bumped by each refresh: only the latest one may publish its result.
   int refreshEpoch = 0;
@@ -62,6 +101,14 @@ class DeviceRegistry {
   void bind(String? value) {
     invalidateSnapshots();
     if (value != unsavedDeviceId) unsavedDeviceId = null;
+    if (value != null) {
+      unansweredEnrollmentFor = null;
+      unansweredAmneziaWg = null;
+    }
+    if (value != currentDeviceId) {
+      serverEvidence = DeviceServerEvidence.recorded;
+      unansweredRemoval = null;
+    }
     currentDeviceId = value;
   }
 

@@ -7,8 +7,10 @@
 // done, then once with the result (kept 4 s); `collectSnapshot` encodes an
 // absent runtime locally and otherwise asks the running session
 // (`session.snapshot`), caching the reply 8 s for one consumer. Nothing here
-// starts, repairs or reconfigures the VPN.
+// starts, repairs or reconfigures the VPN. `copyDiagnostic`, macOS only, puts
+// the document on the clipboard of this Mac.
 
+import AppKit
 import FlutterMacOS
 import Foundation
 import NetworkExtension
@@ -109,9 +111,28 @@ final class DiagnosticsChannel {
             }
         case "collectSnapshot":
             collectSnapshot(result: result)
+        case "copyDiagnostic":
+            guard let text = call.arguments as? String, !text.isEmpty else {
+                result(FlutterError(code: "invalid_argument",
+                                    message: "Expected the text of the diagnostic.", details: nil))
+                return
+            }
+            if Self.copy(text, to: .general) {
+                result(nil)
+            } else {
+                result(FlutterError(code: "native_operation_failed",
+                                    message: "The clipboard refused the diagnostic.", details: nil))
+            }
         default:
             result(FlutterMethodNotImplemented)
         }
+    }
+
+    /// An ordinary copy reaches the other devices of the Apple account through
+    /// Universal Clipboard; this one stays on the Mac.
+    static func copy(_ text: String, to pasteboard: NSPasteboard) -> Bool {
+        _ = pasteboard.prepareForNewContents(with: .currentHostOnly)
+        return pasteboard.setString(text, forType: .string)
     }
 
     // MARK: collectSnapshot
@@ -206,7 +227,7 @@ final class DiagnosticsChannel {
     private static func collectSession(_ done: @escaping ([String: Any]) -> Void) {
         TunnelController.shared.send(method: TunnelMethod.sessionSnapshot, args: nil, secret: nil,
                                      timeout: 6) { reply in
-            done(Self.encodeSession(reply))
+            done(Self.encodeSession(reply, ruleArmed: TunnelController.shared.hasArmedRule))
         }
     }
 
@@ -214,8 +235,10 @@ final class DiagnosticsChannel {
     /// reply is either the Windows shape (`runtime`, `snapshot`, `checks`,
     /// optional `environment`) or a flat engine fragment (`protocol`,
     /// snapshot fields and `checks` at the top level). Unknown keys are
-    /// dropped here; Dart validates the values that remain.
-    private static func encodeSession(_ reply: Result<JSONValue, TunnelError>) -> [String: Any] {
+    /// dropped here; Dart validates the values that remain. The extension
+    /// sees the routing of the kill switch only: without the on-demand rule
+    /// (`ruleArmed`), nothing blocks nor restarts a session that ends.
+    static func encodeSession(_ reply: Result<JSONValue, TunnelError>, ruleArmed: Bool) -> [String: Any] {
         var runtime: [String: Any] = ["presence": "present", "cleanup_eligible": false,
                                       "protocol": "unknown", "collection_pending": false]
         guard case .success(let value) = reply, let object = value.objectValue else {
@@ -242,6 +265,8 @@ final class DiagnosticsChannel {
         for (key, item) in snapshotSource where snapshotKeys.contains(key) {
             snapshot[key] = item.anyValue
         }
+        let ruleMissing = snapshotSource["kill_switch_requested"]?.boolValue == true && !ruleArmed
+        if ruleMissing { snapshot["kill_switch_verified"] = false }
 
         var checks: [[String: Any]] = []
         var seen = Set<String>()
@@ -252,6 +277,7 @@ final class DiagnosticsChannel {
             seen.insert(id)
             var kept: [String: Any] = [:]
             for (key, field) in entry where checkKeys.contains(key) { kept[key] = field.anyValue }
+            if ruleMissing && id == "kill_switch" { kept["result"] = "failed" }
             checks.append(kept)
         }
         // The extension answered: the runtime is available. Checks it did
@@ -275,7 +301,9 @@ final class DiagnosticsChannel {
 
     // MARK: collectLocalDiagnostics
 
+    /// Main thread.
     private static func collectLocal(_ done: @escaping ([String: Any]) -> Void) {
+        let networkExtension = TunnelController.shared.diagnosticReport()
         let group = DispatchGroup()
         var observation: TunnelManagerProbe.Observation?
         group.enter()
@@ -294,6 +322,7 @@ final class DiagnosticsChannel {
             ]
             result["environment"] = Self.environment()
             result["runtime"] = Self.runtime(observation)
+            result["network_extension"] = networkExtension
             // No `service` fragment: macOS has no service control manager,
             // and the report treats a missing fragment as absent.
             result["native_log"] = NativeTrace.readMirror()

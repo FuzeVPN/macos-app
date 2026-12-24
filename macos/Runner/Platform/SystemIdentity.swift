@@ -68,6 +68,9 @@ enum PhysicalNetwork {
         return signatures.count == 1 ? signatures.first.map(digest) : nil
     }
 
+    /// Not anonymous: the few values a router address can take are quickly
+    /// tried. The digest stays on this Mac (automatic network memory);
+    /// anything that sends it needs a keyed digest first.
     private static func digest(_ value: String) -> String {
         SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }

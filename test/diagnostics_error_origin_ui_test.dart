@@ -456,10 +456,16 @@ class _AuditD09Headers implements HttpHeaders {
   @override
   void set(String name, Object value, {bool preserveHeaderCase = false}) {}
   @override
+  List<String>? operator [](String name) => null;
+  @override
+  DateTime? get date => null;
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _AuditD09Response implements HttpClientResponse {
+  @override
+  final headers = _AuditD09Headers();
   @override
   int get statusCode => 200;
   @override

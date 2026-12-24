@@ -91,9 +91,15 @@ final class DiagnosticsStoreChannel {
         channel.setMethodCallHandler { [weak self] call, result in
             self?.submit(call, result: result)
         }
-        purgeExpired()
-        // Maintenance when idle: expired payloads never outlive retention by
-        // more than a minute while the interface runs.
+    }
+
+    /// Purges, now and each idle minute, from the first session of an account
+    /// on: expired payloads never outlive retention by more than a minute
+    /// while the interface runs. Without a session there is no report: macOS
+    /// binds none as long as reports are not sent
+    /// (PlatformFeatures.diagnosticReports).
+    private func startMaintenance() {
+        guard idleTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 60, repeating: 60, leeway: .seconds(5))
         timer.setEventHandler { [weak self] in
@@ -102,6 +108,7 @@ final class DiagnosticsStoreChannel {
         }
         timer.resume()
         idleTimer = timer
+        purgeExpired()
     }
 
     private var queuedCount: Int {
@@ -116,10 +123,10 @@ final class DiagnosticsStoreChannel {
         queuedLock.unlock()
     }
 
-    /// Drops expired reports (network change, wake, idle). Skipped when the
-    /// worker is already saturated.
+    /// Drops expired reports (network change, wake, idle), once a session was
+    /// bound. Skipped when the worker is already saturated.
     func purgeExpired() {
-        guard queuedCount < 8 else { return }
+        guard idleTimer != nil, queuedCount < 8 else { return }
         enqueue(Job(method: "purge"), reply: nil)
     }
 
@@ -179,6 +186,7 @@ final class DiagnosticsStoreChannel {
             account = job.account
             fence.bind(generation)
             job.revision = fence.revision
+            if !account.isEmpty { startMaintenance() }
         } else {
             job.account = account
             if job.account.isEmpty {

@@ -7,7 +7,7 @@
 // It provides the engine's Platform services:
 //  * tunnel settings: every tun_builder_establish hands a plan, already
 //    checked against the activation contract, to the Swift settings handler
-//    and waits at most 10 s for the system's answer;
+//    and waits for its answer, until the session is stopped;
 //  * packet path: the provider's packet flow on one side, Core's end of an
 //    AF_UNIX SOCK_DGRAM socketpair on the other. Core frames packets with the
 //    4-byte address family prefix of OPENVPN_PLATFORM_MAC (tun_prefix), in
@@ -39,6 +39,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -47,6 +48,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -63,7 +65,11 @@ using fuzevpn::ovpn::SecureZero;
 using fuzevpn::ovpn::SettingsContext;
 using fuzevpn::ovpn::TunPlan;
 
-constexpr int64_t kSettingsWaitSeconds = 10;
+// The settings handler has its own bound, counted from the turn of the
+// settings among those asked before them. This one only covers an answer that
+// never comes.
+constexpr auto kSettingsAnswerBound = std::chrono::seconds(60);
+constexpr int64_t kSettingsWaitSliceMs = 100;
 constexpr size_t kPrefixBytes = 4;
 // Largest datagram Core may write: 64 KiB packet plus the prefix.
 constexpr size_t kBridgeBufferBytes = 65536 + kPrefixBytes;
@@ -75,6 +81,7 @@ constexpr size_t kMaximumKeyBytes = 64 * 1024;
 // A DNS question of the provider: 512-byte message, IPv6 and UDP headers.
 constexpr size_t kDnsQuestionBytes = 512 + 40 + 8;
 constexpr uint32_t kDnsExchangeMaximumMs = 5000;
+constexpr size_t kMaximumDnsExchanges = 16;
 
 // NSString of a C string from the engine; `fallback` for NULL or invalid
 // UTF-8 (never nil, which a dictionary literal would refuse).
@@ -82,6 +89,21 @@ NSString *Name(const char *text, NSString *fallback) {
     if (text == nullptr) return fallback;
     NSString *result = [NSString stringWithUTF8String:text];
     return result != nil ? result : fallback;
+}
+
+NSDictionary<NSString *, NSString *> *AttemptFields(
+    const std::optional<fuzevpn::ovpn::AttemptRecord> &attempt) {
+    if (!attempt) return nil;
+    return @{
+        @"stage" : Name(fuzevpn::ovpn::OpenVpnDiagnosticStageName(attempt->state.stage), @"starting"),
+        @"last_event" : Name(attempt->state.last_event, @"none"),
+        @"first_error" : Name(attempt->state.first_error, @"none"),
+        @"last_error" : Name(attempt->state.last_error, @"none"),
+        @"failure_before_stop" : Name(attempt->failure, @"none"),
+        @"reconnects" : [NSString stringWithFormat:@"%u", attempt->state.reconnects],
+        @"engine_connect_ms" : [NSString stringWithFormat:@"%llu",
+                                static_cast<unsigned long long>(attempt->connect_ms)],
+    };
 }
 
 // UTF-8 bytes of `value`, embedded NUL characters included, so that the
@@ -202,7 +224,7 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
           buffer_(kBridgeBufferBytes),
           outbound_(kBridgeBufferBytes) {}
 
-    ~PacketBridge() { Detach(); }
+    ~PacketBridge() { Detach(true); }
 
     PacketBridge(const PacketBridge &) = delete;
     PacketBridge &operator=(const PacketBridge &) = delete;
@@ -214,7 +236,7 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
 
     // New socketpair for Core; Core owns (and closes) the returned end.
     int Attach() {
-        Detach();
+        Detach(false);
         int pair[2] = {-1, -1};
         if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) != 0) return -1;
         const int local = pair[0];
@@ -246,6 +268,12 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
             std::lock_guard<std::mutex> lock(mutex_);
             fd_ = local;
             source_ = source;
+            session_ = true;
+            NSArray<NSData *> *packets = held_packets_;
+            NSArray<NSNumber *> *protocols = held_protocols_;
+            held_packets_ = nil;
+            held_protocols_ = nil;
+            if (packets != nil) ForwardLocked(packets, protocols);
             if (!reading_) {
                 reading_ = true;
                 start_reading = true;
@@ -255,11 +283,18 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
         return core;
     }
 
-    // Idempotent. Pending packet-flow reads end the read loop by themselves.
-    void Detach() {
+    // Idempotent. A pending packet-flow read cannot be cancelled and takes one
+    // more batch: kept for the next attach while Core reconnects, lost when
+    // the session is over.
+    void Detach(bool session_over) {
         dispatch_source_t source = nil;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (session_over) {
+                session_ = false;
+                held_packets_ = nil;
+                held_protocols_ = nil;
+            }
             if (fd_ < 0) return;
             fd_ = -1;
             source = source_;
@@ -292,71 +327,43 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
         }];
     }
 
-    // System to Core: prefix, then one datagram per packet. A full or
-    // congested bridge drops the packet, as a congested link would.
+    // False when the bridge is detached: the packets that follow wait in the
+    // system.
     bool DeliverToCore(NSArray<NSData *> *packets, NSArray<NSNumber *> *protocols) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (fd_ < 0) {
             reading_ = false;
+            if (session_) {
+                held_packets_ = packets;
+                held_protocols_ = protocols;
+            }
             return false;
         }
-        const bool drop_ipv6 = drop_ipv6_.load();
-        const int32_t gate = split_gate_.load();
-        const NSUInteger count = MIN(packets.count, protocols.count);
-        for (NSUInteger index = 0; index < count; ++index) {
-            NSData *packet = packets[index];
-            const int protocol = protocols[index].intValue;
-            const NSUInteger length = packet.length;
-            if (length == 0 || length > kBridgeBufferBytes - kPrefixBytes) continue;
-            const unsigned version = static_cast<const uint8_t *>(packet.bytes)[0] >> 4;
-            if (protocol == AF_INET) {
-                if (version != 4) continue;
-            } else if (protocol == AF_INET6) {
-                if (version != 6 || drop_ipv6) continue;
-            } else {
-                continue;
-            }
-            if (gate < 0) {
-                (void)SendLocked(packet.bytes, length, protocol);
-                continue;
-            }
-            // The gate may rewrite the packet: it works on a copy.
-            std::memcpy(outbound_.data(), packet.bytes, length);
-            const int32_t passed = fuze_split_outbound(gate, outbound_.data(), length);
-            if (passed > 0) (void)SendLocked(outbound_.data(), static_cast<size_t>(passed), protocol);
-        }
+        ForwardLocked(packets, protocols);
         return true;
     }
 
     // One question of the provider to Core, then its reply (`reply`), or
-    // false without one by `timeout_ms`. One exchange at a time: the wait
-    // for a previous one counts against the same timeout. Never on the
-    // bridge queue, which delivers the reply.
+    // false without one by `timeout_ms`. Never on the bridge queue, which
+    // delivers the reply.
     bool ExchangeDns(const uint8_t *question, size_t length, int protocol, uint32_t timeout_ms,
                      std::vector<uint8_t> *reply) {
         if (question == nullptr || length == 0 || reply == nullptr) return false;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-        std::unique_lock<std::timed_mutex> serial(exchange_serial_, std::defer_lock);
-        if (!serial.try_lock_until(deadline)) return false;
+        DnsExchange exchange{question, length, {}};
         {
             std::lock_guard<std::mutex> lock(exchange_mutex_);
-            exchange_question_.assign(question, question + length);
-            exchange_reply_.clear();
-            exchange_done_ = false;
+            if (exchanges_.size() >= kMaximumDnsExchanges) return false;
+            exchanges_.push_back(&exchange);
+            exchange_armed_.store(true, std::memory_order_release);
         }
-        exchange_armed_.store(true, std::memory_order_release);
-        bool answered = false;
-        if (SendToCore(question, length, protocol)) {
-            std::unique_lock<std::mutex> lock(exchange_mutex_);
-            answered = exchange_cv_.wait_until(lock, deadline, [this] { return exchange_done_; });
-            if (answered) *reply = std::move(exchange_reply_);
-        }
-        exchange_armed_.store(false, std::memory_order_release);
-        std::lock_guard<std::mutex> lock(exchange_mutex_);
-        exchange_question_.clear();
-        exchange_reply_.clear();
-        exchange_done_ = false;
-        return answered;
+        const bool sent = SendToCore(question, length, protocol);
+        std::unique_lock<std::mutex> lock(exchange_mutex_);
+        if (sent) exchange_cv_.wait_until(lock, deadline, [&exchange] { return !exchange.reply.empty(); });
+        exchanges_.erase(std::find(exchanges_.begin(), exchanges_.end(), &exchange));
+        exchange_armed_.store(!exchanges_.empty(), std::memory_order_release);
+        *reply = std::move(exchange.reply);
+        return !reply->empty();
     }
 
     // Core to system, on the bridge queue: strip the prefix, check it
@@ -418,6 +425,37 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
     }
 
   private:
+    // System to Core, with `mutex_` held and the bridge attached: prefix, then
+    // one datagram per packet. A full or congested bridge drops the packet, as
+    // a congested link would.
+    void ForwardLocked(NSArray<NSData *> *packets, NSArray<NSNumber *> *protocols) {
+        const bool drop_ipv6 = drop_ipv6_.load();
+        const int32_t gate = split_gate_.load();
+        const NSUInteger count = MIN(packets.count, protocols.count);
+        for (NSUInteger index = 0; index < count; ++index) {
+            NSData *packet = packets[index];
+            const int protocol = protocols[index].intValue;
+            const NSUInteger length = packet.length;
+            if (length == 0 || length > kBridgeBufferBytes - kPrefixBytes) continue;
+            const unsigned version = static_cast<const uint8_t *>(packet.bytes)[0] >> 4;
+            if (protocol == AF_INET) {
+                if (version != 4) continue;
+            } else if (protocol == AF_INET6) {
+                if (version != 6 || drop_ipv6) continue;
+            } else {
+                continue;
+            }
+            if (gate < 0) {
+                (void)SendLocked(packet.bytes, length, protocol);
+                continue;
+            }
+            // The gate may rewrite the packet: it works on a copy.
+            std::memcpy(outbound_.data(), packet.bytes, length);
+            const int32_t passed = fuze_split_outbound(gate, outbound_.data(), length);
+            if (passed > 0) (void)SendLocked(outbound_.data(), static_cast<size_t>(passed), protocol);
+        }
+    }
+
     // One prefixed datagram to Core, with `mutex_` held and the bridge
     // attached. False when it was not sent.
     bool SendLocked(const void *packet, size_t length, int protocol) {
@@ -445,27 +483,37 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
         return SendLocked(packet, length, protocol);
     }
 
-    // Bridge queue: true when `packet` answers the exchange in progress.
-    // UDP from port 53 to the question's source port is checked here; the
-    // engine checks the addresses, the ports and the DNS ID.
+    // A question of the provider without its reply yet. The thread that asks
+    // owns both.
+    struct DnsExchange {
+        const uint8_t *question;
+        size_t length;
+        std::vector<uint8_t> reply;
+    };
+
+    // Bridge queue: true when `packet` answers an exchange in progress. UDP
+    // from port 53 to the question's source port is checked here; the engine
+    // checks the addresses, the ports and the DNS ID.
     bool TakeDnsReply(const uint8_t *packet, size_t length) {
         try {
-            std::lock_guard<std::mutex> lock(exchange_mutex_);
-            if (exchange_done_ || exchange_question_.empty()) return false;
             const size_t udp = UdpOffset(packet, length);
-            const size_t asked = UdpOffset(exchange_question_.data(), exchange_question_.size());
-            if (udp == 0 || asked == 0 || packet[udp] != 0 || packet[udp + 1] != 53 ||
-                std::memcmp(packet + udp + 2, exchange_question_.data() + asked, 2) != 0)
-                return false;
-            std::vector<uint8_t> payload(length);
-            const int32_t taken = fuze_dns_packet_reply(exchange_question_.data(), exchange_question_.size(), packet,
-                                                        length, payload.data(), payload.size());
-            if (taken <= 0) return false;
-            payload.resize(static_cast<size_t>(taken));
-            exchange_reply_ = std::move(payload);
-            exchange_done_ = true;
-            exchange_cv_.notify_all();
-            return true;
+            if (udp == 0 || packet[udp] != 0 || packet[udp + 1] != 53) return false;
+            std::lock_guard<std::mutex> lock(exchange_mutex_);
+            for (DnsExchange *exchange : exchanges_) {
+                const size_t asked = UdpOffset(exchange->question, exchange->length);
+                if (!exchange->reply.empty() || asked == 0 ||
+                    std::memcmp(packet + udp + 2, exchange->question + asked, 2) != 0)
+                    continue;
+                std::vector<uint8_t> payload(length);
+                const int32_t taken = fuze_dns_packet_reply(exchange->question, exchange->length, packet, length,
+                                                            payload.data(), payload.size());
+                if (taken <= 0) continue;
+                payload.resize(static_cast<size_t>(taken));
+                exchange->reply = std::move(payload);
+                exchange_cv_.notify_all();
+                return true;
+            }
+            return false;
         } catch (...) {
             return false;
         }
@@ -483,14 +531,16 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
     int fd_ = -1;
     dispatch_source_t source_ = nil;
     bool reading_ = false;
-    // The provider's DNS exchange: one at a time (`exchange_serial_`); the
-    // question, the reply and its state under `exchange_mutex_`.
-    std::timed_mutex exchange_serial_;
+    // From the first attach of a session to its end.
+    bool session_ = false;
+    // The batch read since Core started to reconnect.
+    NSArray<NSData *> *held_packets_ = nil;
+    NSArray<NSNumber *> *held_protocols_ = nil;
+    // The provider's DNS exchanges in progress, and their replies, under
+    // `exchange_mutex_`; `exchange_armed_` while there is one.
     std::mutex exchange_mutex_;
     std::condition_variable exchange_cv_;
-    std::vector<uint8_t> exchange_question_;
-    std::vector<uint8_t> exchange_reply_;
-    bool exchange_done_ = false;
+    std::vector<DnsExchange *> exchanges_;
     std::atomic<bool> exchange_armed_{false};
 };
 
@@ -507,8 +557,7 @@ NS_ASSUME_NONNULL_BEGIN
                         ipv6Address:(nullable NSString *)ipv6Address
                    ipv6PrefixLength:(NSInteger)ipv6PrefixLength
                         carriesIPv6:(BOOL)carriesIPv6
-                                mtu:(NSInteger)mtu
-                          strictDNS:(BOOL)strictDNS;
+                                mtu:(NSInteger)mtu;
 @end
 
 @implementation FZOpenVPNTunnelPlan
@@ -518,8 +567,7 @@ NS_ASSUME_NONNULL_BEGIN
                         ipv6Address:(nullable NSString *)ipv6Address
                    ipv6PrefixLength:(NSInteger)ipv6PrefixLength
                         carriesIPv6:(BOOL)carriesIPv6
-                                mtu:(NSInteger)mtu
-                          strictDNS:(BOOL)strictDNS {
+                                mtu:(NSInteger)mtu {
     self = [super init];
     if (self) {
         _ipv4Address = [ipv4Address copy];
@@ -528,7 +576,6 @@ NS_ASSUME_NONNULL_BEGIN
         _ipv6PrefixLength = ipv6PrefixLength;
         _carriesIPv6 = carriesIPv6;
         _mtu = mtu;
-        _strictDNS = strictDNS;
     }
     return self;
 }
@@ -571,7 +618,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithSucceeded:(BOOL)succeeded
                              code:(NSString *)code
                             stage:(nullable NSString *)stage
-                   attemptStarted:(BOOL)attemptStarted;
+                   attemptStarted:(BOOL)attemptStarted
+                          attempt:(nullable NSDictionary<NSString *, NSString *> *)attempt;
 @end
 
 @implementation FZOpenVPNOutcome
@@ -579,13 +627,15 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithSucceeded:(BOOL)succeeded
                              code:(NSString *)code
                             stage:(nullable NSString *)stage
-                   attemptStarted:(BOOL)attemptStarted {
+                   attemptStarted:(BOOL)attemptStarted
+                          attempt:(nullable NSDictionary<NSString *, NSString *> *)attempt {
     self = [super init];
     if (self) {
         _succeeded = succeeded;
         _code = [code copy];
         _stage = [stage copy];
         _attemptStarted = attemptStarted;
+        _attempt = [attempt copy];
     }
     return self;
 }
@@ -610,9 +660,10 @@ class BridgePlatform final : public fuzevpn::ovpn::Platform {
           end_(end),
           index_(index) {}
 
-    ~BridgePlatform() override { bridge_->Detach(); }
+    ~BridgePlatform() override { bridge_->Detach(true); }
 
-    bool ApplyTunnelSettings(const TunPlan &plan, const SettingsContext &context) override {
+    bool ApplyTunnelSettings(const TunPlan &plan, const SettingsContext &context,
+                             const std::function<bool()> &abandoned) override {
         if (settings_ == nil || plan.addresses4.empty()) return false;
         const auto &ipv4 = plan.addresses4.front();
         const bool carries_ipv6 =
@@ -631,8 +682,7 @@ class BridgePlatform final : public fuzevpn::ovpn::Platform {
                                                  ipv6Address:ipv6_address
                                             ipv6PrefixLength:ipv6_prefix
                                                  carriesIPv6:carries_ipv6 ? YES : NO
-                                                         mtu:plan.mtu > 0 ? plan.mtu : 1500
-                                                   strictDNS:plan.strict_dns ? YES : NO];
+                                                         mtu:plan.mtu > 0 ? plan.mtu : 1500];
         // The drop rule is in force before the bridge of these settings
         // carries its first packet.
         bridge_->SetDropIpv6(!carries_ipv6);
@@ -642,9 +692,11 @@ class BridgePlatform final : public fuzevpn::ovpn::Platform {
             applied->store(accepted == YES);
             dispatch_semaphore_signal(done);
         });
-        const dispatch_time_t limit =
-            dispatch_time(DISPATCH_TIME_NOW, kSettingsWaitSeconds * static_cast<int64_t>(NSEC_PER_SEC));
-        if (dispatch_semaphore_wait(done, limit) != 0) return false;
+        const auto limit = std::chrono::steady_clock::now() + kSettingsAnswerBound;
+        const int64_t slice = kSettingsWaitSliceMs * static_cast<int64_t>(NSEC_PER_MSEC);
+        while (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, slice)) != 0) {
+            if (abandoned() || std::chrono::steady_clock::now() >= limit) return false;
+        }
         return applied->load();
     }
 
@@ -675,7 +727,7 @@ class BridgePlatform final : public fuzevpn::ovpn::Platform {
 
     void SetSplitGate(int32_t gate) { bridge_->SetSplitGate(gate); }
 
-    void DetachPacketBridge() override { bridge_->Detach(); }
+    void DetachPacketBridge(bool session_over) override { bridge_->Detach(session_over); }
 
     void PeerHealthChanged(bool healthy) override {
         if (health_ != nil) health_(healthy ? YES : NO);
@@ -753,7 +805,8 @@ class BridgePlatform final : public fuzevpn::ovpn::Platform {
             return [[FZOpenVPNOutcome alloc] initWithSucceeded:NO
                                                           code:@"openvpn_profile_rejected"
                                                          stage:nil
-                                                attemptStarted:NO];
+                                                attemptStarted:NO
+                                                       attempt:nil];
         }
         BOOL (^cancel)(void) = cancelRequested;
         BOOL (^start)(void) = willStart;
@@ -770,14 +823,16 @@ class BridgePlatform final : public fuzevpn::ovpn::Platform {
         return [[FZOpenVPNOutcome alloc] initWithSucceeded:outcome.succeeded ? YES : NO
                                                       code:code
                                                      stage:stage
-                                            attemptStarted:outcome.attempt_started ? YES : NO];
+                                            attemptStarted:outcome.attempt_started ? YES : NO
+                                                   attempt:AttemptFields(outcome.attempt)];
     } catch (...) {
         // Exception text may contain profile material: only the stage leaves.
         SecureErase(&key);
         return [[FZOpenVPNOutcome alloc] initWithSucceeded:NO
                                                       code:@"openvpn_connection_failed"
                                                      stage:@"openvpn_native_exception"
-                                            attemptStarted:YES];
+                                            attemptStarted:YES
+                                                   attempt:nil];
     }
 }
 
@@ -880,21 +935,11 @@ class BridgePlatform final : public fuzevpn::ovpn::Platform {
     }
 }
 
-- (NSDictionary<NSString *, id> *)diagnostics {
+- (uint32_t)reconnects {
     try {
-        const fuzevpn::ovpn::EngineDiagnostics value = _engine->Diagnostics();
-        return @{
-            @"stage" : Name(fuzevpn::ovpn::OpenVpnDiagnosticStageName(value.attempt.stage), @"unknown"),
-            @"last_event" : Name(value.attempt.last_event, @"none"),
-            @"first_error" : Name(value.attempt.first_error, @"none"),
-            @"last_error" : Name(value.attempt.last_error, @"none"),
-            @"tun_failure" : Name(value.tun_failure, @"none"),
-            @"reconnects" : @(value.attempt.reconnects),
-            @"connected" : @(value.connected ? YES : NO),
-            @"running" : @(value.running ? YES : NO),
-        };
+        return _engine->Reconnects();
     } catch (...) {
-        return @{};
+        return 0;
     }
 }
 

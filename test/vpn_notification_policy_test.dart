@@ -160,6 +160,15 @@ void main() {
     expect(
       trayIconBadgeFor(
         status: VpnStatus.connected,
+        verificationPending: false,
+        initialized: true,
+        ofAnotherAccount: true,
+      ),
+      TrayIconBadge.none,
+    );
+    expect(
+      trayIconBadgeFor(
+        status: VpnStatus.connected,
         verificationPending: true,
         initialized: true,
       ),

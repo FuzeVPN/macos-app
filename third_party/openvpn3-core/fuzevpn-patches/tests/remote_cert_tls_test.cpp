@@ -4,6 +4,8 @@
 // enforced through SSLConfigAPI::load(), so a server certificate from the
 // trusted CA without the TLS server role is refused. Affected Core versions
 // (3.4 through 3.11.7 and master before the 3.11.8 merge) accepted it.
+// "verify-x509-name" is checked the same way: a server certificate of the
+// trusted CA for another name must be refused too.
 //
 // All key material is generated at run time; no private key is stored in the
 // repository. Build with the definitions of fuzevpn_openvpn_core
@@ -245,7 +247,8 @@ bool Connect(Endpoint &client, Endpoint &server)
 }
 
 // The exact certificate-related directives of the FuzeVPN client profile
-// (windows/runner/openvpn_core_module.cpp).
+// (Windows: windows/runner/openvpn_core_module.cpp; macOS:
+// macos/PacketTunnel/OpenVPN/FZOpenVPNProfile.hpp).
 const std::string kClientDirectives = "client\nremote-cert-tls server\nverify-x509-name vpn.test name\n";
 const std::string kServerAuth = "TLS Web Server Authentication";
 
@@ -300,6 +303,12 @@ void EnforcedDuringHandshake()
     Check(HandshakeWithServer(pki, no_eku, "client\nverify-x509-name vpn.test name\n", nullptr),
           "control: without remote-cert-tls a server certificate without EKU connects");
 
+    const auto other_name = pki.Issue("other.vpn.test", 14, "critical,digitalSignature", "serverAuth");
+    Check(!HandshakeWithServer(pki, other_name, kClientDirectives, "verify-x509-name failed"),
+          "server certificate of the same CA for another name is refused");
+    Check(HandshakeWithServer(pki, other_name, "client\nremote-cert-tls server\n", nullptr),
+          "control: without verify-x509-name a server certificate for another name connects");
+
     SSLFactoryAPI::set_log_level(level);
 }
 
@@ -312,9 +321,9 @@ int main()
     EnforcedDuringHandshake();
     if (failures)
     {
-        std::cerr << failures << " remote-cert-tls check(s) failed\n";
+        std::cerr << failures << " server certificate check(s) failed\n";
         return EXIT_FAILURE;
     }
-    std::cout << "remote-cert-tls enforced (CVE-2026-106017 fixed)\n";
+    std::cout << "remote-cert-tls (CVE-2026-106017 fixed) and verify-x509-name enforced\n";
     return EXIT_SUCCESS;
 }

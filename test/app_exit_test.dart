@@ -187,19 +187,28 @@ Future<void> _close(WidgetTester tester, _Controller controller) async {
 
 final _quit = find.byKey(const ValueKey('exit-quit'));
 final _disconnect = find.byKey(const ValueKey('exit-disconnect'));
+const _persists = ValueKey('exit-protection-persists');
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('fuzevpn/window');
   late int quitCalls;
+  // Quit calls that only hide the window until the Disconnect ends.
+  late int finishingCalls;
   late bool failQuit;
 
   setUp(() {
     quitCalls = 0;
+    finishingCalls = 0;
     failQuit = false;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
           if (call.method == 'quit') {
+            final arguments = call.arguments;
+            if (arguments is Map && arguments['finishingDisconnect'] == true) {
+              finishingCalls++;
+              return null;
+            }
             quitCalls++;
             if (failQuit) throw PlatformException(code: 'window_quit_failed');
           }
@@ -266,6 +275,75 @@ void main() {
       await _close(tester, controller);
     });
   }
+
+  testWidgets('macOS: Quit during a Disconnect waits for its end, which the '
+      'application itself carries out', (tester) async {
+    withHostPlatform(HostPlatform.macos);
+    final controller = _Controller()..block();
+    unawaited(controller.disconnectVpn());
+    await _open(tester, controller);
+    expect(find.text(_stoppingText), findsOneWidget);
+    expect(find.byKey(_persists), findsNothing);
+
+    await tester.tap(_quit);
+    await _advance(tester);
+    expect(quitCalls, 0);
+    expect(find.byType(AlertDialog), findsOneWidget);
+    // Quitting anyway is still possible, with its consequence.
+    expect(find.byKey(_persists), findsOneWidget);
+    expect(tester.widget<FilledButton>(_quit).onPressed, isNotNull);
+
+    controller.stopSucceeds();
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(quitCalls, 1);
+    expect(finishingCalls, 0);
+    await _close(tester, controller);
+  });
+
+  testWidgets('macOS: Quit during a Disconnect that fails keeps the window '
+      'with the reason', (tester) async {
+    withHostPlatform(HostPlatform.macos);
+    final controller = _Controller()..block();
+    unawaited(controller.disconnectVpn());
+    await _open(tester, controller);
+    await tester.tap(_quit);
+    await _advance(tester);
+
+    controller.stopFails();
+    await tester.pumpAndSettle();
+    expect(quitCalls, 0);
+    expect(find.text(_stillBlockedText), findsOneWidget);
+    expect(find.byKey(_persists), findsOneWidget);
+    expect(tester.widget<OutlinedButton>(_disconnect).onPressed, isNotNull);
+
+    await tester.tap(_quit);
+    await tester.pumpAndSettle();
+    expect(quitCalls, 1);
+    expect(finishingCalls, 0);
+    await _close(tester, controller);
+  });
+
+  testWidgets('macOS: Quit pressed again during a Disconnect hides the window '
+      'and quits once the Disconnect ends', (tester) async {
+    withHostPlatform(HostPlatform.macos);
+    final controller = _Controller()..block();
+    unawaited(controller.disconnectVpn());
+    await _open(tester, controller);
+    await tester.tap(_quit);
+    await _advance(tester);
+    await tester.tap(_quit);
+    await _advance(tester);
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(finishingCalls, 1);
+    expect(quitCalls, 0);
+
+    controller.stopSucceeds();
+    await tester.pumpAndSettle();
+    expect(quitCalls, 1);
+    expect(finishingCalls, 1);
+    await _close(tester, controller);
+  });
 
   testWidgets('installed: a healthy tunnel keeps the plain confirmation and '
       'quitting leaves it to the service', (tester) async {

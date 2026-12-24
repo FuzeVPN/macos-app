@@ -6,6 +6,9 @@
 // exchange is supplied by the caller (DirectResolver on the physical
 // network, or the tunnel itself for split-tunnel domains). This is
 // intentionally not a general-purpose DNS client or proxy.
+//
+// The split-tunnel domains use `lookUpFamily` only: SplitDomainRoutes asks
+// again for what got no answer.
 
 import Foundation
 
@@ -18,21 +21,26 @@ enum BootstrapDNS {
         var ipv6: Bool
         var bytes: [UInt8]  // 4 or 16 bytes
 
-        var text: String {
+        /// The /32 or /128 of this address.
+        var host: IpPrefix {
             var prefix = IpPrefix()
             prefix.ipv6 = ipv6
             var padded = bytes
             if padded.count < 16 { padded += [UInt8](repeating: 0, count: 16 - padded.count) }
             prefix.bytes = padded
             prefix.length = IpPrefix.bits(ipv6)
-            return prefix.addressText
+            return prefix
         }
+
+        var text: String { host.addressText }
     }
 
     enum Response {
         case invalid
         case truncated
         case valid
+        /// The name does not exist.
+        case absent
     }
 
     enum LookupFamily {
@@ -43,8 +51,10 @@ enum BootstrapDNS {
 
     // MARK: Names
 
-    /// Lowercase LDH name without trailing dot (CanonicalHost).
-    static func canonicalHost(_ input: String) -> String? {
+    /// Lowercase LDH name without trailing dot (CanonicalHost). `underscore`:
+    /// the name may have some, as those of the split-tunnel domains and the
+    /// targets of aliases, but no host of the API or of a VPN server.
+    static func canonicalHost(_ input: String, underscore: Bool = false) -> String? {
         var bytes = Array(input.utf8)
         guard !bytes.isEmpty, bytes.count <= 254 else { return nil }
         if bytes.last == UInt8(ascii: ".") { bytes.removeLast() }
@@ -57,7 +67,8 @@ enum BootstrapDNS {
                   label.first != UInt8(ascii: "-"), label.last != UInt8(ascii: "-") else { return nil }
             for c in label {
                 let allowed = (c >= UInt8(ascii: "a") && c <= UInt8(ascii: "z")) ||
-                    (c >= UInt8(ascii: "0") && c <= UInt8(ascii: "9")) || c == UInt8(ascii: "-")
+                    (c >= UInt8(ascii: "0") && c <= UInt8(ascii: "9")) || c == UInt8(ascii: "-") ||
+                    (underscore && c == UInt8(ascii: "_"))
                 if !allowed { return nil }
             }
         }
@@ -71,7 +82,7 @@ enum BootstrapDNS {
     }
 
     static func query(id: UInt16, ipv6: Bool, host requested: String) -> [UInt8] {
-        guard let host = canonicalHost(requested) else { return [] }
+        guard let host = canonicalHost(requested, underscore: true) else { return [] }
         var result: [UInt8] = []
         for value in [id, UInt16(0x0100), 1, 0, 0, 0] { put16(&result, value) }
         for label in host.utf8.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false) {
@@ -157,12 +168,11 @@ enum BootstrapDNS {
         }
     }
 
-    /// VPN endpoints may legitimately use private or ULA addresses.
+    /// VPN endpoints may legitimately use private or ULA addresses. The
+    /// engine takes no loopback, link-local or IPv4-mapped one: such an
+    /// answer, typical of a filtering resolver, counts as none.
     static func isEndpointAddress(_ address: Address) -> Bool {
-        if address.ipv6 {
-            return address.bytes[0] != 0xff && address.bytes.contains { $0 != 0 }
-        }
-        return address.bytes[0] != 0 && address.bytes[0] < 224
+        !address.host.isNonUnicastOrLocal
     }
 
     // MARK: Parsing
@@ -175,19 +185,24 @@ enum BootstrapDNS {
         addresses: inout [Address], alias: inout String
     ) -> Response {
         alias = ""
-        guard let host = canonicalHost(requested) else { return .invalid }
+        guard let host = canonicalHost(requested, underscore: true) else { return .invalid }
         guard data.count >= 12, data.count <= maximumResponse else { return .invalid }
         var offset = 0
         guard let receivedId = read16(data, &offset), let flags = read16(data, &offset),
               let questions = read16(data, &offset), let answers = read16(data, &offset),
               read16(data, &offset) != nil, read16(data, &offset) != nil,
-              receivedId == id, flags & 0xf80f == 0x8000, questions == 1, answers <= 128 else {
+              receivedId == id, flags & 0xf800 == 0x8000, questions == 1, answers <= 128 else {
             return .invalid
         }
         guard let question = readName(data, &offset), question == host,
               let type = read16(data, &offset), type == (ipv6 ? 28 : 1),
               let recordClass = read16(data, &offset), recordClass == 1 else {
             return .invalid
+        }
+        switch flags & 0x000f {
+        case 0: break
+        case 3: return .absent
+        default: return .invalid
         }
         if flags & 0x0200 != 0 { return .truncated }
 
@@ -243,7 +258,7 @@ enum BootstrapDNS {
             if !addresses.contains(candidate) { addresses.append(candidate) }
         }
         if candidates.isEmpty && chain.count > 1 {
-            guard let canonical = canonicalHost(chain[chain.count - 1]) else { return .invalid }
+            guard let canonical = canonicalHost(chain[chain.count - 1], underscore: true) else { return .invalid }
             alias = canonical
         }
         return .valid
@@ -254,41 +269,53 @@ enum BootstrapDNS {
     /// One exchange: query bytes, TCP flag, deadline (monotonic ms) -> reply.
     typealias Exchange = (_ query: [UInt8], _ tcp: Bool, _ deadline: UInt64) -> [UInt8]?
 
-    /// LookupServer: one configured server, both families unless restricted.
-    /// Each exchange gets at most `attemptMs` of the deadline.
-    static func lookupServer(
-        host: String, publicOnly: Bool, deadline: UInt64, family: LookupFamily,
-        maximumAddresses: Int, attemptMs: UInt64 = 1000, exchange: Exchange, addresses: inout [Address]
+    /// The addresses of one family that one server gives to a name, through
+    /// incomplete CNAME answers. Each exchange gets at most `attemptMs` of the
+    /// deadline. False without a usable answer: a name that has no address of
+    /// this family, or does not exist, is an answer.
+    static func lookUpFamily(
+        host: String, ipv6: Bool, publicOnly: Bool, deadline: UInt64, maximumAddresses: Int,
+        attemptMs: UInt64, exchange: Exchange, addresses: inout [Address]
     ) -> Bool {
-        for ipv6 in [false, true] {
-            if ipv6 ? family == .ipv4 : family == .ipv6 { continue }
-            var name = host
-            var visited: [String] = []
-            var hop = 0
-            while hop < 8 && MonotonicClock.nowMs() < deadline {
-                hop += 1
-                if visited.contains(name) { break }
-                visited.append(name)
-                let id = UInt16.random(in: UInt16.min...UInt16.max)
-                let message = query(id: id, ipv6: ipv6, host: name)
-                if message.isEmpty { return false }
-                guard var response = exchange(message, false,
-                                              min(deadline, MonotonicClock.nowMs() + attemptMs)) else { break }
-                var alias = ""
-                var parsed = parse(response, id: id, ipv6: ipv6, host: name, publicOnly: publicOnly,
-                                   maximumAddresses: maximumAddresses, addresses: &addresses, alias: &alias)
-                if parsed == .truncated && MonotonicClock.nowMs() < deadline,
-                   let retried = exchange(message, true, min(deadline, MonotonicClock.nowMs() + attemptMs)) {
-                    response = retried
-                    parsed = parse(response, id: id, ipv6: ipv6, host: name, publicOnly: publicOnly,
-                                   maximumAddresses: maximumAddresses, addresses: &addresses, alias: &alias)
-                }
-                // Only an endpoint lookup follows an incomplete CNAME answer.
-                if parsed != .valid || alias.isEmpty || publicOnly { break }
-                name = alias
+        var name = host
+        var visited: [String] = []
+        while visited.count < 8 && !visited.contains(name) {
+            guard MonotonicClock.nowMs() < deadline else { return false }
+            visited.append(name)
+            let id = UInt16.random(in: UInt16.min...UInt16.max)
+            let message = query(id: id, ipv6: ipv6, host: name)
+            guard !message.isEmpty,
+                  let response = exchange(message, false, min(deadline, MonotonicClock.nowMs() + attemptMs)) else {
+                return false
             }
+            var alias = ""
+            var parsed = parse(response, id: id, ipv6: ipv6, host: name, publicOnly: publicOnly,
+                               maximumAddresses: maximumAddresses, addresses: &addresses, alias: &alias)
+            if parsed == .truncated && MonotonicClock.nowMs() < deadline,
+               let retried = exchange(message, true, min(deadline, MonotonicClock.nowMs() + attemptMs)) {
+                parsed = parse(retried, id: id, ipv6: ipv6, host: name, publicOnly: publicOnly,
+                               maximumAddresses: maximumAddresses, addresses: &addresses, alias: &alias)
+            }
+            guard parsed == .valid || parsed == .absent else { return false }
+            // The lookup of the API host does not follow an incomplete CNAME
+            // answer.
+            if alias.isEmpty || publicOnly { return true }
+            name = alias
         }
         return true
+    }
+
+    /// LookupServer: one configured server, both families unless restricted.
+    static func lookupServer(
+        host: String, publicOnly: Bool, deadline: UInt64, family: LookupFamily,
+        maximumAddresses: Int, exchange: Exchange, addresses: inout [Address]
+    ) {
+        for ipv6 in [false, true] {
+            if ipv6 ? family == .ipv4 : family == .ipv6 { continue }
+            _ = lookUpFamily(host: host, ipv6: ipv6, publicOnly: publicOnly, deadline: deadline,
+                             maximumAddresses: maximumAddresses, attemptMs: 1000, exchange: exchange,
+                             addresses: &addresses)
+        }
     }
 
     /// LookupServers: with IPv4 only, A records are tried across every server
@@ -296,7 +323,7 @@ enum BootstrapDNS {
     /// from a failure.
     static func lookupServers<Server>(
         _ servers: [Server], host: String, publicOnly: Bool, ipv4Only: Bool, deadline: UInt64,
-        maximumAddresses: Int = BootstrapDNS.maximumAddresses, attemptMs: UInt64 = 1000,
+        maximumAddresses: Int = BootstrapDNS.maximumAddresses,
         exchange: (Server, [UInt8], Bool, UInt64) -> [UInt8]?
     ) -> [Address]? {
         var addresses: [Address] = []
@@ -304,16 +331,62 @@ enum BootstrapDNS {
             if family == .ipv6 && (!ipv4Only || publicOnly) { break }
             for server in servers {
                 if MonotonicClock.nowMs() >= deadline { return nil }
-                let completed = lookupServer(
+                lookupServer(
                     host: host, publicOnly: publicOnly, deadline: deadline, family: family,
-                    maximumAddresses: maximumAddresses, attemptMs: attemptMs,
+                    maximumAddresses: maximumAddresses,
                     exchange: { message, tcp, attemptDeadline in exchange(server, message, tcp, attemptDeadline) },
                     addresses: &addresses)
-                if !completed { return nil }
                 if !addresses.isEmpty { return addresses }
             }
         }
         return nil
+    }
+}
+
+/// The NAT64 of a physical network without IPv4: its prefixes, found with the
+/// network's own resolvers (RFC 7050), and the IPv6 addresses that reach an
+/// IPv4 server through it (RFC 6052).
+enum Nat64 {
+    /// A name with the two IPv4 addresses below only: IPv6 answers come from
+    /// a DNS64 and hold them behind the prefix of the NAT64.
+    static let discoveryHost = "ipv4only.arpa"
+    private static let discoveryAddresses: [[UInt8]] = [[192, 0, 0, 170], [192, 0, 0, 171]]
+    private static let prefixLengths = [96, 64, 56, 48, 40, 32]
+
+    /// Asks the servers in turn until one shows a prefix; the addresses of
+    /// `ipv4` (4 bytes) behind it, empty without a NAT64.
+    static func addresses<Server>(
+        of ipv4: [UInt8], servers: [Server], deadline: UInt64,
+        exchange: (Server, [UInt8], Bool, UInt64) -> [UInt8]?
+    ) -> [BootstrapDNS.Address] {
+        for server in servers where MonotonicClock.nowMs() < deadline {
+            var answers: [BootstrapDNS.Address] = []
+            BootstrapDNS.lookupServer(
+                host: discoveryHost, publicOnly: false, deadline: deadline, family: .ipv6,
+                maximumAddresses: BootstrapDNS.maximumAddresses,
+                exchange: { message, tcp, attemptDeadline in exchange(server, message, tcp, attemptDeadline) },
+                addresses: &answers)
+            let found = synthesized(ipv4, answers: answers)
+            if !found.isEmpty { return found }
+        }
+        return []
+    }
+
+    /// `ipv4` in the place of the discovery address of each answer.
+    static func synthesized(_ ipv4: [UInt8], answers: [BootstrapDNS.Address]) -> [BootstrapDNS.Address] {
+        var result: [BootstrapDNS.Address] = []
+        for answer in answers where answer.ipv6 {
+            for length in prefixLengths {
+                // The IPv4 bytes follow the prefix and skip byte 8.
+                let places = Array((length / 8..<16).filter { $0 != 8 }.prefix(4))
+                guard discoveryAddresses.contains(places.map { answer.bytes[$0] }) else { continue }
+                var address = answer
+                for (place, byte) in zip(places, ipv4) { address.bytes[place] = byte }
+                if BootstrapDNS.isEndpointAddress(address) && !result.contains(address) { result.append(address) }
+                break
+            }
+        }
+        return result
     }
 }
 

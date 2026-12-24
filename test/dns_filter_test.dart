@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
@@ -21,6 +22,11 @@ class _Api extends fixtures.ProbeApi {
   final replies = <Future<DnsFilterSettings>>[];
   Object? nextError;
 
+  /// The service applies the next change, and its answer is lost.
+  Object? lostAnswer;
+  var held = _off;
+  Object? readError;
+
   Future<DnsFilterSettings> _next(DnsFilterSettings fallback) {
     final error = nextError;
     nextError = null;
@@ -31,7 +37,8 @@ class _Api extends fixtures.ProbeApi {
   @override
   Future<DnsFilterSettings> dnsFilter(String token) {
     reads.add(token);
-    return _next(_off);
+    if (readError case final error?) return Future.error(error);
+    return _next(held);
   }
 
   @override
@@ -40,6 +47,11 @@ class _Api extends fixtures.ProbeApi {
     required bool enabled,
   }) {
     writes.add(enabled);
+    if (lostAnswer case final error?) {
+      lostAnswer = null;
+      held = DnsFilterSettings(adBlocking: enabled, available: true);
+      return Future.error(error);
+    }
     return _next(DnsFilterSettings(adBlocking: enabled, available: true));
   }
 }
@@ -183,6 +195,74 @@ void main() {
       );
       await app.refreshDnsFilter();
       expect(app.dnsFilterErrorMessage, isNull);
+    });
+
+    for (final (name, error) in [
+      ('coupée', const SocketException('synthetic')),
+      ('jamais arrivée', TimeoutException('synthetic')),
+      ('illisible', const FormatException('synthetic')),
+      (
+        'remplacée par une erreur de passerelle',
+        const ApiException(
+          statusCode: 502,
+          errorCode: 'bad_gateway',
+          observedHttpStatus: 502,
+        ),
+      ),
+    ]) {
+      test('une réponse $name laisse voir le choix que le service a '
+          'appliqué', () async {
+        final api = _Api();
+        final app = _controller(api);
+        addTearDown(app.dispose);
+        await app.refreshDnsFilter();
+        api.lostAnswer = error;
+        await app.setAdBlocking(true);
+        expect(api.writes, [true]);
+        expect(api.reads, hasLength(2));
+        expect(app.adBlockingShown, isTrue);
+        expect(app.dnsFilterErrorMessage, isNull);
+        expect(app.isSavingDnsFilter, isFalse);
+      });
+    }
+
+    test('sans réponse ni relecture, l’échec n’est pas affirmé et tout choix '
+        'peut être redemandé', () async {
+      final api = _Api();
+      final app = _controller(api);
+      addTearDown(app.dispose);
+      await app.refreshDnsFilter();
+      api
+        ..lostAnswer = const SocketException('synthetic')
+        ..readError = const SocketException('synthetic');
+      await app.setAdBlocking(true);
+      expect(app.dnsFilterErrorMessage, contains('n’a pas pu être confirmé'));
+      expect(app.adBlockingShown, isFalse);
+
+      // The position shown may be wrong: asking for it is not ignored.
+      api.readError = null;
+      await app.setAdBlocking(false);
+      expect(api.writes, [true, false]);
+      expect(app.adBlockingShown, isFalse);
+      expect(app.dnsFilterErrorMessage, isNull);
+    });
+
+    test('un refus du service n’est pas relu', () async {
+      final api = _Api();
+      final app = _controller(api);
+      addTearDown(app.dispose);
+      await app.refreshDnsFilter();
+      api.nextError = const ApiException(
+        statusCode: 403,
+        errorCode: 'forbidden',
+        observedHttpStatus: 403,
+      );
+      await app.setAdBlocking(true);
+      expect(api.reads, hasLength(1));
+      expect(
+        app.dnsFilterErrorMessage,
+        'Le bloqueur de pub n’a pas pu être modifié. Réessayez.',
+      );
     });
 
     test('un autre compte ne voit jamais le choix du précédent', () async {

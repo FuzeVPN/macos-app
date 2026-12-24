@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 part of '../app_controller.dart';
 
+// No server completed the handshake of a tunnel.
+const _tunnelUnanswered = 'tunnel_handshake_timeout';
 const _stealthConnectionFailedMessage = 'La connexion en mode furtif a échoué.';
+const _stealthRefreshPause = Duration(minutes: 5);
 
 class _StealthState {
   String? version;
@@ -13,6 +16,8 @@ class _StealthState {
   String? missingWireGuard;
   String? unavailableLocation;
   DateTime? retryAfter;
+  // No renewal of the grant before this time, whatever its own date says.
+  DateTime? nextRefresh;
   StealthCache? cache;
   Timer? timer;
   Future<void> writes = Future.value();
@@ -103,7 +108,7 @@ extension StealthFlow on AppController {
     if (_stealth.cache case final cache? when selectedLocation == null) {
       if ((_unavailableLocationId == null ||
               _unavailableLocationId == cache.location.id) &&
-          _offlineActivation(cache.location) != null) {
+          _keepsUnlistedLocation(cache.location)) {
         selectedLocation = cache.location;
         _locationSelectionUnavailable = false;
         _unavailableLocationId = null;
@@ -169,6 +174,7 @@ extension StealthFlow on AppController {
   void _forgetStealthActivation() {
     _stealth.timer?.cancel();
     _stealth.unavailableLocation = null;
+    _stealth.nextRefresh = null;
     if (_stealth.cache != null) {
       unawaited(_safe<void>(_storeStealthActivation(null)));
     }
@@ -205,6 +211,25 @@ extension StealthFlow on AppController {
     });
     return _stealth.reading = read;
   }
+
+  /// The read made when the account was loaded can have failed: asks again
+  /// before a connection to [target] that cannot do without the answer.
+  Future<void> _readUnknownStealthAvailability(Location? target) async {
+    if (!_stealthAvailabilityUnread ||
+        (target != null && _supportsStealth(target))) {
+      return;
+    }
+    await Future.any([refreshStealth(), _commandInterrupted]);
+  }
+
+  /// Whether the service has not said yet where Stealth is available, and can
+  /// be asked.
+  bool get _stealthAvailabilityUnread =>
+      profile != null &&
+      _stealth.enabled &&
+      _stealth.availability == null &&
+      (PlatformFeatures.apiUnderKillSwitch ||
+          !_retainedProtectionBlocksTraffic);
 
   Future<void> _readStealthAvailability(int epoch, String userId) async {
     bool current() => _isCurrentSession(epoch, userId);
@@ -254,10 +279,7 @@ extension StealthFlow on AppController {
     final same =
         previous != null &&
         previous.publicKey == publicKey &&
-        previous.configuration.endpoint == configuration.endpoint &&
-        previous.configuration.serverPublicKey ==
-            configuration.serverPublicKey &&
-        previous.configuration.address == configuration.address;
+        _sameTunnel(previous.configuration, configuration);
     final cache = StealthCache(
       accountId: profile!.userId,
       publicKey: publicKey,
@@ -276,6 +298,11 @@ extension StealthFlow on AppController {
     _scheduleStealthRefresh();
     return cache;
   }
+
+  static bool _sameTunnel(DeviceConfiguration a, DeviceConfiguration b) =>
+      a.endpoint == b.endpoint &&
+      a.serverPublicKey == b.serverPublicKey &&
+      a.address == b.address;
 
   bool _currentActivation(StealthCache cache) =>
       !_disposed &&
@@ -374,6 +401,26 @@ extension StealthFlow on AppController {
       suppressEarlyRefresh: unchanged,
     );
     _stealth.unavailableLocation = null;
+    // The service can answer with a grant that is due already, and a clock
+    // that is ahead makes every one so: asking again at once would never end.
+    final received = _now();
+    _stealth.nextRefresh = grant.refreshAfter.isAfter(received)
+        ? null
+        : received.add(_stealthRefreshPause);
+    if (PlatformFeatures.extensionKeepsConnection &&
+        activeProtocol == VpnProtocol.stealth &&
+        vpnStatus == VpnStatus.connected) {
+      unawaited(
+        _safe(
+          _wireguard.renewStealth(
+            replacement.configuration,
+            accountId: replacement.accountId,
+            clientPublicKey: replacement.publicKey,
+            entries: grant.attempts,
+          ),
+        ),
+      );
+    }
     await _safe<void>(_storeStealthActivation(replacement));
     if (!_currentActivation(replacement)) return null;
     _scheduleStealthRefresh();
@@ -393,9 +440,13 @@ extension StealthFlow on AppController {
         vpnStatus == VpnStatus.connected &&
         _stealth.unavailableLocation != cache.location.id) {
       at = grant.refreshAfter;
-      final backoff = _stealth.retryAfter;
-      if (backoff != null && backoff.isAfter(at)) at = backoff;
-      if (retry && !at.isAfter(now)) at = now.add(const Duration(minutes: 5));
+      for (final pause in [_stealth.retryAfter, _stealth.nextRefresh]) {
+        if (pause != null && pause.isAfter(at)) at = pause;
+      }
+      if (retry && !at.isAfter(now)) {
+        at = _stealth.nextRefresh = now.add(_stealthRefreshPause);
+      }
+      if (at.isAfter(grant.validUntil)) at = grant.validUntil;
     }
     _stealth.timer = Timer(at.difference(now), () async {
       if (!_currentActivation(cache)) return;
@@ -407,7 +458,12 @@ extension StealthFlow on AppController {
         return;
       }
       try {
-        if (isConnectionBusy || _now().isBefore(grant.refreshAfter)) return;
+        final now = _now();
+        if (isConnectionBusy ||
+            now.isBefore(grant.refreshAfter) ||
+            !now.isBefore(grant.validUntil)) {
+          return;
+        }
         final token = await _accessToken();
         if (token != null &&
             !isConnectionBusy &&
@@ -440,11 +496,13 @@ extension StealthFlow on AppController {
         continue;
       }
       try {
-        await _wireguard.connectStealth(
-          cache.configuration,
-          accountId: cache.accountId,
-          clientPublicKey: cache.publicKey,
-          attempt: attempt,
+        await _changingApiPath(
+          _wireguard.connectStealth(
+            cache.configuration,
+            accountId: cache.accountId,
+            clientPublicKey: cache.publicKey,
+            attempt: attempt,
+          ),
         );
       } on PlatformException catch (error) {
         if (error.code == 'tunnel_handshake_timeout' ||
@@ -455,7 +513,7 @@ extension StealthFlow on AppController {
       }
       if (!_acceptConnectionOperation(operationId)) return false;
       if (_markNativeConnected(VpnProtocol.stealth, operationId: operationId)) {
-        realDeviceLocation = cache.location;
+        _confirmDeviceServer(cache.location);
         _noteUnroutedSplitTunnelRanges(_wireguard.unroutedSplitTunnelRanges);
       }
       return true;
@@ -463,10 +521,10 @@ extension StealthFlow on AppController {
     return false;
   }
 
-  /// False only with [deferFailure], when no entry is available or none
-  /// carried the tunnel: the state is then left untouched and the caller
-  /// owns the next step and the final error. Every other outcome, success
-  /// included, is settled here.
+  /// False only with [deferFailure], when no entry is available, the service
+  /// could not be asked for one, or none carried the tunnel: the state is
+  /// then left untouched and the caller owns the next step and the final
+  /// error. Every other outcome, success included, is settled here.
   Future<bool> _connectStealth(
     StealthCache activation,
     String token, {
@@ -478,8 +536,29 @@ extension StealthFlow on AppController {
     _stealth.timer?.cancel();
     _knownTunnelLocationIds.remove(VpnProtocol.stealth);
     final replay = _validStealthCache(activation.location);
+    Future<StealthCache?> request(
+      StealthCache cache, {
+      bool afterFailure = false,
+    }) async {
+      try {
+        final access = afterFailure ? await _accessToken() : token;
+        if (!current() || access == null) return null;
+        return await _issueStealth(cache, access, afterFailure: afterFailure);
+      } catch (error) {
+        // No answer, or one that asks to wait, says nothing about the direct
+        // steps. A refusal of the session, account or device ends them too.
+        if (!deferFailure ||
+            (error is ApiException &&
+                _refusedByService(error) &&
+                error.statusCode != HttpStatus.tooManyRequests)) {
+          rethrow;
+        }
+        return null;
+      }
+    }
+
     try {
-      final first = replay ?? await _issueStealth(activation, token);
+      final first = replay ?? await request(activation);
       if (!current()) return true;
       if (first == null) {
         if (deferFailure) return false;
@@ -497,23 +576,16 @@ extension StealthFlow on AppController {
           _canRequestStealth &&
           (!replay.suppressEarlyRefresh ||
               !_now().isBefore(replay.grant!.refreshAfter))) {
-        final freshToken = await _accessToken();
+        final next = await request(replay, afterFailure: true);
         if (!current()) return true;
-        if (freshToken != null) {
-          final next = await _issueStealth(
-            replay,
-            freshToken,
-            afterFailure: true,
-          );
-          if (!current()) return true;
-          if (next != null && await _tryStealth(next, operationId)) {
-            return true;
-          }
+        if (next != null && await _tryStealth(next, operationId)) {
+          return true;
         }
       }
       if (!current()) return true;
       if (deferFailure) return false;
       if (_transitionConnection(operationId, VpnStatus.error)) {
+        _recordNativeConnectionFailure(operationId, _tunnelUnanswered);
         errorMessage = !stealthAvailable
             ? _stealthUnavailableMessage
             : _stealthConnectionFailedMessage;

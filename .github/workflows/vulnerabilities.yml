@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: MPL-2.0
+name: Known vulnerabilities
+
+# Looks for published vulnerabilities in the Go code that the engine calls:
+# the standard library of the pinned toolchain, which Dependabot does not
+# follow, and the modules. It is not part of Source checks: an advisory
+# published today says nothing about the change under review. A red run means
+# that a pin needs an update (docs/development.md).
+on:
+  schedule:
+    - cron: '41 4 * * 1'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - macos/engine/go.mod
+      - macos/engine/go.sum
+      - tools/dependency-pins.json
+      - .github/workflows/vulnerabilities.yml
+  pull_request:
+    paths:
+      - macos/engine/go.mod
+      - macos/engine/go.sum
+      - tools/dependency-pins.json
+      - .github/workflows/vulnerabilities.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vulnerabilities-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go engine (govulncheck)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare pinned Go toolchain
+        run: |
+          set -euo pipefail
+          bash tools/bootstrap-macos.sh --skip-flutter --skip-xcode-check
+          version="$(python3 -I -c 'import json;print(json.load(open("tools/dependency-pins.json"))["go"]["version"])')"
+          echo "$GITHUB_WORKSPACE/.toolchain/go$version/bin" >> "$GITHUB_PATH"
+
+      # Fails when the engine reaches a vulnerable function. Go checks the
+      # tool against the public checksum database.
+      - name: Check the engine and the standard library
+        working-directory: macos/engine
+        env:
+          GOFLAGS: -mod=readonly
+          GOTOOLCHAIN: local
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...

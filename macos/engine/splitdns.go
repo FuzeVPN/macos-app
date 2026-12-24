@@ -45,10 +45,47 @@ type splitGate interface {
 	close()
 }
 
+// A gate reads what the network sends, in the process whose routes keep the
+// listed domains on their side of the tunnel: a panic there costs the packet,
+// not the extension. The gates release their lock on the way.
+
+func gateInbound(gate splitGate, packet []byte, deliver func(packet []byte)) (length int) {
+	defer func() {
+		if gatePanicked(recover()) {
+			length = 0
+		}
+	}()
+	return gate.inbound(packet, deliver)
+}
+
+func gateOutbound(gate splitGate, packet []byte) (length int) {
+	defer func() {
+		if gatePanicked(recover()) {
+			length = 0
+		}
+	}()
+	return gate.outbound(packet)
+}
+
+var gatePanicLog rateLimit
+
+func gatePanicked(cause any) bool {
+	if cause == nil {
+		return false
+	}
+	if gatePanicLog.allow(time.Second) {
+		logCode(logError, logSplitPanic)
+	}
+	return true
+}
+
 const (
 	splitMaxDomains = 64
-	splitMaxDirect  = 256     // prefixes of the configuration
-	splitMaxAliases = 1 << 14 // targets of covered names, in exclude mode
+	splitMaxDirect  = 256 // prefixes of the configuration
+	// In exclude mode:
+	splitMaxAliases = 1 << 14 // targets of covered names
+	splitMaxChain   = 16      // aliases followed in one answer
+	splitMaxAnswer  = 32      // addresses taken from one answer
 )
 
 type splitConfig struct {
@@ -100,9 +137,9 @@ func newSplitGate(data []byte) (splitGate, error) {
 }
 
 // splitNames are the names the policy covers: the listed domains, their
-// subdomains, and in exclude mode the names one of them is an alias of, which
-// the system asks for by itself once their address has expired. (In include
-// mode the system never learns them, see splitMap.messageLocked.)
+// subdomains, and in exclude mode the targets of their aliases (follow),
+// which the system asks for by itself once their address has expired. (In
+// include mode the system never learns them, see splitMap.messageLocked.)
 type splitNames struct {
 	domains []string
 	aliases map[string]struct{}
@@ -129,14 +166,72 @@ func (n *splitNames) coversMessage(m *dnsMessage) bool {
 		})
 }
 
-// follow remembers the targets of a covered message, as long as there is
-// room.
-func (n *splitNames) follow(m *dnsMessage) {
-	for _, record := range m.records {
-		if record.answer && record.target != "" && !n.covers(record.target) && len(n.aliases) < splitMaxAliases {
-			n.aliases[record.target] = struct{}{}
+// follow walks from the covered names of an answer along their aliases,
+// remembers the targets as long as there is room, and returns the addresses
+// this leads to. Never the other way: anybody can make a name of theirs an
+// alias of a listed domain, and would choose what leaves the VPN.
+func (n *splitNames) follow(m *dnsMessage) (addresses []netip.Addr) {
+	reached := map[string]struct{}{}
+	leads := func(name string) bool {
+		_, ok := reached[name]
+		return ok || n.covers(name)
+	}
+	for range splitMaxChain {
+		found := len(reached)
+		for _, record := range m.records {
+			if record.answer && record.target != "" && leads(record.owner) && !leads(record.target) {
+				reached[record.target] = struct{}{}
+				if len(n.aliases) < splitMaxAliases {
+					n.aliases[record.target] = struct{}{}
+				}
+			}
+		}
+		if len(reached) == found {
+			break
 		}
 	}
+	for _, record := range m.records {
+		if record.answer && leads(record.owner) {
+			addresses = record.addresses(addresses)
+		}
+	}
+	return addresses
+}
+
+// addresses adds those of the record, with the hints of HTTPS and SVCB: a
+// client may use them at once.
+func (r *dnsRecord) addresses(known []netip.Addr) []netip.Addr {
+	add := func(data []byte, size int) {
+		for ; len(data) >= size && len(known) < splitMaxAnswer; data = data[size:] {
+			address, _ := netip.AddrFromSlice(data[:size])
+			if address = address.Unmap(); address.IsGlobalUnicast() && !slices.Contains(known, address) {
+				known = append(known, address)
+			}
+		}
+	}
+	switch r.kind {
+	case dnsTypeA:
+		add(r.data, 4)
+	case dnsTypeAAAA:
+		add(r.data, 16)
+	case dnsTypeSVCB, dnsTypeHTTPS:
+		_, offset, _ := readDNSName(r.data, 2) // never compressed
+		for offset > 0 && offset+4 <= len(r.data) {
+			key, value := binary.BigEndian.Uint16(r.data[offset:]), r.data[offset+4:]
+			size := int(binary.BigEndian.Uint16(r.data[offset+2:]))
+			if size > len(value) {
+				break
+			}
+			switch key {
+			case 4: // ipv4hint
+				add(value[:size], 4)
+			case 6: // ipv6hint
+				add(value[:size], 16)
+			}
+			offset += 4 + size
+		}
+	}
+	return known
 }
 
 // Names by which a system or a browser decides to encrypt its questions to

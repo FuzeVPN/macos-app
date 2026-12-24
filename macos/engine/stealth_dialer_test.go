@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"runtime"
 	"slices"
 	"sync"
@@ -31,6 +32,37 @@ func TestStealthDialerRejectsInvalidTargetsAndLimits(t *testing.T) {
 	for _, limit := range []int{0, 4} {
 		if _, err := newStealthTarget(netip.MustParseAddrPort("192.0.2.1:443"), limit, 0); !errors.Is(err, errInvalidConfig) {
 			t.Errorf("accepted invalid limit %d", limit)
+		}
+	}
+}
+
+// An IPv6 entry needs an interface with a route to it. Nothing is sent to
+// these documentation addresses.
+func TestStealthTargetNeedsAnIPv6Route(t *testing.T) {
+	ipv4, ipv6 := netip.MustParseAddrPort("192.0.2.1:443"), netip.MustParseAddrPort("[2001:db8::1]:443")
+	loopback := loopbackIndex(t)
+	started := time.Now()
+	if newTarget(ipv6, 1, loopback).reachable() {
+		t.Fatal("the loopback interface reaches an IPv6 entry")
+	}
+	if took := time.Since(started); took > time.Second {
+		t.Fatalf("the refusal took %v", took)
+	}
+	for _, target := range []*stealthTarget{newTarget(ipv6, 1, 0), newTarget(ipv4, 1, loopback)} {
+		if !target.reachable() {
+			t.Fatalf("%v was refused on interface %d", target.remote, target.path.Load().index)
+		}
+	}
+	for text, want := range map[string]bool{
+		"2001:db8::2/64": true, "fd12:3456::2/64": true, "fe80::1/64": false, "::1/128": false,
+		"192.168.1.2/24": false, "169.254.7.7/16": false,
+	} {
+		ip, prefix, err := net.ParseCIDR(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if carriesIPv6(&net.IPNet{IP: ip, Mask: prefix.Mask}) != want {
+			t.Errorf("wrong answer for an interface with %s", text)
 		}
 	}
 }
@@ -219,6 +251,16 @@ func expectEOF(t *testing.T, c net.Conn) {
 	}
 }
 
+// expectClosed is expectEOF for a connection whose dial may have ended before
+// it was complete: the entry can also see a reset.
+func expectClosed(t *testing.T, c net.Conn) {
+	t.Helper()
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the entry did not see the connection close: %v", err)
+	}
+}
+
 // A path change pins the next dials to the new interface (0: unpinned) and
 // closes the open connections, pooled ones included, without closing the
 // relay's entry.
@@ -281,8 +323,8 @@ func TestStealthTargetRepathMovesTheConnections(t *testing.T) {
 	}
 }
 
-// A dial still connecting when the path changes is refused once connected,
-// and gives its slot back: it was pinned to the previous interface.
+// A dial still connecting when the path changes is refused, even if it
+// connects, and gives its slot back: it was pinned to the previous interface.
 func TestStealthTargetRepathRefusesADialInProgress(t *testing.T) {
 	listener, remote := listenEntry(t, "tcp4")
 	d := newTarget(remote, 1, 6)
@@ -306,10 +348,12 @@ func TestStealthTargetRepathRefusesADialInProgress(t *testing.T) {
 	if d.openConnections() != 0 || len(d.slots) != 0 {
 		t.Fatal("the refused dial kept its slot")
 	}
+	listener.(*net.TCPListener).SetDeadline(time.Now().Add(200 * time.Millisecond))
 	if c, err := listener.Accept(); err == nil {
 		defer c.Close()
-		expectEOF(t, c)
+		expectClosed(t, c)
 	}
+	listener.(*net.TCPListener).SetDeadline(time.Time{})
 	d.pin = func(index uint32, _ string, _ syscall.RawConn) error {
 		if index != 9 {
 			return errors.New("previous interface")
@@ -321,6 +365,78 @@ func TestStealthTargetRepathRefusesADialInProgress(t *testing.T) {
 		t.Fatalf("the next dial did not use the new path: %v", err)
 	}
 	c.Close()
+}
+
+// A dial without an answer on the previous interface ends with the path, not
+// at the end of its own limit, and so does one that the stop of the relay
+// overtakes.
+func TestStealthTargetPathChangeEndsADial(t *testing.T) {
+	_, remote := listenEntry(t, "tcp4")
+	for name, step := range map[string]struct {
+		end  func(*stealthTarget)
+		want error
+	}{
+		"path change": {func(d *stealthTarget) { d.repath(0) }, errEntryRepathed},
+		"stop":        {(*stealthTarget).close, errEntryClosed},
+	} {
+		d := newTarget(remote, 1, 0)
+		dialling := make(chan struct{})
+		d.connect = func(_ *net.Dialer, ctx context.Context, _, _ string) (net.Conn, error) {
+			close(dialling)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		result := make(chan error, 1)
+		go func() {
+			_, err := d.dial(t.Context(), entryDestination(remote))
+			result <- err
+		}()
+		<-dialling
+		step.end(d)
+		select {
+		case err := <-result:
+			if !errors.Is(err, step.want) || len(d.slots) != 0 {
+				t.Fatalf("%s: the dial returned %v and left %d slots taken", name, err, len(d.slots))
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: the dial goes on", name)
+		}
+	}
+}
+
+// An entry that accepts a connection and stays silent loses it after the
+// limit; the first bytes lift the limit.
+func TestStealthDialerBoundsTheFirstAnswer(t *testing.T) {
+	listener, remote := listenEntry(t, "tcp4")
+	d := newTarget(remote, 2, 0)
+	d.answer = 300 * time.Millisecond
+	open := func() (client, entry net.Conn) {
+		client, err := d.dial(t.Context(), entryDestination(remote))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if entry, err = listener.Accept(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { client.Close(); entry.Close() })
+		return client, entry
+	}
+	silent, _ := open()
+	defer time.AfterFunc(5*time.Second, func() { silent.Close() }).Stop() // ends a Read without limit
+	if _, err := silent.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("waiting for a silent entry returned %v", err)
+	}
+	client, entry := open()
+	if _, err := entry.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(2*d.answer, func() { entry.Write([]byte{2}) })
+	if _, err := client.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("an entry that answered was given up: %v", err)
+	}
 }
 
 // The real pinning applies to the interface set by a path change.
@@ -359,7 +475,7 @@ func TestStealthTargetRepathRacesWithDialsAndClose(t *testing.T) {
 	pins := &pinRecorder{}
 	d := newTarget(remote, 3, 1)
 	d.pin = pins.pin
-	var attempts atomic.Int32
+	var attempts, connected atomic.Int32
 	var dials, others sync.WaitGroup
 	for worker := range 4 {
 		dials.Go(func() {
@@ -371,6 +487,7 @@ func TestStealthTargetRepathRacesWithDialsAndClose(t *testing.T) {
 					time.Sleep(time.Millisecond)
 					continue
 				case err == nil:
+					connected.Add(1)
 					// Some connections are left to the path changes and
 					// the close.
 					if (worker+i)%3 != 0 {
@@ -424,16 +541,15 @@ func TestStealthTargetRepathRacesWithDialsAndClose(t *testing.T) {
 			t.Fatalf("a socket was pinned to %d", index)
 		}
 	}
-	// Every dial but those over the limit connected, the last one included.
 	eventually(t, "the entry to accept every connection", func() bool {
 		acceptedMu.Lock()
 		defer acceptedMu.Unlock()
-		return len(accepted) == 101
+		return len(accepted) >= int(connected.Load())
 	})
 	listener.Close()
 	<-acceptDone
 	for _, c := range accepted {
-		expectEOF(t, c)
+		expectClosed(t, c)
 		c.Close()
 	}
 }

@@ -2,9 +2,10 @@
 //
 // Activation and deactivation of the packet tunnel system extension
 // (com.fuzevpn.mac.tunnel) embedded in Contents/Library/SystemExtensions.
-// The application asks for the activation at launch and again before the
-// first prepare or connect. An installed extension of another version is
-// replaced; the same version is kept, so a running tunnel session is never
+// The application asks for the activation at launch, unless the user
+// uninstalled the extension, again before the first prepare or connect, and
+// after a session start that failed. An installed extension of another version
+// is replaced; the same version is kept, so a running tunnel session is never
 // restarted by a relaunch of the application.
 //
 // All state lives on the main queue (the requests are submitted with the
@@ -17,27 +18,27 @@ import SystemExtensions
 final class SystemExtensionActivator: NSObject {
     static let shared = SystemExtensionActivator()
 
-    enum State: Equatable {
+    /// The words are those of the local diagnostic.
+    enum State: String {
         case idle
         case activating
-        case awaitingApproval
-        case rebootRequired
+        case awaitingApproval = "awaiting_approval"
+        case rebootRequired = "reboot_required"
         case activated
         case failed
     }
 
     private(set) var state: State = .idle
-    private var lastError: TunnelError?
+    private(set) var lastError: TunnelError?
     private var activationWaiters: [(TunnelError?) -> Void] = []
     private var activationRequest: OSSystemExtensionRequest?
     private var deactivationRequest: OSSystemExtensionRequest?
-    private var deactivationWaiters: [(TunnelError?) -> Void] = []
+    private var deactivationWaiters: [(Result<ExtensionRemoval, TunnelError>) -> Void] = []
     private let log = Logger(subsystem: "com.fuzevpn.mac", category: "system-extension")
 
-    // OSSystemExtensionErrorDomain codes (OSSystemExtensionError.Code).
-    private static let errorDomain = "OSSystemExtensionErrorDomain"
-    private static let unsupportedParentBundleLocation = 3
-    private static let requestCanceled = 11
+    /// UserDefaults key: the user uninstalled the extension from the
+    /// settings and has not connected since.
+    private static let removedKey = "NetworkExtensionRemoved"
 
     private override init() {
         super.init()
@@ -62,16 +63,34 @@ final class SystemExtensionActivator: NSObject {
             directory.boolValue
     }
 
+    /// Whether the extension carried by the application connects with
+    /// OpenVPN.
+    var isOpenVpnPresent: Bool {
+        isExtensionBundlePresent &&
+            SystemExtensionActivator.includesOpenVpn(Bundle(url: extensionBundleURL)?.infoDictionary)
+    }
+
+    /// Only a development build leaves OpenVPN out (FUZE_OPENVPN,
+    /// PacketTunnel.xcconfig), and says so in the Info.plist of the extension.
+    static func includesOpenVpn(_ info: [String: Any]?) -> Bool {
+        (info?["FuzeOpenVpnEnabled"] as? String) != "NO"
+    }
+
     /// Ensures the extension is activated. Completes on the main queue with
     /// nil once it is, or with:
     ///   * extension_approval_required {stage: system_extension_approval}
     ///     while the user has not allowed it in System Settings (the request
     ///     stays pending and completes by itself after the approval);
-    ///   * extension_approval_required {stage: system_extension_reboot} when
-    ///     the replacement completes only after a restart;
+    ///   * extension_restart_required {stage: system_extension_reboot} when
+    ///     the activation completes only after a restart of the Mac;
     ///   * application_location_required when the application is not in
     ///     /Applications;
+    ///   * extension_blocked_by_policy {stage, os_error} when the policy of
+    ///     a managed Mac forbids the extension;
+    ///   * connection_cancelled when the extension is uninstalled before
+    ///     macOS has answered;
     ///   * extension_install_failed {stage, os_error} otherwise.
+    /// Submitting the request ends an earlier uninstallation (isRemoved).
     func activate(completion: @escaping (TunnelError?) -> Void) {
         onMain {
             switch self.state {
@@ -80,7 +99,7 @@ final class SystemExtensionActivator: NSObject {
             case .awaitingApproval:
                 completion(TunnelError.stage("extension_approval_required", "system_extension_approval"))
             case .rebootRequired:
-                completion(TunnelError.stage("extension_approval_required", "system_extension_reboot"))
+                completion(SystemExtensionActivator.restartRequired)
             case .activating:
                 self.activationWaiters.append(completion)
             case .idle, .failed:
@@ -91,6 +110,7 @@ final class SystemExtensionActivator: NSObject {
                     completion(error)
                     return
                 }
+                UserDefaults.standard.removeObject(forKey: SystemExtensionActivator.removedKey)
                 self.activationWaiters.append(completion)
                 self.state = .activating
                 let request = OSSystemExtensionRequest.activationRequest(
@@ -104,12 +124,53 @@ final class SystemExtensionActivator: NSObject {
         }
     }
 
+    /// `activate`, asking macOS again when this process already saw the
+    /// extension activated: the user may have turned it off or removed it in
+    /// System Settings since, and nothing says so. An extension of this build
+    /// that is still enabled is kept as it is, with its session.
+    func activateAgain(completion: @escaping (TunnelError?) -> Void) {
+        onMain {
+            if self.state == .activated { self.state = .idle }
+            self.activate(completion: completion)
+        }
+    }
+
+    /// The user uninstalled the extension from the settings: only a
+    /// connection of the user asks macOS for it again, not a launch nor an
+    /// automatic resume. Outlives the process. Kept for each account of the
+    /// Mac: another one may have installed the extension again since.
+    var isRemoved: Bool {
+        UserDefaults.standard.bool(forKey: SystemExtensionActivator.removedKey)
+    }
+
+    /// macOS refused the extension because the application does not run from
+    /// /Applications: this process can never connect, whatever is copied
+    /// there meanwhile. Main queue.
+    var requiresApplicationsFolder: Bool {
+        state == .failed && lastError?.code == ExtensionAnswer.locationCode
+    }
+
+    /// Completes on the main queue with the error code of the last
+    /// activation, once a request under way has settled, or nil. Never
+    /// submits a request.
+    func settledError(completion: @escaping (String?) -> Void) {
+        onMain {
+            if self.state == .activating {
+                self.activationWaiters.append { _ in completion(self.lastError?.code) }
+            } else {
+                completion(self.lastError?.code)
+            }
+        }
+    }
+
     /// Asks for the deactivation of the extension (uninstall path). The
-    /// system may ask the user for an administrator authorization.
-    func deactivate(completion: @escaping (TunnelError?) -> Void) {
+    /// system may ask the user for an administrator authorization. Completes
+    /// with extension_uninstall_failed {stage, os_error} when the extension
+    /// stays.
+    func deactivate(completion: @escaping (Result<ExtensionRemoval, TunnelError>) -> Void) {
         onMain {
             guard self.isExtensionBundlePresent else {
-                completion(nil)
+                completion(.success(.done))
                 return
             }
             self.deactivationWaiters.append(completion)
@@ -122,16 +183,6 @@ final class SystemExtensionActivator: NSObject {
             self.deactivationRequest = request
             OSSystemExtensionManager.shared.submitRequest(request)
         }
-    }
-
-    /// Diagnostic state (no identifiers, no paths).
-    var diagnosticState: [String: JSONValue] {
-        var result: [String: JSONValue] = [
-            "state": .string(String(describing: state)),
-            "bundlePresent": .bool(isExtensionBundlePresent),
-        ]
-        if let error = lastError { result["lastError"] = .string(error.code) }
-        return result
     }
 
     private func onMain(_ work: @escaping () -> Void) {
@@ -147,24 +198,27 @@ final class SystemExtensionActivator: NSObject {
         waiters.forEach { $0(error) }
     }
 
-    private func finishDeactivation(_ error: TunnelError?) {
+    private func finishDeactivation(_ result: Result<ExtensionRemoval, TunnelError>) {
         deactivationRequest = nil
-        if error == nil {
+        if case .success = result {
+            // An activation may still wait for the user's approval: its late
+            // answer, whatever it is, must not tell that the extension is
+            // active again. The next connection submits its own request.
+            activationRequest = nil
             state = .idle
             lastError = nil
+            UserDefaults.standard.set(true, forKey: SystemExtensionActivator.removedKey)
+            let waiting = activationWaiters
+            activationWaiters = []
+            waiting.forEach { $0(TunnelError("connection_cancelled")) }
         }
         let waiters = deactivationWaiters
         deactivationWaiters = []
-        waiters.forEach { $0(error) }
+        waiters.forEach { $0(result) }
     }
 
-    private static func activationError(_ error: Error) -> TunnelError {
-        let nsError = error as NSError
-        if nsError.domain == errorDomain && nsError.code == unsupportedParentBundleLocation {
-            return TunnelError("application_location_required")
-        }
-        return TunnelError.stage("extension_install_failed", "system_extension_activation", osError: nsError.code)
-    }
+    /// The activation is accepted and completes at the next restart.
+    static let restartRequired = TunnelError.stage("extension_restart_required", "system_extension_reboot")
 }
 
 extension SystemExtensionActivator: OSSystemExtensionRequestDelegate {
@@ -202,7 +256,8 @@ extension SystemExtensionActivator: OSSystemExtensionRequestDelegate {
         didFinishWithResult result: OSSystemExtensionRequest.Result
     ) {
         if request === deactivationRequest {
-            finishDeactivation(nil)
+            log.info("network extension deactivated: \(result.rawValue, privacy: .public)")
+            finishDeactivation(.success(ExtensionAnswer.removal(result)))
             return
         }
         guard request === activationRequest else { return }
@@ -212,10 +267,7 @@ extension SystemExtensionActivator: OSSystemExtensionRequestDelegate {
             finishActivation(.activated, error: nil)
         case .willCompleteAfterReboot:
             log.info("network extension activation completes after a restart")
-            finishActivation(
-                .rebootRequired,
-                error: TunnelError.stage("extension_approval_required", "system_extension_reboot")
-            )
+            finishActivation(.rebootRequired, error: SystemExtensionActivator.restartRequired)
         @unknown default:
             finishActivation(.activated, error: nil)
         }
@@ -225,21 +277,72 @@ extension SystemExtensionActivator: OSSystemExtensionRequestDelegate {
         let nsError = error as NSError
         if request === deactivationRequest {
             log.error("network extension deactivation failed: \(nsError.code, privacy: .public)")
-            finishDeactivation(TunnelError.stage(
-                "extension_install_failed",
-                "system_extension_deactivation",
-                osError: nsError.code
-            ))
+            finishDeactivation(ExtensionAnswer.deactivation(nsError))
             return
         }
         guard request === activationRequest else { return }
-        if nsError.domain == SystemExtensionActivator.errorDomain &&
-            nsError.code == SystemExtensionActivator.requestCanceled {
-            // Our own `.cancel` above: the installed extension is this build.
+        guard let failure = ExtensionAnswer.activation(nsError) else {
             finishActivation(.activated, error: nil)
             return
         }
         log.error("network extension activation failed: \(nsError.code, privacy: .public)")
-        finishActivation(.failed, error: SystemExtensionActivator.activationError(error))
+        finishActivation(.failed, error: failure)
+    }
+}
+
+/// How far macOS removed the extension.
+enum ExtensionRemoval: Equatable {
+    case done
+    /// macOS finishes at the next restart of the Mac.
+    case afterRestart
+}
+
+/// What the answers of macOS to the requests above mean for FuzeVPN.
+enum ExtensionAnswer {
+    static let locationCode = "application_location_required"
+
+    /// OSSystemExtensionError.Code.
+    static let errorDomain = "OSSystemExtensionErrorDomain"
+    static let unsupportedParentBundleLocation = 3
+    static let extensionNotFound = 4
+    static let forbiddenBySystemPolicy = 10
+    static let requestCanceled = 11
+
+    /// The error of a failed activation; nil when the extension is active
+    /// after all: the delegate's own `.cancel`, given only to an installed
+    /// extension of this build.
+    static func activation(_ error: NSError) -> TunnelError? {
+        guard error.domain == errorDomain else { return installFailed(error) }
+        switch error.code {
+        case requestCanceled:
+            return nil
+        case unsupportedParentBundleLocation:
+            return TunnelError(locationCode)
+        case forbiddenBySystemPolicy:
+            // Only the administrator of the Mac can change that: installing
+            // FuzeVPN again never helps.
+            return TunnelError.stage(
+                "extension_blocked_by_policy", "system_extension_activation", osError: error.code
+            )
+        default:
+            return installFailed(error)
+        }
+    }
+
+    private static func installFailed(_ error: NSError) -> TunnelError {
+        TunnelError.stage("extension_install_failed", "system_extension_activation", osError: error.code)
+    }
+
+    static func removal(_ result: OSSystemExtensionRequest.Result) -> ExtensionRemoval {
+        result == .willCompleteAfterReboot ? .afterRestart : .done
+    }
+
+    /// A deactivation that failed because macOS knows no such extension
+    /// leaves nothing to remove: it was never approved, or is already gone.
+    static func deactivation(_ error: NSError) -> Result<ExtensionRemoval, TunnelError> {
+        if error.domain == errorDomain && error.code == extensionNotFound { return .success(.done) }
+        return .failure(TunnelError.stage(
+            "extension_uninstall_failed", "system_extension_deactivation", osError: error.code
+        ))
     }
 }

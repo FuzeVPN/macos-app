@@ -27,7 +27,9 @@ OTHER_LDFLAGS = $(inherited) -lfuzeengine $(FUZE_OPENVPN_LDFLAGS)
 // bridged by OpenVPN/FZOpenVPNClient.mm) against the static libraries of
 // tools/build-openvpn-deps.sh. FUZE_OPENVPN = NO in Signing.local.xcconfig
 // (included by Common.xcconfig) builds without it: openvpn.importAndConnect
-// then fails with openvpn_connection_failed (stage not_built).
+// then fails with openvpn_connection_failed (stage not_built), and the
+// application, which reads the setting in the extension's Info.plist
+// (FuzeOpenVpnEnabled), says that OpenVPN is not available.
 FUZE_OPENVPN_ENABLED = $(FUZE_OPENVPN:default=YES)
 FUZE_OPENVPN_LDFLAGS_YES = -lssl -lcrypto -llz4 -lfmt
 FUZE_OPENVPN_LDFLAGS_NO =

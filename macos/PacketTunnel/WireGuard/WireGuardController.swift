@@ -12,8 +12,9 @@
 // state are guarded by `lock`; a generation counter makes every runtime
 // observation that raced with a stop harmless. Path changes arrive on the
 // path observer's queue and wakes on the system's wake thread, at the same
-// time as requests; `relayPathLock` serializes the Stealth relay's path
-// updates and is taken before `lock`, never inside it.
+// time as requests; `pathLock` serializes the path updates of the engines and
+// is taken before `lock`, never inside it. So is `sampleLock`, for the peer
+// health samples of the runtime timer and of `session.status`.
 
 import Foundation
 import os
@@ -72,7 +73,11 @@ final class WireGuardController: EngineController {
         var binding: IdentityBinding
     }
 
+    /// An engine that stopped by itself leaves the traffic without a way out
+    /// until a tick sees it: the period stays short, and the leeway lets
+    /// macOS group the wake-ups with others.
     static let runtimePeriod: TimeInterval = 1
+    static let runtimeLeeway = DispatchTimeInterval.milliseconds(250)
     static let settingsTimeout: TimeInterval = 20
 
     let methodPrefix = TunnelMethod.wireguardPrefix
@@ -83,9 +88,14 @@ final class WireGuardController: EngineController {
 
     let lock = NSLock()
     let runtimeQueue = DispatchQueue(label: "com.fuzevpn.mac.tunnel.wireguard.runtime", qos: .utility)
-    /// Serializes the relay's path updates: each reads the interface while
-    /// holding it, so that the last update applies the latest path.
-    private let relayPathLock = NSLock()
+    /// Serializes the path updates of the relay and of the tunnel: each reads
+    /// the interface while holding it, so that the last update applies the
+    /// latest path.
+    private let pathLock = NSLock()
+    /// Held from the reading of a peer health sample until it is applied, so
+    /// that samples apply in the order they were read: an older one would
+    /// pass for new traffic and clear a stall.
+    private let sampleLock = NSLock()
 
     // Guarded by `lock`.
     var tunnelHandle: Int32 = -1
@@ -132,21 +142,21 @@ final class WireGuardController: EngineController {
         return tunnelHandle >= 0 && activeKind == .amneziawg
     }
 
-    func handle(_ request: TunnelRequest, reply: @escaping (TunnelReply) -> Void) {
+    func handle(_ request: TunnelRequest) -> TunnelReply {
         let name = String(request.method.dropFirst(methodPrefix.count))
         switch name {
         case "connect", "connectStealth":
-            reply(connect(request, stealth: name == "connectStealth"))
+            return connect(request, stealth: name == "connectStealth")
         case "connectAmneziaWg":
-            reply(connectAmneziaWg(request))
+            return connectAmneziaWg(request)
         case "reconnect":
-            reply(reconnect(request))
+            return reconnect(request)
         case "disconnect":
-            reply(disconnect(request))
+            return disconnect(request)
         case "suspendForMigration":
-            reply(suspendForMigration(request))
+            return suspendForMigration(request)
         case "trafficStatistics":
-            reply(.success(request.id, trafficStatistics()))
+            return .success(request.id, trafficStatistics())
         case "resetIdentity", "recreateIdentityForAccount", "prepareIdentityForAccount":
             // The application changed the WireGuard identity: a cached
             // configuration must never reconnect with another key.
@@ -155,21 +165,18 @@ final class WireGuardController: EngineController {
                 reconnectCache = nil
                 lock.unlock()
             }
-            reply(.success(request.id))
+            return .success(request.id)
         case "resetAmneziaWgIdentity":
-            if isAmneziaWgRunning {
-                reply(.failure(request.id, WireGuardFailure.tunnelActive.error()))
-            } else {
-                lock.lock()
-                amneziaWgCache = nil
-                lock.unlock()
-                reply(.success(request.id))
-            }
+            if isAmneziaWgRunning { return .failure(request.id, WireGuardFailure.tunnelActive.error()) }
+            lock.lock()
+            amneziaWgCache = nil
+            lock.unlock()
+            return .success(request.id)
         case "prepareConnection", "prepareAmneziaWgConnection":
             // Handled by the provider (protection options and standby).
-            reply(.success(request.id))
+            return .success(request.id)
         default:
-            reply(.failure(request.id, TunnelError("invalid_request", details: ["stage": .string("unknown_method")])))
+            return .failure(request.id, TunnelError("invalid_request", details: ["stage": .string("unknown_method")]))
         }
     }
 
@@ -187,17 +194,43 @@ final class WireGuardController: EngineController {
     }
 
     func systemDidWake() {
-        defaultPathDidChange()
+        renewPath(woke: true)
     }
 
     func defaultPathDidChange() {
-        // The relay first, so that the keepalives of the tunnel rebind below
-        // reach its entry over the new path.
+        renewPath(woke: false)
+    }
+
+    private func renewPath(woke: Bool) {
+        // The relay first, so that what the tunnel sends once its sockets are
+        // open again reaches the relay's entry over the new path.
         repinRelay(logged: true)
+        pathLock.lock()
+        defer { pathLock.unlock() }
         lock.lock()
         let handle = tunnelHandle
         lock.unlock()
-        if handle >= 0 { FuzeEngine.pathChanged(handle) }
+        guard handle >= 0 else { return }
+        let boundInterface = host.physicalInterfaceIndex()
+        if woke {
+            FuzeEngine.systemWoke(handle, boundInterface: boundInterface)
+        } else {
+            FuzeEngine.pathChanged(handle, boundInterface: boundInterface)
+        }
+    }
+
+    /// Once a tunnel started with the physical interface `started` has its
+    /// handle: a path change during the start found no tunnel to update.
+    func renewPath(ifChangedFrom started: UInt32) {
+        pathLock.lock()
+        defer { pathLock.unlock() }
+        let boundInterface = host.physicalInterfaceIndex()
+        guard boundInterface != started else { return }
+        lock.lock()
+        let handle = tunnelHandle
+        lock.unlock()
+        guard handle >= 0 else { return }
+        FuzeEngine.pathChanged(handle, boundInterface: boundInterface)
     }
 
     /// Pins the Stealth relay's next entry connections to the current
@@ -205,8 +238,8 @@ final class WireGuardController: EngineController {
     /// open ones. Called after a path change or a wake (`logged`), and once
     /// after the relay starts for a change that found no relay to update.
     func repinRelay(logged: Bool) {
-        relayPathLock.lock()
-        defer { relayPathLock.unlock() }
+        pathLock.lock()
+        defer { pathLock.unlock() }
         lock.lock()
         let relay = stealthHandle
         lock.unlock()
@@ -262,18 +295,19 @@ final class WireGuardController: EngineController {
     }
 
     /// Stops the engines only if no other operation replaced them since
-    /// `expected` was observed. Returns false when nothing was done.
-    @discardableResult
-    func stopEngines(ifGeneration expected: UInt64) -> Bool {
+    /// `expected` was observed. Returns the generation this stop left, nil
+    /// when nothing was done.
+    private func stopEngines(ifGeneration expected: UInt64) -> UInt64? {
         lock.lock()
         guard generation == expected else {
             lock.unlock()
-            return false
+            return nil
         }
         let stopped = takeEnginesLocked()
+        let left = generation
         lock.unlock()
         finishStop(stopped)
-        return true
+        return left
     }
 
     private func takeEnginesLocked() -> (tunnel: Int32, relay: Int32, timer: DispatchSourceTimer?) {
@@ -305,7 +339,8 @@ final class WireGuardController: EngineController {
     func startRuntime() {
         let timer = DispatchSource.makeTimerSource(queue: runtimeQueue)
         timer.schedule(deadline: .now() + WireGuardController.runtimePeriod,
-                       repeating: WireGuardController.runtimePeriod)
+                       repeating: WireGuardController.runtimePeriod,
+                       leeway: WireGuardController.runtimeLeeway)
         timer.setEventHandler { [weak self] in
             self?.runtimeTick()
         }
@@ -317,60 +352,83 @@ final class WireGuardController: EngineController {
         timer.resume()
     }
 
-    /// One status sample: peer health, or the detection of an engine that
-    /// stopped by itself. The Stealth relay never stops by itself: an
-    /// unreachable entry shows as missing traffic (peer health).
-    private func runtimeTick() {
+    private enum Observation {
+        /// No tunnel runs, or it was replaced during the reading.
+        case none
+        case peer(healthy: Bool)
+        /// The engine of `generation` stopped by itself.
+        case stopped(kind: TunnelOwner, generation: UInt64)
+    }
+
+    /// Reads one status sample of the running tunnel and applies it to the
+    /// peer health.
+    private func observeEngine() -> Observation {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         lock.lock()
-        let handle = tunnelHandle
+        let handle = activePeer.isActive ? tunnelHandle : -1
         let expected = generation
         let kind = activeKind
         lock.unlock()
-        guard handle >= 0 else { return }
-        if case .success(let sample) = FuzeEngine.status(handle), sample.stoppedCode == FuzeCode.ok {
-            lock.lock()
-            guard generation == expected else {
-                lock.unlock()
-                return
-            }
-            let now = MonotonicClock.nowMs()
-            lastStatus = sample
-            lastStatusAt = now
-            let healthy = activePeer.observe(WireGuardPeerStats(sample), nowMs: now)
-            peerHealthy = healthy
-            lock.unlock()
-            host.updatePeerHealth(healthy)
-            return
-        }
-        // The engine stopped without being asked to.
-        guard stopEngines(ifGeneration: expected) else { return }
-        TunnelLog.wireguard.error("wireguard engine_stopped")
-        services.domainRoutes.clear()
-        host.updatePeerHealth(nil)
-        host.engineDidStopUnexpectedly(owner: kind, error: WireGuardFailure.serviceFailure.error())
-    }
-
-    /// One peer health observation for `session.status` (nil = unknown).
-    func observePeerHealth() -> Bool? {
-        lock.lock()
-        let handle = tunnelHandle
-        let expected = generation
-        let active = activePeer.isActive
-        let previous = peerHealthy
-        lock.unlock()
-        guard handle >= 0, active else { return nil }
+        guard handle >= 0 else { return .none }
         guard case .success(let sample) = FuzeEngine.status(handle), sample.stoppedCode == FuzeCode.ok else {
-            return previous
+            return .stopped(kind: kind, generation: expected)
         }
+        let networkAvailable = host.isPhysicalNetworkAvailable()
         lock.lock()
-        defer { lock.unlock() }
-        guard generation == expected else { return peerHealthy }
+        guard generation == expected else {
+            lock.unlock()
+            return .none
+        }
         let now = MonotonicClock.nowMs()
         lastStatus = sample
         lastStatusAt = now
-        let healthy = activePeer.observe(WireGuardPeerStats(sample), nowMs: now)
+        let healthy = activePeer.observe(WireGuardPeerStats(sample), networkAvailable: networkAvailable, nowMs: now)
         peerHealthy = healthy
-        return healthy
+        lock.unlock()
+        host.updatePeerHealth(healthy)
+        return .peer(healthy: healthy)
+    }
+
+    /// One observation: peer health, or the detection of an engine that
+    /// stopped by itself. The Stealth relay never stops by itself: an
+    /// unreachable entry shows as missing traffic (peer health).
+    private func runtimeTick() {
+        guard case .stopped(let kind, let expected) = observeEngine() else { return }
+        // The engine stopped without being asked to. Stopping the Stealth
+        // relay takes up to 2 s: the next connection may have begun by then,
+        // with its own gate, peer health and settings. This gate is the one
+        // of `expected`: a connection opens its own after a new generation.
+        let gate = services.domainRoutes.gate
+        guard let left = stopEngines(ifGeneration: expected) else { return }
+        let error = WireGuardFailure.serviceFailure.error()
+        TunnelLog.wireguard.error("wireguard engine_stopped")
+        services.trace.record(area: "wireguard", event: "engine_stopped", code: error.code)
+        services.domainRoutes.clear(ifGate: gate)
+        host.engineDidStopUnexpectedly(owner: kind, error: error) { [weak self] in
+            self?.isGeneration(left) ?? false
+        }
+    }
+
+    private func isGeneration(_ expected: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation == expected
+    }
+
+    /// One peer health observation for `session.status` (nil = unknown). A
+    /// stopped engine keeps its last one until the next tick settles it.
+    func observePeerHealth() -> Bool? {
+        switch observeEngine() {
+        case .none:
+            return nil
+        case .peer(let healthy):
+            return healthy
+        case .stopped:
+            lock.lock()
+            defer { lock.unlock() }
+            return peerHealthy
+        }
     }
 
     /// `{received, sent}` of the running tunnel, or null.
@@ -393,10 +451,10 @@ final class WireGuardController: EngineController {
 
     /// Applies settings and waits; returns the NSError code on failure
     /// (ECANCELED when `isCurrent` refused them at their turn).
-    func applySettingsAndWait(_ settings: NEPacketTunnelNetworkSettings,
+    func applySettingsAndWait(_ plan: RoutePlan,
                               ifCurrent isCurrent: @escaping () -> Bool = { true }) -> Int? {
         let slot = WireGuardWaitSlot<Int?>()
-        host.applyNetworkSettings(settings, ifCurrent: isCurrent) { error in
+        host.applyNetworkSettings(plan, ifCurrent: isCurrent) { error in
             slot.fill(error.map { ($0 as NSError).code })
         }
         guard let result = slot.wait(timeout: WireGuardController.settingsTimeout) else {
@@ -439,12 +497,13 @@ final class WireGuardController: EngineController {
         guard let addressing = addressing, isTunnelCurrent(generation: expected) else { return false }
         let plan = RoutePlanner.tunnelPlan(services.options.current, addressing: addressing,
                                            learned: services.domainRoutes.prefixes)
-        let failure = applySettingsAndWait(RoutePlanner.networkSettings(plan), ifCurrent: { [weak self] in
+        let failure = applySettingsAndWait(plan, ifCurrent: { [weak self] in
             self?.isTunnelCurrent(generation: expected) ?? false
         })
         guard let code = failure else { return true }
         if code != Int(ECANCELED) {
             TunnelLog.wireguard.error("wireguard domain_routes_apply_failed")
+            services.trace.record(area: "wireguard", event: "domain_routes_failed")
         }
         return false
     }

@@ -282,7 +282,7 @@ void main() {
       ..deviceEnrollmentIssue = const DeviceEnrollmentIssue(
         kind: DeviceEnrollmentIssueKind.deviceLimit,
         title: 'Retirez un appareil existant',
-        message: 'Retirez un appareil existant avant de vous reconnecter.',
+        message: 'Retirez un appareil existant, puis réessayez la connexion VPN.',
       );
     await pumpApp(tester, controller);
 
@@ -836,6 +836,10 @@ class TestController extends AppController {
     isInitialized = true;
     notifyListeners();
   }
+
+  // The lists of these tests are fixed.
+  @override
+  void refreshLocationsIfStale() {}
 
   @override
   Future<void> selectLocation(Location value) async {

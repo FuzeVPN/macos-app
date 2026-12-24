@@ -50,8 +50,8 @@ class _ConnectionPage extends StatelessWidget {
             icon: Icons.workspace_premium_outlined,
             color: AppTheme.warningFor(context),
           )
-        : _showsLiveConnectionState(controller)
-        ? _connectionState(controller.vpnStatus, context)
+        : controller.showsLiveState
+        ? _connectionState(controller, context)
         : _ConnectionState(
             label: context.tr('Vérification de la protection…'),
             description: context.tr(
@@ -60,6 +60,48 @@ class _ConnectionPage extends StatelessWidget {
             icon: Icons.shield_outlined,
             color: Theme.of(context).colorScheme.onSurfaceVariant,
           );
+    // Its own notice above says what to do about the session.
+    final expiredSessionShown =
+        controller.accountSessionExpired &&
+        controller.deviceEnrollmentIssue?.kind ==
+            DeviceEnrollmentIssueKind.sessionExpired;
+    final issueShown =
+        controller.deviceEnrollmentIssue != null &&
+        !subscriptionRequired &&
+        !expiredSessionShown;
+    final errorShown =
+        !issueShown &&
+        !subscriptionRequired &&
+        !controller.applicationLocationRequired &&
+        controller.errorMessage != null &&
+        !(_showsAnotherAccountsVpn(controller) &&
+            controller.errorMessage == otherAccountSessionMessage) &&
+        controller.errorMessage != controller.locationMigrationMessage &&
+        controller.errorMessage != controller.locationMigrationError;
+    // The notice of a refused server change then stands alone: it carries the
+    // action the error would have had.
+    final retriesAfterChange =
+        !issueShown &&
+        !errorShown &&
+        !controller.applicationLocationRequired &&
+        controller.locationMigration == null &&
+        controller.canRetryWhileBlocked;
+    final clockDetail =
+        controller.clockLooksWrong && controller.requiresExplicitDisconnect
+        ? context.tr(
+            'Si Windows ne peut pas la corriger pendant le blocage, déconnectez le VPN, corrigez-la, puis reconnectez-vous.',
+          )
+        : null;
+    // The failed attempt may name the clock itself: its card has the action.
+    final clockIsError =
+        errorShown && controller.errorMessage == controller.clockNotice;
+    final otherAccountNotes = [
+      // Unless the state above already says it.
+      if (state.description != context.tr(otherAccountSessionMessage))
+        otherAccountSessionMessage,
+      if (controller.anotherAccountsVpnLacksKillSwitch) 'Votre kill switch ne le protège pas : si ce VPN s’interrompt, votre trafic passe en clair.',
+      'Pour utiliser vos réglages, déconnectez-le, puis connectez-vous.',
+    ];
     return _PageLayout(
       title: 'Connexion VPN',
       subtitle:
@@ -78,7 +120,19 @@ class _ConnectionPage extends StatelessWidget {
             enabled:
                 controller.isInitialized &&
                 !controller.runtimeOwnedByAnotherUser,
+            canStop: controller.canStopBeforeInitialized,
           ),
+          if (_showsAnotherAccountsVpn(controller)) ...[
+            const SizedBox(height: 12),
+            _NoticeCard(
+              icon: Icons.info_outline,
+              title: 'Information',
+              message: otherAccountNotes.first,
+              detail: otherAccountNotes.length > 1
+                  ? otherAccountNotes.skip(1).map(context.tr).join(' ')
+                  : null,
+            ),
+          ],
           // Installed Windows copy only: the service performs the release.
           if (PlatformFeatures.administratorRelease &&
               controller.runtimeOwnedByAnotherUser &&
@@ -111,26 +165,100 @@ class _ConnectionPage extends StatelessWidget {
                   controller.locationMigration != null &&
                       controller.locationMigrationError != null
                   ? 'Actualiser le suivi'
+                  : retriesAfterChange
+                  ? 'Réessayer'
                   : null,
               onAction:
                   controller.locationMigration != null &&
                       controller.locationMigrationError != null &&
                       !controller.isConnectionBusy
                   ? controller.pollLocationMigrationNow
+                  : retriesAfterChange
+                  ? controller.retryConnection
                   : null,
             ),
           ],
-          if (controller.deviceEnrollmentIssue != null &&
-              !subscriptionRequired) ...[
+          if (controller.accountSessionExpired) ...[
+            const SizedBox(height: 12),
+            _NoticeCard(
+              icon: Icons.account_circle_outlined,
+              title: 'Session expirée',
+              message: 'Votre session a expiré. Connectez-vous de nouveau.',
+              detail: context.tr(
+                controller.signInKeepsVpn
+                    ? 'La protection du VPN reste en place pendant ce temps.'
+                    : 'Déconnectez le VPN avant de vous connecter à votre compte.',
+              ),
+              actionLabel: controller.signInKeepsVpn ? 'Se connecter' : null,
+              onAction: controller.signInKeepsVpn
+                  ? () => unawaited(_showSignInDialog(context, controller))
+                  : null,
+            ),
+          ],
+          if (controller.clockNotice case final notice? when !clockIsError) ...[
+            const SizedBox(height: 12),
+            _NoticeCard(
+              icon: Icons.schedule_outlined,
+              title: 'À vérifier',
+              message: notice,
+              detail: clockDetail,
+            ),
+          ],
+          if (controller.splitTunnelNotice case final notice?) ...[
+            const SizedBox(height: 12),
+            _NoticeCard(
+              icon: Icons.warning_amber_outlined,
+              title: 'À vérifier',
+              message: notice,
+            ),
+          ],
+          if (controller.vpnConfigurationRequested) ...[
+            const SizedBox(height: 12),
+            const _NoticeCard(
+              icon: Icons.info_outline,
+              title: 'Information',
+              message: vpnConfigurationRequestMessage,
+            ),
+          ],
+          if (_showsRestartOnDemand(controller)) ...[
+            const SizedBox(height: 12),
+            _NoticeCard(
+              key: const ValueKey('connection-restarts-on-demand'),
+              icon: Icons.info_outline,
+              title: 'Information',
+              message: restartsOnDemandMessage,
+              actionLabel: 'Déconnecter',
+              onAction: () => unawaited(controller.disconnectVpn()),
+            ),
+          ],
+          if (_showsReconnection(controller)) ...[
+            const SizedBox(height: 12),
+            _NoticeCard(
+              key: const ValueKey('connection-reconnects'),
+              icon: Icons.sync_outlined,
+              title: 'Reconnexion automatique',
+              message: reconnectsByItselfMessage,
+              actionLabel: 'Déconnecter',
+              onAction: () => unawaited(controller.disconnectVpn()),
+            ),
+          ],
+          if (issueShown) ...[
             const SizedBox(height: 12),
             _DeviceEnrollmentIssueCard(
               controller: controller,
               issue: controller.deviceEnrollmentIssue!,
             ),
           ] else if (!subscriptionRequired &&
-              controller.errorMessage != null &&
-              controller.errorMessage != controller.locationMigrationMessage &&
-              controller.errorMessage != controller.locationMigrationError) ...[
+              controller.applicationLocationRequired) ...[
+            const SizedBox(height: 12),
+            _NoticeCard(
+              icon: Icons.error_outline,
+              title: 'À vérifier',
+              message: applicationLocationRequiredMessage,
+              actionLabel: 'Quitter FuzeVPN',
+              onAction: () => unawaited(requestAppExit(context, controller)),
+            ),
+          ] else if (errorShown) ...[
             const SizedBox(height: 12),
             _NoticeCard(
               icon: _isInformationalNotice(controller)
@@ -147,12 +275,16 @@ class _ConnectionPage extends StatelessWidget {
                         controller.runtimeVerificationWindowsError != null
                   ? '${context.tr(controller.errorMessage!)}\n${context.tr('Code Windows : {code}').replaceAll('{code}', controller.runtimeVerificationWindowsError.toString())}'
                   : controller.errorMessage!,
+              detail: clockIsError ? clockDetail : null,
               actionLabel: _isInformationalNotice(controller)
                   ? null
                   : needsStealthUpdate
                   ? 'Mises à jour'
                   : alternatives.isNotEmpty
                   ? 'Protocole VPN'
+                  : controller.canRetryLocationChange ||
+                        controller.canRetryWhileBlocked
+                  ? 'Réessayer'
                   : 'Diagnostic',
               onAction: _isInformationalNotice(controller)
                   ? null
@@ -160,6 +292,9 @@ class _ConnectionPage extends StatelessWidget {
                   ? () => _showUpdatesDialog(context, controller)
                   : alternatives.isNotEmpty
                   ? () => _selectAlternativeProtocol(context, alternatives)
+                  : controller.canRetryLocationChange ||
+                        controller.canRetryWhileBlocked
+                  ? controller.retryConnection
                   : () => controller.selectSection(AppSection.help),
             ),
           ],
@@ -185,19 +320,30 @@ class _ConnectionPage extends StatelessWidget {
         ],
       ),
     );
-    if (selection != null && context.mounted) {
+    if (selection != null) {
       await controller.chooseAmneziaWgAlternative(selection);
     }
   }
 }
 
-// The startup resume under a retained kill switch runs before the controller
-// is initialized: its real state is shown, with the stop it can be given,
-// rather than a verification notice nothing can act on.
-bool _showsLiveConnectionState(AppController controller) =>
-    controller.isInitialized ||
-    controller.isConnectionCommandRunning ||
-    controller.isStoppingVpn;
+// macOS: a session that this window may stop but did not start.
+bool _showsAnotherAccountsVpn(AppController controller) =>
+    controller.usesAnotherAccountsVpn && controller.requiresExplicitDisconnect;
+
+// The main button connects meanwhile: the stop has its own.
+bool _showsRestartOnDemand(AppController controller) =>
+    controller.isInitialized &&
+    controller.restartsOnDemand &&
+    !controller.isConnectionBusy &&
+    controller.canDisconnectVpn;
+
+// Between two attempts, the main button connects as well. The same stop ends
+// the attempts and the rule above.
+bool _showsReconnection(AppController controller) =>
+    controller.isInitialized &&
+    controller.reconnectsByItself &&
+    controller.canDisconnectVpn &&
+    !_showsRestartOnDemand(controller);
 
 bool _showsSubscriptionRequiredHero(AppController controller) =>
     controller.isInitialized &&
@@ -227,11 +373,13 @@ class _ConnectionHero extends StatelessWidget {
     required this.controller,
     required this.state,
     required this.enabled,
+    required this.canStop,
   });
 
   final AppController controller;
   final _ConnectionState state;
   final bool enabled;
+  final bool canStop;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -243,16 +391,27 @@ class _ConnectionHero extends StatelessWidget {
       final hasNotice =
           controller.isLocationMigrationActive ||
           controller.locationMigrationError != null ||
+          controller.splitTunnelNotice != null ||
+          controller.clockNotice != null ||
+          controller.accountSessionExpired ||
+          controller.vpnConfigurationRequested ||
+          _showsRestartOnDemand(controller) ||
+          _showsReconnection(controller) ||
           (controller.deviceEnrollmentIssue != null && !subscriptionRequired) ||
-          (controller.errorMessage != null && !subscriptionRequired);
+          ((controller.errorMessage != null ||
+                  _showsAnotherAccountsVpn(controller) ||
+                  controller.applicationLocationRequired) &&
+              !subscriptionRequired);
       final panelPadding = wide && !hasNotice ? 28.0 : 20.0;
       // This panel has a fixed dark surface in both themes. Its status colors
       // therefore follow the dark palette independently of the app theme.
-      final statusColor = !_showsLiveConnectionState(controller)
+      final statusColor = !controller.showsLiveState
           ? const Color(0xFFB8C4CC)
           : subscriptionRequired
           ? const Color(0xFFFFBE70)
           : switch (controller.vpnStatus) {
+              VpnStatus.connected when controller.usesAnotherAccountsVpn =>
+                AppTheme.ivory,
               VpnStatus.connected => const Color(0xFF66D9AA),
               VpnStatus.blocked => const Color(0xFFFFBE70),
               VpnStatus.error => const Color(0xFFFF8C85),
@@ -334,7 +493,7 @@ class _ConnectionHero extends StatelessWidget {
         // cause (a disconnect in progress included) keeps the button off.
         onPressed: stopsOperation
             ? () => controller.disconnectVpn()
-            : !enabled ||
+            : !(enabled || canStop) ||
                   controller.isConnectionBusy ||
                   // The controller ignores Connect while an account sign-in
                   // runs; a Disconnect stays available.
@@ -579,6 +738,27 @@ class _ConnectionSummaryState extends State<_ConnectionSummary> {
   @override
   void initState() {
     super.initState();
+    WindowBridge.presentation.addListener(_followWindow);
+    if (WindowBridge.presentation.value.visible) _startTimer();
+  }
+
+  /// Nothing is refreshed for a window nobody can see. Once it shows again,
+  /// the duration and the counters are brought up to date at once.
+  void _followWindow() {
+    final visible = WindowBridge.presentation.value.visible;
+    if (visible == (_timer != null)) return;
+    if (!visible) {
+      _timer?.cancel();
+      _timer = null;
+      _trafficRead = false;
+      return;
+    }
+    _startTimer();
+    setState(() {});
+    unawaited(_refreshTraffic());
+  }
+
+  void _startTimer() {
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (!mounted) return;
       if (widget.controller.vpnStatus != VpnStatus.connected) {
@@ -617,6 +797,7 @@ class _ConnectionSummaryState extends State<_ConnectionSummary> {
 
   @override
   void dispose() {
+    WindowBridge.presentation.removeListener(_followWindow);
     _timer?.cancel();
     super.dispose();
   }

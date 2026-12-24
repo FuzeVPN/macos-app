@@ -821,6 +821,59 @@ func TestSplitMapKeepsDirectConnections(t *testing.T) {
 	}
 }
 
+// A long datagram comes in fragments, and only the first one tells its ports:
+// they all keep the address of its connection, or the system cannot join them.
+func TestSplitMapKeepsFragmentsTogether(t *testing.T) {
+	gate := openMap(t)
+	gate.route(splitServer)
+	server := netip.AddrPortFrom(splitServer, 4500)
+	direct := netip.MustParseAddrPort("10.66.0.2:50001")
+	other := netip.MustParseAddrPort("10.66.0.2:50002")
+	send(t, gate, udpPacket(t, direct, server, []byte("question")))
+	substitute := substituteOf(t, gate, "www.example.com", "203.0.113.1")
+	send(t, gate, udpPacket(t, other, netip.AddrPortFrom(substitute, 4500), []byte("question")))
+	fragments := func(local netip.AddrPort, id uint16) (parts [2][]byte) {
+		whole := udpPacket(t, server, local, bytes.Repeat([]byte("fragment"), 200))
+		parts[0], parts[1] = bytes.Clone(whole[:20+1360]), append(bytes.Clone(whole[:20]), whole[20+1360:]...)
+		for index, part := range parts {
+			binary.BigEndian.PutUint16(part[2:], uint16(len(part)))
+			binary.BigEndian.PutUint16(part[4:], id)
+			binary.BigEndian.PutUint16(part[6:], []uint16{0x2000, 1360 / 8}[index])
+			part[10], part[11] = 0, 0
+			binary.BigEndian.PutUint16(part[10:], internetChecksum(part[:20], 0))
+		}
+		return parts
+	}
+	from := func(part []byte) netip.Addr {
+		part = bytes.Clone(part)
+		if gate.inbound(part, nil) != len(part) || internetChecksum(part[:20], 0) != 0 {
+			t.Fatal("a fragment was refused")
+		}
+		source, _ := endpoints(t, part)
+		return source
+	}
+	// The other connection gets the identifier of the first one afterwards.
+	for index, tc := range []struct {
+		local netip.AddrPort
+		want  netip.Addr
+	}{{direct, splitServer}, {other, substitute}, {direct, splitServer}} {
+		for _, part := range fragments(tc.local, 7) {
+			if got := from(part); got != tc.want {
+				t.Fatalf("datagram %d: a fragment came from %v", index, got)
+			}
+		}
+	}
+	// Several datagrams at once, more than are remembered in the end.
+	for id := uint16(100); id < 300; id += 2 {
+		one, two := fragments(direct, id), fragments(direct, id+1)
+		for _, part := range [][]byte{one[0], two[0], one[1], two[1]} {
+			if from(part) != splitServer {
+				t.Fatal("a fragment was translated")
+			}
+		}
+	}
+}
+
 // The table of the direct connections forgets those that ended, then those
 // that are silent: a live one would be reset.
 func TestSplitMapForgetsDirectConnections(t *testing.T) {
@@ -1012,6 +1065,11 @@ func TestSplitMapOverTCP(t *testing.T) {
 	if len(receive(t, gate, tcpPacket(splitResolver, local(7), 1, 0x18, framed(other)))) != 0 {
 		t.Fatal("an unknown connection was delivered")
 	}
+	// Data that comes with the start of the connection is not read.
+	if len(receive(t, gate, tcpPacket(splitResolver, local(8), 1, 0x12, framed(covered)))) != 0 ||
+		len(receive(t, gate, tcpPacket(splitResolver, local(8), 2, 0x18, framed(other)))) != 0 {
+		t.Fatal("a connection that starts with data was delivered")
+	}
 }
 
 func TestSplitMapTCPOrder(t *testing.T) {
@@ -1170,8 +1228,34 @@ func TestSplitGateConfiguration(t *testing.T) {
 	}
 }
 
-// Whatever a resolver sends, the system never reads the real address of a
-// covered name, and nothing breaks.
+// checkHidden verifies that an answer the system reads gives no real address
+// of a covered name, nor the target of its alias.
+func checkHidden(t *testing.T, gate *splitMap, wire []byte) {
+	t.Helper()
+	var message dnsmessage.Message
+	if message.Unpack(wire) != nil || !message.Response || message.OpCode != 0 {
+		return
+	}
+	if !slices.ContainsFunc(message.Questions, func(question dnsmessage.Question) bool {
+		text := strings.ToLower(question.Name.String())
+		return text == "example.com." || strings.HasSuffix(text, ".example.com.")
+	}) {
+		return
+	}
+	for _, record := range message.Answers {
+		if record.Header.Type == dnsmessage.TypeCNAME || record.Header.Type == dnsTypeDNAME {
+			t.Fatal("the target of an alias came out")
+		}
+	}
+	for _, address := range addressesOf(&message) {
+		if !splitPool.Contains(address) && !gate.keeps(address) {
+			t.Fatalf("the real address %v came out", address)
+		}
+	}
+}
+
+// Whatever a resolver sends, over UDP or TCP, the system never reads the real
+// address of a covered name, and nothing breaks.
 func FuzzSplitGate(f *testing.F) {
 	chain := reply(typeA, "www.example.com", recordCNAME("www.example.com", "cdn.net"), recordA("cdn.net", "203.0.113.1"))
 	chain.Additionals = []dnsmessage.Resource{recordAAAA("cdn.net", "2001:db8::1"), recordHTTPS("www.example.com", "cdn.net")}
@@ -1181,12 +1265,12 @@ func FuzzSplitGate(f *testing.F) {
 		reply(typeA, "example.org", recordA("example.org", "203.0.113.1")),
 	} {
 		wire := pack(f, message)
-		f.Add(udpPacket(f, splitResolver, splitClient, wire), wire)
-		f.Add(udpPacket(f, splitResolver6, splitClient6, wire), wire)
-		f.Add(tcpPacket(splitResolver, splitClient, 1, 0x18, framed(wire)), wire)
+		f.Add(udpPacket(f, splitResolver, splitClient, wire), wire, uint16(0))
+		f.Add(udpPacket(f, splitResolver6, splitClient6, wire), wire, uint16(1))
+		f.Add(tcpPacket(splitResolver, splitClient, 1, 0x18, framed(wire)), wire, uint16(len(wire)+2))
 	}
-	f.Add(icmpPacket(splitResolver.Addr(), splitClient.Addr(), 3, tcpPacket(splitClient, splitResolver, 1, 2, nil)), []byte("x"))
-	f.Fuzz(func(t *testing.T, packet, wire []byte) {
+	f.Add(icmpPacket(splitResolver.Addr(), splitClient.Addr(), 3, tcpPacket(splitClient, splitResolver, 1, 2, nil)), []byte("x"), uint16(2))
+	f.Fuzz(func(t *testing.T, packet, wire []byte, cut uint16) {
 		gate, hold := openMap(t), newSplitHold(splitNames{domains: []string{"example.com"}},
 			[]netip.Addr{splitResolver.Addr(), splitResolver6.Addr()})
 		defer hold.close()
@@ -1204,25 +1288,29 @@ func FuzzSplitGate(f *testing.F) {
 		if len(wire) > 1400 {
 			return
 		}
-		answer := receive(t, gate, udpPacket(t, splitResolver, splitClient, wire))
-		_, _, got, ok := parseUDPPacket(answer)
-		var message dnsmessage.Message
-		if !ok || message.Unpack(got) != nil || !message.Response || message.OpCode != 0 {
-			return
+		if _, _, got, ok := parseUDPPacket(receive(t, gate, udpPacket(t, splitResolver, splitClient, wire))); ok {
+			checkHidden(t, gate, got)
 		}
-		covered := false
-		for _, question := range message.Questions {
-			text := strings.ToLower(question.Name.String())
-			covered = covered || text == "example.com." || strings.HasSuffix(text, ".example.com.")
-		}
-		for _, record := range message.Answers {
-			if covered && (record.Header.Type == dnsmessage.TypeCNAME || record.Header.Type == dnsTypeDNAME) {
-				t.Fatal("the target of an alias came out")
+		// Over TCP: two messages in one segment, then cut anywhere, then any
+		// bytes. An exclude gate changes nothing.
+		stream := framed(wire, wire)
+		at := int(cut) % (len(stream) + 1)
+		local := func(port uint16) netip.AddrPort { return netip.AddrPortFrom(splitClient.Addr(), port) }
+		for index, parts := range [][][]byte{{stream}, {stream[:at], stream[at:]}, {wire, packet[:min(len(packet), 1400)]}} {
+			got := slices.Concat(segments(t, gate, local(uint16(1+index)), parts...)...)
+			if index < 2 && len(got) == len(stream) {
+				checkHidden(t, gate, got[2:][:len(wire)])
+				checkHidden(t, gate, got[4+len(wire):])
 			}
-		}
-		for _, address := range addressesOf(&message) {
-			if covered && !splitPool.Contains(address) && !gate.keeps(address) {
-				t.Fatalf("the real address %v came out", address)
+			sequence := uint32(7)
+			hold.inbound(tcpPacket(splitResolver, local(uint16(1+index)), sequence-1, 0x12, nil), func([]byte) {})
+			for _, part := range parts {
+				segment := tcpPacket(splitResolver, local(uint16(1+index)), sequence, 0x18, part)
+				same := bytes.Clone(segment)
+				if n := hold.inbound(segment, func([]byte) {}); n != 0 && n != len(segment) || !bytes.Equal(segment, same) {
+					t.Fatal("an exclude gate changed a segment")
+				}
+				sequence += uint32(len(part))
 			}
 		}
 	})

@@ -382,38 +382,38 @@
     }
   },
   "go": {
-    "version": "1.27.4",
+    "version": "1.27.5",
     "darwin": {
       "arm64": {
-        "name": "go1.27.4.darwin-arm64.tar.gz",
-        "url": "https://go.dev/dl/go1.27.4.darwin-arm64.tar.gz",
+        "name": "go1.27.5.darwin-arm64.tar.gz",
+        "url": "https://go.dev/dl/go1.27.5.darwin-arm64.tar.gz",
         "algorithm": "SHA256",
-        "hash": "91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4",
-        "sha256": "91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4"
+        "hash": "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0",
+        "sha256": "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0"
       },
       "amd64": {
-        "name": "go1.27.4.darwin-amd64.tar.gz",
-        "url": "https://go.dev/dl/go1.27.4.darwin-amd64.tar.gz",
+        "name": "go1.27.5.darwin-amd64.tar.gz",
+        "url": "https://go.dev/dl/go1.27.5.darwin-amd64.tar.gz",
         "algorithm": "SHA256",
-        "hash": "2b799377704ef12db39bd254995d5c348c9cc8d86562ca817724390e56c38f43",
-        "sha256": "2b799377704ef12db39bd254995d5c348c9cc8d86562ca817724390e56c38f43"
+        "hash": "830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597",
+        "sha256": "830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597"
       }
     },
-    "goroot": ".toolchain/go1.27.4"
+    "goroot": ".toolchain/go1.27.5"
   },
   "go_modules": {
     "module": "fuzevpn/macos/engine",
     "directory": "macos/engine",
     "require": {
-      "github.com/amnezia-vpn/amneziawg-go/v3": "v3.1.20260814",
+      "github.com/amnezia-vpn/amneziawg-go/v3": "v3.1.20261116",
       "github.com/xtls/xray-core": "v1.260327.1-0.20261109052709-676eaf66f8f0",
-      "golang.org/x/net": "v0.62.0",
-      "golang.org/x/sys": "v0.49.0"
+      "golang.org/x/net": "v0.64.0",
+      "golang.org/x/sys": "v0.50.0"
     },
     "indirect": {
       "github.com/refraction-networking/utls": "v1.8.3-0.20261108164504-a13c59ffe98b",
       "github.com/xtls/reality": "v0.0.0-20261108101329-4bb46b2afd8b",
-      "golang.org/x/crypto": "v0.58.0",
+      "golang.org/x/crypto": "v0.60.0",
       "google.golang.org/grpc": "v1.85.0",
       "google.golang.org/protobuf": "v1.36.12",
       "github.com/apernet/quic-go": "v0.61.1-0.20260806010916-184d081eef3e"
@@ -427,7 +427,7 @@
     "stealth_build": "26.11.9",
     "patch": "macos/engine/xray-macos.patch",
     "patched_files_sha256": {
-      "app/proxyman/inbound/worker.go": "111c19dfda5e299a091f0c66380a5d84a250c2cee1849a5636ae1795f016ca44",
+      "app/proxyman/inbound/worker.go": "11fb5de9810a7138d94de24217a186b34d81c7105e2934b62aa4e8ed354660ed",
       "transport/internet/reality/reality.go": "5e71e68a5bc8ec366f9b9da48499aab04f23dd5a982f0300fcbb3129bf68e3f8",
       "common/platform/platform.go": "6132f452cb905065675e7c5bcb5de1a99cf39f3ac03f34bfe36d7c6a586828c5",
       "transport/internet/splithttp/dialer.go": "3a7e02b5664e8662b0996772d6021fb94a096bfad5e367e9645297fe56c838fc"

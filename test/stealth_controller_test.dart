@@ -9,6 +9,7 @@ import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/amneziawg_models.dart';
 import 'package:fuzevpn_macos/core/api_client.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/stealth_cache.dart';
 import 'package:fuzevpn_macos/core/stealth_models.dart';
@@ -17,6 +18,7 @@ import 'package:fuzevpn_macos/core/wireguard_bridge.dart';
 
 import 'amneziawg_api_test.dart' show amneziaWgProfileJson;
 import 'support/audit_fixtures.dart' as audit;
+import 'support/desktop_platforms.dart';
 
 const _version = '26.11.9';
 const _raw = 'vless-reality-raw';
@@ -25,6 +27,11 @@ const _notFound = ApiException(
   statusCode: HttpStatus.notFound,
   observedHttpStatus: HttpStatus.notFound,
   errorCode: 'not_found',
+);
+const _busy = ApiException(
+  statusCode: HttpStatus.serviceUnavailable,
+  observedHttpStatus: HttpStatus.serviceUnavailable,
+  errorCode: 'server_error',
 );
 final _clientKey = base64.encode(List.filled(32, 1));
 final _amneziaKey = base64.encode(List.filled(32, 4));
@@ -101,6 +108,7 @@ class _Api extends audit.ProbeApi {
   int newAmneziaDevices = 0;
   Completer<void>? registerGate;
   Completer<void>? grantGate;
+  Completer<void>? availabilityGate;
   final amneziaAttachments = <String>[];
   final wireGuardAttachments = <String>[];
   final registrations = <String>[];
@@ -144,6 +152,7 @@ class _Api extends audit.ProbeApi {
   @override
   Future<StealthAvailability> getStealth(String token) async {
     availabilityReads++;
+    await availabilityGate?.future;
     if (getError case final error?) throw error;
     if (offline) throw const SocketException('offline');
     if (!enabled) return const StealthAvailability.unavailable();
@@ -259,6 +268,7 @@ class _Api extends audit.ProbeApi {
     hasAmnezia = false;
   }
 
+  // expectSync: these doubles also answer during a pump.
   @override
   Future<StealthGrant> requestStealth(
     String token, {
@@ -267,8 +277,8 @@ class _Api extends audit.ProbeApi {
   }) async {
     requests++;
     await grantGate?.future;
-    expect(deviceId, audit.device.deviceId);
-    expect(engineVersion, _version);
+    expectSync(deviceId, audit.device.deviceId);
+    expectSync(engineVersion, _version);
     if (offline) throw const SocketException('offline');
     if (postError case final error?) throw error;
     return grant;
@@ -355,6 +365,20 @@ class _Bridge extends audit.ProbeWireGuard {
     return _amneziaKey;
   }
 
+  final renewals = <List<Map<String, Object>>>[];
+  @override
+  Future<void> renewStealth(
+    DeviceConfiguration configuration, {
+    required String accountId,
+    required String clientPublicKey,
+    required List<Map<String, Object>> entries,
+  }) async {
+    expect(configuration.deviceId, audit.device.deviceId);
+    expect(accountId, audit.account.userId);
+    expect(clientPublicKey, _clientKey);
+    renewals.add(entries);
+  }
+
   int amneziaResets = 0;
   void Function()? onAmneziaReset;
   @override
@@ -386,6 +410,8 @@ class _Bridge extends audit.ProbeWireGuard {
     expect(accountId, audit.account.userId);
     if (amneziaFailure case final failure?) throw failure;
     if (failAmnezia) throw PlatformException(code: 'tunnel_handshake_timeout');
+    if (!started.isCompleted) started.complete();
+    await connectGate?.future;
     _backend = VpnProtocol.amneziaWg;
     connected = true;
   }
@@ -398,11 +424,11 @@ class _Bridge extends audit.ProbeWireGuard {
     required Map<String, Object> attempt,
   }) async {
     sequence.add(VpnProtocol.stealth);
-    expect(configuration.endpoint, _activation.endpoint);
-    expect(configuration.allowedIps, _activation.allowedIps);
-    expect(configuration.serverPublicKey, _activation.serverPublicKey);
-    expect(accountId, audit.account.userId);
-    expect(clientPublicKey, _clientKey);
+    expectSync(configuration.endpoint, _activation.endpoint);
+    expectSync(configuration.allowedIps, _activation.allowedIps);
+    expectSync(configuration.serverPublicKey, _activation.serverPublicKey);
+    expectSync(accountId, audit.account.userId);
+    expectSync(clientPublicKey, _clientKey);
     attempts.add(attempt);
     if (!started.isCompleted) started.complete();
     await connectGate?.future;
@@ -519,6 +545,41 @@ void main() {
         );
     }
 
+    for (final host in HostPlatform.values) {
+      for (final protocol in const [awg, stealth]) {
+        test(
+          'a remembered connection that succeeds after its cancellation '
+          'does not stop the next one (${host.name}, ${protocol.name})',
+          () async {
+            withHostPlatform(host);
+            seedPreparedCache();
+            // Automatic reaches AmneziaWG after a WireGuard with no answer.
+            bridge.failDirect = protocol == awg;
+            store.preference = protocol == awg ? 'auto' : 'stealth';
+            final gate = bridge.connectGate = Completer<void>();
+            final app = await initialize();
+            final connecting = app.quickConnect();
+            await bridge.started.future.timeout(const Duration(seconds: 3));
+            final stopping = app.disconnectVpn();
+            gate.complete();
+            await Future.wait([connecting, stopping]);
+            final attempted = [if (protocol == awg) wg, protocol];
+            expect(bridge.sequence, attempted);
+            expect(app.vpnStatus, VpnStatus.disconnected);
+            // Only the explicit stop.
+            expect(bridge.disconnectCalls, 1);
+
+            await app.quickConnect();
+            await pumpEventQueue();
+            expect(bridge.sequence, [...attempted, ...attempted]);
+            expect(app.vpnStatus, VpnStatus.connected);
+            expect(app.activeProtocol, protocol);
+            expect(bridge.disconnectCalls, 1);
+          },
+        );
+      }
+    }
+
     test(
       'a missing active WireGuard profile must be restored before a new grant',
       () async {
@@ -585,6 +646,80 @@ void main() {
       expect(store.cache?.grant, isNotNull);
     });
 
+    test('an availability that one request missed is asked again', () async {
+      api.getError = _busy;
+      bridge
+        ..failDirect = true
+        ..failAmnezia = true;
+      final app = await prepare();
+      expect(app.stealthAvailable, isFalse);
+      api.getError = null;
+      await app.quickConnect();
+      expect(bridge.sequence, [wg, awg, stealth]);
+      expect(app.vpnStatus, VpnStatus.connected);
+      expect(app.activeProtocol, stealth);
+    });
+
+    test('an availability still missing keeps the direct failure', () async {
+      api.getError = _busy;
+      bridge
+        ..failDirect = true
+        ..failAmnezia = true;
+      final app = await prepare();
+      await app.quickConnect();
+      expect(bridge.sequence, [wg, awg]);
+      expect(app.vpnStatus, isNot(VpnStatus.connected));
+      expect(app.errorMessage, isNot(contains('mode furtif')));
+    });
+
+    test('an availability that hangs delays no stored activation', () async {
+      store
+        ..deviceId = audit.device.deviceId
+        ..cache = persisted(
+          StealthCache(
+            accountId: audit.account.userId,
+            publicKey: _clientKey,
+            location: _allProtocols,
+            configuration: _activation,
+          ),
+        )
+        // Stealth won the last time on this network.
+        ..networkMemory = jsonEncode({
+          'version': 1,
+          'network': window.network,
+          'location': _allProtocols.id,
+          'step': 2,
+          'since': now.millisecondsSinceEpoch,
+        });
+      api.getError = _busy;
+      final app = await initialize();
+      final gate = api.availabilityGate = Completer<void>();
+      addTearDown(gate.complete);
+      await app.quickConnect().timeout(const Duration(seconds: 1));
+      expect(api.availabilityReads, greaterThan(1));
+      expect(bridge.sequence, [wg]);
+      expect(app.activeProtocol, wg);
+    });
+
+    test('a disconnect does not wait for the availability', () async {
+      bridge
+        ..failDirect = true
+        ..failAmnezia = true;
+      api.getError = _busy;
+      final app = await prepare();
+      final gate = api.availabilityGate = Completer<void>();
+      final connecting = app.quickConnect();
+      await pumpEventQueue();
+      expect(bridge.sequence, [wg, awg]);
+      expect(app.isConnectionBusy, isTrue);
+      await app.disconnectVpn().timeout(const Duration(seconds: 1));
+      await connecting.timeout(const Duration(seconds: 1));
+      expect(app.vpnStatus, VpnStatus.disconnected);
+      gate.complete();
+      await pumpEventQueue();
+      expect(bridge.sequence, [wg, awg]);
+    });
+
     test('quick connect joins an enrollment already in progress', () async {
       api.registerGate = Completer<void>();
       final app = await initialize();
@@ -599,6 +734,41 @@ void main() {
       expect(api.newAmneziaDevices, 0);
       expect(api.amneziaAttachments, [audit.device.deviceId]);
       expect(api.requests, 1);
+    });
+
+    test('a disconnect does not wait for an enrollment in progress', () async {
+      final gate = api.registerGate = Completer<void>();
+      final app = await initialize();
+      final connecting = app.quickConnect();
+      await pumpEventQueue();
+      expect(app.isConnectionBusy, isTrue);
+
+      await app.disconnectVpn().timeout(const Duration(seconds: 1));
+      await connecting.timeout(const Duration(seconds: 1));
+
+      expect(app.vpnStatus, VpnStatus.disconnected);
+      expect(app.requiresExplicitDisconnect, isFalse);
+      gate.complete();
+      await pumpEventQueue();
+      expect(bridge.sequence, isEmpty);
+    });
+
+    test('a disconnect does not wait for a profile being prepared', () async {
+      final gate = api.grantGate = Completer<void>();
+      bridge.failDirect = true;
+      final app = await initialize();
+      final connecting = app.quickConnect();
+      await pumpEventQueue();
+      expect(bridge.sequence, [wg]);
+      expect(app.isConnectionBusy, isTrue);
+
+      await app.disconnectVpn().timeout(const Duration(seconds: 1));
+      await connecting.timeout(const Duration(seconds: 1));
+
+      expect(app.vpnStatus, VpnStatus.disconnected);
+      gate.complete();
+      await pumpEventQueue();
+      expect(bridge.sequence, [wg]);
     });
 
     test(
@@ -1049,6 +1219,73 @@ void main() {
       },
     );
 
+    for (final (name, failure) in [
+      (
+        'asks to wait',
+        const ApiException(
+          statusCode: HttpStatus.tooManyRequests,
+          observedHttpStatus: HttpStatus.tooManyRequests,
+          errorCode: 'rate_limited',
+          retryAfterSeconds: 30,
+        ),
+      ),
+      ('fails', _busy),
+      ('does not answer', null),
+    ]) {
+      test('a remembered Stealth that stops working falls back to the direct '
+          'steps when the service $name', () async {
+        bridge
+          ..failDirect = true
+          ..failAmnezia = true;
+        final app = await prepare();
+        await app.quickConnect();
+        expect(app.activeProtocol, stealth);
+        await app.disconnectVpn();
+        final requests = api.requests;
+        api
+          ..postError = failure
+          ..offline = failure == null;
+        bridge
+          ..failDirect = false
+          ..failures = 100
+          ..sequence.clear();
+        await app.quickConnect();
+        expect(api.requests, requests + 1);
+        expect(bridge.sequence, [...List.filled(5, stealth), wg]);
+        expect(app.activeProtocol, wg);
+        expect(app.vpnStatus, VpnStatus.connected);
+        expect(app.errorMessage, isNull);
+        expect(app.deviceEnrollmentIssue, isNull);
+        await app.disconnectVpn();
+        bridge.sequence.clear();
+        await app.quickConnect();
+        expect(bridge.sequence, [wg]);
+      });
+    }
+
+    test('a refused session still ends a remembered Stealth', () async {
+      bridge
+        ..failDirect = true
+        ..failAmnezia = true;
+      final app = await prepare();
+      await app.quickConnect();
+      expect(app.activeProtocol, stealth);
+      await app.disconnectVpn();
+      api.postError = const ApiException(
+        statusCode: HttpStatus.unauthorized,
+        observedHttpStatus: HttpStatus.unauthorized,
+        errorCode: 'unauthorized',
+      );
+      bridge
+        ..failDirect = false
+        ..failures = 100
+        ..sequence.clear();
+      await app.quickConnect();
+      expect(bridge.sequence, List.filled(5, stealth));
+      expect(app.activeProtocol, isNull);
+      expect(app.profile, isNull);
+    });
+
     test('remembers stealth on this network but always restarts with first RAW entry', () async {
       bridge
         ..failDirect = true
@@ -1114,17 +1351,31 @@ void main() {
         clientPublicKey: _clientKey,
         attempt: attempt,
       );
+      await realBridge.renewStealth(
+        _activation,
+        accountId: audit.account.userId,
+        clientPublicKey: _clientKey,
+        entries: api.grant.attempts,
+      );
       expect(calls.map((call) => call.method), [
         'prepareConnection',
         'connect',
         'connectStealth',
+        'renewStealth',
       ]);
       expect(calls.first.arguments, containsPair('stealth', true));
-      expect(calls.last.arguments, {
+      expect(calls[2].arguments, {
         ...calls[1].arguments as Map<Object?, Object?>,
         'accountId': audit.account.userId,
         'clientPublicKey': _clientKey,
         'stealth': attempt,
+      });
+      expect(calls.last.arguments, {
+        'accountId': audit.account.userId,
+        'clientPublicKey': _clientKey,
+        'deviceId': _activation.deviceId,
+        'serverPublicKey': _activation.serverPublicKey,
+        'entries': api.grant.attempts,
       });
     },
   );
@@ -1141,6 +1392,60 @@ void main() {
       expect(api.requests, prepared);
     },
   );
+
+  test('stealth asks again for an availability that one request missed', () async {
+    api.getError = _busy;
+    store.preference = 'stealth';
+    final app = await initialize();
+    expect(app.stealthAvailable, isFalse);
+    final reads = api.availabilityReads;
+    await app.quickConnect();
+    expect(api.availabilityReads, greaterThan(reads));
+    expect(app.vpnStatus, isNot(VpnStatus.connected));
+    expect(app.errorMessage, 'Le mode furtif est indisponible.');
+
+    api.getError = null;
+    await app.quickConnect();
+    expect(app.vpnStatus, VpnStatus.connected);
+    expect(app.activeProtocol, VpnProtocol.stealth);
+    expect(app.errorMessage, isNull);
+  });
+
+  for (final connected in [true, false]) {
+    test('another server asks again for the availability '
+        '(from a tunnel: $connected)', () async {
+      seedCache();
+      api
+        ..locationsOffered = [audit.source.id, audit.target.id]
+        ..getError = _busy;
+      final app = await initialize();
+      if (connected) await app.quickConnect();
+      expect(bridge.connected, connected);
+
+      api.getError = null;
+      await app.prepareLocationChange(audit.target);
+      if (connected) {
+        await app.confirmPreparedLocationChange();
+      } else {
+        await app.quickConnect();
+      }
+      expect(app.errorMessage, isNull);
+      expect(app.vpnStatus, VpnStatus.connected);
+      expect(app.activeProtocol, VpnProtocol.stealth);
+      expect(app.tunnelLocationId, audit.target.id);
+    });
+  }
+
+  test('a stored grant does not wait for the availability', () async {
+    seedCache();
+    api.getError = _busy;
+    final app = await initialize();
+    final gate = api.availabilityGate = Completer<void>();
+    addTearDown(gate.complete);
+    await app.quickConnect().timeout(const Duration(seconds: 1));
+    expect(app.vpnStatus, VpnStatus.connected);
+    expect(app.activeProtocol, VpnProtocol.stealth);
+  });
 
   test('already enrolled device can use an empty location list', () async {
     store.deviceId = audit.device.deviceId;
@@ -1196,6 +1501,77 @@ void main() {
       expect(bridge.disconnectCalls, 0);
     },
   );
+
+  for (final (host, protocol, told) in [
+    (HostPlatform.macos, VpnProtocol.stealth, 1),
+    (HostPlatform.macos, VpnProtocol.wireGuard, 0),
+    (HostPlatform.windows, VpnProtocol.stealth, 0),
+  ]) {
+    test('a renewed grant reaches the macOS extension that may replay its '
+        'Stealth tunnel (${host.name}, ${protocol.name})', () async {
+      withHostPlatform(host);
+      seedCache();
+      if (protocol != VpnProtocol.stealth) store.preference = 'auto';
+      now = api.grant.refreshAfter.add(const Duration(hours: 1));
+      api.grant = _grant(shortId: 'dd22', refreshAfter: '2030-01-06T00:00:00Z');
+      final app = await initialize();
+      await app.quickConnect();
+      await pumpEventQueue();
+      expect(app.activeProtocol, protocol);
+      expect(api.requests, 1);
+      expect(bridge.renewals, hasLength(told));
+      if (told == 0) return;
+      expect(bridge.renewals.single, api.grant.attempts);
+      expect(bridge.attempts, hasLength(1));
+    });
+  }
+
+  for (final protocol in [VpnProtocol.stealth, VpnProtocol.wireGuard]) {
+    test('a new grant that is due already is not asked for again at once '
+        '(${protocol.name})', () async {
+      seedCache();
+      if (protocol != VpnProtocol.stealth) store.preference = 'auto';
+      now = api.grant.refreshAfter.add(const Duration(hours: 1));
+      final app = await initialize();
+      await app.quickConnect();
+      expect(app.activeProtocol, protocol);
+      // The service keeps answering with the same grant, still valid.
+      await pumpEventQueue(times: 30);
+      final requests = api.requests;
+      expect(app.vpnStatus, VpnStatus.connected);
+      expect(requests, 1);
+    });
+  }
+
+  testWidgets('a due grant is asked for every five minutes until it ends', (
+    tester,
+  ) async {
+    seedCache();
+    final start = api.grant.validUntil.subtract(const Duration(minutes: 12));
+    now = start;
+    final starting = initialize();
+    await tester.pump(const Duration(seconds: 1));
+    final app = await starting;
+    final connecting = app.quickConnect();
+    await tester.pump(const Duration(seconds: 1));
+    await connecting;
+    expect(app.activeProtocol, VpnProtocol.stealth);
+    final observed = <int>[];
+    for (var minute = 1; minute <= 30; ++minute) {
+      now = start.add(Duration(minutes: minute));
+      await tester.pump(const Duration(minutes: 1));
+      observed.add(api.requests);
+    }
+    expect(observed.take(12), [
+      ...List.filled(4, 1),
+      ...List.filled(5, 2),
+      ...List.filled(3, 3),
+    ]);
+    // Past its end, only a connection asks for another one.
+    expect(observed.last, 3);
+    app.dispose();
+    running = null;
+  });
 
   test('a different account cannot use the saved grant', () async {
     seedCache(accountId: 'other-user');

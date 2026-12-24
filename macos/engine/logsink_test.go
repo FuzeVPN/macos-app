@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// Every Errorf format of amneziawg-go v3.1.20260814 (device package), with
+// Every Errorf format of amneziawg-go v3.1.20261116 (device package), with
 // its expected code. Re-derive on every engine bump:
 // grep -rn 'log.Errorf(' device/
 var pinnedDeviceFormats = map[string]string{

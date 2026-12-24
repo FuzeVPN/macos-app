@@ -335,7 +335,8 @@ class WindowsUpdatePanel extends StatelessWidget {
         ],
       ),
     );
-    if (accepted == true && context.mounted) await onInstall();
+    // The panel can be gone by now: the accepted installation is not.
+    if (accepted == true) await onInstall();
   }
 
   Future<void> _openOfficialWebsite(BuildContext context) async {

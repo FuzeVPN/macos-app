@@ -2,6 +2,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'system_idna.dart';
+
 /// Which traffic the listed ranges select.
 enum SplitTunnelMode {
   /// Everything uses the VPN except the listed ranges (and, optionally, the
@@ -98,6 +100,21 @@ class SplitTunnelRange {
     ])
       _unchecked(text),
   ];
+
+  static final List<SplitTunnelRange> _local = [
+    for (final text in const [
+      '10.0.0.0/8',
+      '172.16.0.0/12',
+      '192.168.0.0/16',
+      '169.254.0.0/16',
+      'fe80::/10',
+      'fc00::/7',
+    ])
+      _unchecked(text),
+  ];
+
+  /// Whether it holds addresses of a local network.
+  bool get isLocal => _local.any(overlaps);
 
   static SplitTunnelRange _unchecked(String text) {
     final slash = text.indexOf('/');
@@ -224,7 +241,7 @@ class SplitTunnelDomain {
     String input, {
     void Function(String)? error,
   }) {
-    var text = input.trim().toLowerCase();
+    var text = input.trim();
     final scheme = text.indexOf('://');
     if (scheme >= 0) text = text.substring(scheme + 3);
     final end = text.indexOf(RegExp(r'[/?#]'));
@@ -237,16 +254,26 @@ class SplitTunnelDomain {
     if (text.endsWith('.')) text = text.substring(0, text.length - 1);
     final labels = <String>[];
     for (final label in text.split('.')) {
-      final ascii = label.runes.every((rune) => rune < 0x80)
-          ? label
-          : _punycodeEncode(label);
+      final ascii = SystemIdna.toAscii(label);
       if (ascii == null) {
         error?.call(invalidError);
         return null;
       }
       labels.add(ascii);
     }
-    final name = labels.join('.');
+    return _public(labels.join('.'), error: error);
+  }
+
+  /// A name that this application stored. An internationalized label that an
+  /// earlier version accepted by mistake is kept: dropping it would shorten
+  /// the list of the user in silence. It matches nothing, as before, and is
+  /// shown in its ASCII form.
+  static SplitTunnelDomain? _stored(String name) => _public(name);
+
+  static SplitTunnelDomain? _public(
+    String name, {
+    void Function(String)? error,
+  }) {
     if (!_isCanonical(name)) {
       error?.call(invalidError);
       return null;
@@ -275,11 +302,12 @@ class SplitTunnelDomain {
   bool covers(SplitTunnelDomain other) =>
       other.name == name || other.name.endsWith('.$name');
 
-  /// Unicode form, for display only.
+  /// Unicode form, for display only. A label that stands for no valid name
+  /// keeps its ASCII form.
   String get displayName => [
     for (final label in name.split('.'))
       if (label.startsWith('xn--'))
-        _punycodeDecode(label.substring(4)) ?? label
+        SystemIdna.toUnicode(label) ?? label
       else
         label,
   ].join('.');
@@ -293,118 +321,6 @@ class SplitTunnelDomain {
 
   @override
   int get hashCode => name.hashCode;
-}
-
-// Punycode (RFC 3492) for internationalized labels. Dart offers no Unicode
-// normalization, so a label is encoded as typed, lowercased.
-const _base = 36;
-const _tMin = 1;
-const _tMax = 26;
-const _skew = 38;
-const _damp = 700;
-const _initialBias = 72;
-const _initialN = 128;
-const _maximumCodePoint = 0x10ffff;
-
-int _adapt(int delta, int points, bool first) {
-  var value = first ? delta ~/ _damp : delta ~/ 2;
-  value += value ~/ points;
-  var k = 0;
-  while (value > ((_base - _tMin) * _tMax) ~/ 2) {
-    value ~/= _base - _tMin;
-    k += _base;
-  }
-  return k + (_base - _tMin + 1) * value ~/ (value + _skew);
-}
-
-int _threshold(int k, int bias) => k <= bias
-    ? _tMin
-    : k >= bias + _tMax
-    ? _tMax
-    : k - bias;
-
-String? _punycodeEncode(String label) {
-  final points = label.runes.toList();
-  if (points.isEmpty || points.length > 63) return null;
-  final output = StringBuffer();
-  for (final point in points) {
-    if (point < 0x80) output.writeCharCode(point);
-  }
-  final basic = output.length;
-  if (basic > 0) output.write('-');
-  var handled = basic;
-  var n = _initialN;
-  var delta = 0;
-  var bias = _initialBias;
-  while (handled < points.length) {
-    var next = _maximumCodePoint + 1;
-    for (final point in points) {
-      if (point >= n && point < next) next = point;
-    }
-    delta += (next - n) * (handled + 1);
-    n = next;
-    for (final point in points) {
-      if (point < n) delta++;
-      if (point != n) continue;
-      var q = delta;
-      for (var k = _base; ; k += _base) {
-        final t = _threshold(k, bias);
-        if (q < t) break;
-        final digit = t + (q - t) % (_base - t);
-        output.writeCharCode(digit < 26 ? 0x61 + digit : 0x16 + digit);
-        q = (q - t) ~/ (_base - t);
-      }
-      output.writeCharCode(q < 26 ? 0x61 + q : 0x16 + q);
-      bias = _adapt(delta, handled + 1, handled == basic);
-      delta = 0;
-      handled++;
-    }
-    delta++;
-    n++;
-  }
-  return 'xn--$output';
-}
-
-String? _punycodeDecode(String input) {
-  final output = <int>[];
-  final delimiter = input.lastIndexOf('-');
-  var position = 0;
-  if (delimiter > 0) {
-    for (final unit in input.substring(0, delimiter).codeUnits) {
-      if (unit >= 0x80) return null;
-      output.add(unit);
-    }
-    position = delimiter + 1;
-  }
-  var n = _initialN;
-  var i = 0;
-  var bias = _initialBias;
-  while (position < input.length) {
-    final previous = i;
-    var weight = 1;
-    for (var k = _base; ; k += _base) {
-      if (position >= input.length) return null;
-      final unit = input.codeUnitAt(position++);
-      final digit = unit >= 0x30 && unit <= 0x39
-          ? unit - 0x16
-          : unit >= 0x61 && unit <= 0x7a
-          ? unit - 0x61
-          : -1;
-      if (digit < 0) return null;
-      i += digit * weight;
-      final t = _threshold(k, bias);
-      if (digit < t) break;
-      weight *= _base - t;
-      if (i > 0x7fffffff || weight > 0x7fffffff) return null;
-    }
-    bias = _adapt(i - previous, output.length + 1, previous == 0);
-    n += i ~/ (output.length + 1);
-    if (n > _maximumCodePoint) return null;
-    i %= output.length + 1;
-    output.insert(i, n);
-    i++;
-  }
-  return String.fromCharCodes(output);
 }
 
 /// User split-tunnel preferences. Disabled by default: nothing leaves the
@@ -463,6 +379,14 @@ class SplitTunnelSettings {
   }
 
   bool get isActive => effectiveMode != 'off';
+
+  /// Exclusion mode: all or part of the local network stays reachable while
+  /// the VPN is connected. With [ipv4Only], no IPv6 range is.
+  bool exemptsLocalAddresses({required bool ipv4Only}) =>
+      allowLocalNetwork ||
+      excludedRanges.any(
+        (range) => range.isLocal && !(ipv4Only && range.isIpv6),
+      );
 
   /// Arguments shared by both engines' prepare and connect calls. They must
   /// be identical for both calls: the native policy refuses to promote a
@@ -647,9 +571,8 @@ class SplitTunnelSettings {
       final result = <SplitTunnelDomain>[];
       for (final item in items) {
         if (item is! String) continue;
-        final domain = SplitTunnelDomain.tryParse(item);
+        final domain = SplitTunnelDomain._stored(item);
         if (domain != null &&
-            domain.name == item &&
             !result.any((known) => known.covers(domain)) &&
             result.length < SplitTunnelDomain.maximumCount) {
           result

@@ -113,6 +113,39 @@ void main() {
     expect(wireguard.resetCalls, 0);
   });
 
+  for (final code in ['email_verification_required', 'device_exists']) {
+    test('la carte d’une étape que le blocage empêchait reste après '
+        'Déconnecter ($code)', () async {
+      final api = FakeApiClient()
+        ..registerResults = [ApiException(statusCode: 409, errorCode: code)];
+      final controller = controllerFor(
+        api,
+        FakeSecureStore(),
+        FakeWireGuardBridge(),
+        FakeOpenVpnBridge(),
+      );
+      addTearDown(controller.dispose);
+      await controller.toggleConnection();
+      final card = controller.deviceEnrollmentIssue;
+      expect(card, isNotNull);
+      expect(controller.vpnStatus, VpnStatus.blocked);
+
+      await controller.disconnectVpn();
+      expect(controller.vpnStatus, VpnStatus.disconnected);
+      expect(controller.deviceEnrollmentIssue, same(card));
+      expect(controller.errorMessage, isNull);
+      if (code == 'email_verification_required') {
+        await controller.resendVerificationEmail();
+        expect(api.resendCalls, 1);
+      }
+
+      // The next connection starts from a clean card.
+      api.registerResults = const [];
+      await controller.toggleConnection();
+      expect(controller.deviceEnrollmentIssue, isNull);
+    });
+  }
+
   test(
     'renvoie l’e-mail de confirmation et annonce le délai du serveur',
     () async {
@@ -221,6 +254,31 @@ void main() {
     expect(controller.deviceEnrollmentIssue, isNull);
   });
 
+  test('seule une clé locale illisible, et non un stockage refusé, propose '
+      'une nouvelle identité', () async {
+    for (final (code, kind) in [
+      ('key_unavailable', DeviceEnrollmentIssueKind.localIdentityUnavailable),
+      ('storage_failure', null),
+    ]) {
+      final api = FakeApiClient()..registerResults = [fakeConfiguration];
+      final wireguard = FakeWireGuardBridge()
+        ..publicKeyFailure = PlatformException(code: code);
+      final controller = controllerFor(api, FakeSecureStore(), wireguard);
+
+      await controller.toggleConnection();
+
+      expect(api.registerCalls, 0);
+      expect(controller.vpnStatus, isNot(VpnStatus.connected));
+      expect(controller.deviceEnrollmentIssue?.kind, kind, reason: code);
+      if (kind == null) continue;
+
+      await controller.retryAfterIdentityReset(replaceCurrentDevice: true);
+      expect(wireguard.recreateCalls, 1);
+      expect(controller.vpnStatus, VpnStatus.connected);
+      expect(controller.deviceEnrollmentIssue, isNull);
+    }
+  });
+
   test(
     'le retrait de l’ancien appareil n’empêche pas la nouvelle identité',
     () async {
@@ -300,6 +358,12 @@ void main() {
     expect(
       controller.deviceEnrollmentIssue?.title,
       'Retirez un appareil existant',
+    );
+    // The session stays open: only the VPN connection is to be tried again.
+    expect(controller.profile, isNotNull);
+    expect(
+      controller.deviceEnrollmentIssue?.message,
+      'Retirez un appareil existant, puis réessayez la connexion VPN.',
     );
     expect(controller.penultimateDevice?.deviceId, 'device-older');
   });
@@ -1804,6 +1868,8 @@ class FakeSecureStore extends SecureStore {
   // Like every store call the controller makes, the renewal marker stays
   // in this fake: an unmocked channel would never answer in a widget test.
   @override
+  Future<StoredLocationMigration?> locationMigration() async => null;
+  @override
   Future<String?> openVpnRenewalDeviceId() async => null;
   @override
   Future<void> saveOpenVpnRenewalDeviceId(
@@ -1870,8 +1936,12 @@ class FakeWireGuardBridge extends WireGuardBridge
   @override
   Future<void> prepareNetworkProtection() async => protectionActive = true;
 
+  /// The stored identity cannot be read, until a new one replaces it.
+  PlatformException? publicKeyFailure;
+
   @override
   Future<String> getOrCreatePublicKey({required String accountId}) async {
+    if (publicKeyFailure case final failure?) throw failure;
     if (!identityAvailable) {
       identityAvailable = true;
       identityCreations += 1;
@@ -1899,6 +1969,7 @@ class FakeWireGuardBridge extends WireGuardBridge
     recreateCalls += 1;
     final failure = recreateFailure;
     if (failure != null) throw failure;
+    publicKeyFailure = null;
     identityAvailable = true;
     connected = false;
   }

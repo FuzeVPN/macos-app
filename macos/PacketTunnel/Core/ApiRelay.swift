@@ -7,14 +7,149 @@
 // api.fuzevpn.com that the provider resolved itself, on port 443, through
 // the physical interface. TLS stays end to end between the application and
 // the API (certificate and host name checked by the application); the relay
-// sees ciphertext only and cannot be pointed anywhere else.
+// sees ciphertext only.
+//
+// Any process can reach a loopback port, and the addresses of the API belong
+// to a CDN that serves many other sites. Each connection therefore opens with
+// the relay's token, which only the application receives, in the reply to
+// its provider message, then with a TLS ClientHello for the API host. Nothing
+// is opened on the physical network before both are checked.
 
 import Foundation
 import os
 import Network
 
+/// The first bytes of a connection to the relay: the token, then a
+/// ClientHello that names the API host, whole in one TLS record, which is how
+/// the application's TLS library sends it.
+enum ApiRelayGreeting {
+    enum Verdict: Equatable {
+        case incomplete
+        case refused
+        case accepted
+    }
+
+    static let tokenBytes = 32
+    /// Longest payload of a TLS record.
+    private static let maximumRecord = 16384
+    /// No verdict needs more bytes: the token, a record header, a record.
+    static let maximumBytes = tokenBytes + 5 + maximumRecord
+
+    static func newToken() -> [UInt8] {
+        (0..<tokenBytes).map { _ in UInt8.random(in: UInt8.min...UInt8.max) }
+    }
+
+    /// What the application receives: "127.0.0.1:<port>/<token in hexadecimal>".
+    static func endpoint(port: UInt16, token: [UInt8]) -> String {
+        "127.0.0.1:\(port)/" + token.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func verdict(_ bytes: [UInt8], token: [UInt8], host: String) -> Verdict {
+        guard bytes.count >= tokenBytes else { return .incomplete }
+        // In constant time.
+        var difference: UInt8 = token.count == tokenBytes ? 0 : 1
+        for (received, expected) in zip(bytes, token) { difference |= received ^ expected }
+        guard difference == 0 else { return .refused }
+        return clientHello(bytes.dropFirst(tokenBytes), host: host)
+    }
+
+    /// Whether `bytes` start with a ClientHello for `host`.
+    private static func clientHello(_ bytes: ArraySlice<UInt8>, host: String) -> Verdict {
+        var input = Reader(bytes: bytes)
+        guard let content = input.integer(1) else { return .incomplete }
+        guard content == 22 else { return .refused }  // handshake
+        guard let version = input.integer(2), let length = input.integer(2) else { return .incomplete }
+        guard version >> 8 == 3, length <= maximumRecord else { return .refused }
+        guard let payload = input.take(length) else { return .incomplete }
+        var hello = Reader(bytes: payload)
+        guard hello.integer(1) == 1, hello.integer(3) == hello.bytes.count,  // client_hello, alone in the record
+              hello.take(2 + 32) != nil,  // version, random
+              hello.vector(1) != nil, hello.vector(2) != nil, hello.vector(1) != nil,  // session, ciphers, compression
+              var extensions = hello.vector(2), hello.bytes.isEmpty else { return .refused }
+        var named = false
+        while !extensions.bytes.isEmpty {
+            guard let type = extensions.integer(2), var body = extensions.vector(2) else { return .refused }
+            switch type {
+            case 0:  // server_name: one host_name entry
+                guard !named, var names = body.vector(2), body.bytes.isEmpty, names.integer(1) == 0,
+                      let name = names.vector(2), names.bytes.isEmpty,
+                      name.bytes.elementsEqual(host.utf8) else { return .refused }
+                named = true
+            case 0xfe0d:  // encrypted_client_hello: the server would use the name hidden in it
+                return .refused
+            default:
+                break
+            }
+        }
+        return named ? .accepted : .refused
+    }
+
+    /// Big-endian integers and length-prefixed blocks of a TLS message.
+    private struct Reader {
+        var bytes: ArraySlice<UInt8>
+
+        mutating func take(_ count: Int) -> ArraySlice<UInt8>? {
+            guard count <= bytes.count else { return nil }
+            let block = bytes.prefix(count)
+            bytes = bytes.dropFirst(count)
+            return block
+        }
+
+        mutating func integer(_ size: Int) -> Int? {
+            take(size)?.reduce(0) { ($0 << 8) | Int($1) }
+        }
+
+        /// A block preceded by its length in `size` bytes.
+        mutating func vector(_ size: Int) -> Reader? {
+            guard let count = integer(size), let block = take(count) else { return nil }
+            return Reader(bytes: block)
+        }
+    }
+}
+
+/// The addresses of the API and what the connections learned about them: a
+/// new connection starts with the one that answered last, and ends with those
+/// that did not answer.
+struct ApiRelayTargets {
+    private var addresses: [String] = []
+    private var working: String?
+    private var failing: [String] = []
+
+    var isEmpty: Bool { addresses.isEmpty }
+
+    var ordered: [String] {
+        let untried = addresses.filter { $0 != working && !failing.contains($0) }
+        return (working.map { [$0] } ?? []) + untried + failing
+    }
+
+    mutating func replace(with newAddresses: [String]) {
+        addresses = newAddresses
+        failing.removeAll { !newAddresses.contains($0) }
+        if let known = working, !newAddresses.contains(known) { working = nil }
+    }
+
+    mutating func answered(_ address: String) {
+        guard addresses.contains(address) else { return }
+        working = address
+        failing.removeAll { $0 == address }
+    }
+
+    mutating func failed(_ address: String) {
+        guard addresses.contains(address) else { return }
+        if working == address { working = nil }
+        failing.removeAll { $0 == address }
+        failing.append(address)
+    }
+}
+
 final class ApiRelay {
+    /// Connections of the application.
     private static let maximumPairs = 16
+    /// Connections whose greeting is not complete, and the time they have.
+    private static let maximumWaiting = 16
+    private static let greetingTimeout: TimeInterval = 5
+    /// Per address. The application gives up on a connection after 10 s.
+    private static let connectTimeout: TimeInterval = 3
     private static let idleTimeout: TimeInterval = 60
     private static let chunk = 65536
     private static let apiPort: Network.NWEndpoint.Port = 443
@@ -22,6 +157,10 @@ final class ApiRelay {
     private final class Pair {
         let inbound: NWConnection
         var outbound: NWConnection?
+        /// What the application sent so far, until it is checked and sent on.
+        var greeting: [UInt8] = []
+        var admitted = false
+        var connected = false
         var lastActivity = Date()
         var closed = false
         var inboundFinished = false
@@ -33,16 +172,32 @@ final class ApiRelay {
     }
 
     private let queue = DispatchQueue(label: "com.fuzevpn.mac.tunnel.relay")
-    private let physicalInterface: () -> NWInterface?
+    private let dial: (Network.NWEndpoint.Host) -> NWConnection
+    private let token = ApiRelayGreeting.newToken()
     private var listener: NWListener?
     private var port: UInt16 = 0
     private var active = false
-    private var targets: [String] = []
+    private var targets = ApiRelayTargets()
     private var pairs: [ObjectIdentifier: Pair] = [:]
+    /// The pairs not admitted yet, oldest first.
+    private var waiting: [Pair] = []
     private var sweepTimer: DispatchSourceTimer?
 
-    init(physicalInterface: @escaping () -> NWInterface?) {
-        self.physicalInterface = physicalInterface
+    /// `dial` replaces the connection to an address of the API in tests.
+    init(physicalInterface: @escaping () -> NWInterface?,
+         dial: ((Network.NWEndpoint.Host) -> NWConnection)? = nil) {
+        if let dial = dial {
+            self.dial = dial
+            return
+        }
+        self.dial = { host -> NWConnection in
+            let parameters = NWParameters.tcp
+            if let interface = physicalInterface() {
+                parameters.requiredInterface = interface
+            }
+            parameters.prohibitedInterfaceTypes = [.loopback]
+            return NWConnection(host: host, port: ApiRelay.apiPort, using: parameters)
+        }
     }
 
     /// Loopback port while the relay accepts connections, else nil.
@@ -51,14 +206,15 @@ final class ApiRelay {
     }
 
     /// Starts (or keeps) the relay toward `addresses` (numeric IPs). The port
-    /// is stable for the life of the provider. Returns the port, or nil.
-    func activate(addresses: [String], timeout: TimeInterval = 3) -> UInt16? {
+    /// and the token are stable for the life of the provider. Returns the
+    /// endpoint for the application, a secret (never logged), or nil.
+    func activate(addresses: [String], timeout: TimeInterval = 3) -> String? {
         let numeric = addresses.filter { IpPrefix.parseHost($0) != nil }
         guard !numeric.isEmpty else { return nil }
         let ready = DispatchSemaphore(value: 0)
         var needsWait = false
         queue.sync {
-            targets = numeric
+            targets.replace(with: numeric)
             active = true
             if listener == nil {
                 needsWait = startListener(ready)
@@ -68,9 +224,9 @@ final class ApiRelay {
         if needsWait && ready.wait(timeout: .now() + timeout) == .timedOut {
             TunnelLog.relay.error("relay listener_timeout")
         }
-        return queue.sync { () -> UInt16? in
+        return queue.sync { () -> String? in
             guard active, port != 0 else { return nil }
-            return port
+            return ApiRelayGreeting.endpoint(port: port, token: token)
         }
     }
 
@@ -79,9 +235,10 @@ final class ApiRelay {
     func deactivate(release: Bool = false) {
         queue.sync {
             active = false
-            targets = []
+            targets.replace(with: [])
             for pair in Array(pairs.values) { close(pair) }
             pairs.removeAll()
+            waiting.removeAll()
             sweepTimer?.cancel()
             sweepTimer = nil
             if release {
@@ -148,13 +305,17 @@ final class ApiRelay {
     }
 
     private func accept(_ connection: NWConnection) {
-        guard active, !targets.isEmpty, pairs.count < ApiRelay.maximumPairs,
+        guard active, !targets.isEmpty,
               ApiRelay.isLoopback(connection.currentPath?.remoteEndpoint ?? connection.endpoint) else {
             connection.cancel()
             return
         }
         let pair = Pair(inbound: connection)
         pairs[ObjectIdentifier(pair)] = pair
+        waiting.append(pair)
+        // The application greets at once: a process that holds connections
+        // only loses its own oldest one.
+        if waiting.count > ApiRelay.maximumWaiting { close(waiting[0]) }
         connection.stateUpdateHandler = { [weak self, weak pair] state in
             guard let self = self, let pair = pair else { return }
             switch state {
@@ -165,50 +326,108 @@ final class ApiRelay {
             }
         }
         connection.start(queue: queue)
-        connect(pair, targetIndex: 0)
+        queue.asyncAfter(deadline: .now() + ApiRelay.greetingTimeout) { [weak self, weak pair] in
+            guard let self = self, let pair = pair, !pair.admitted else { return }
+            self.close(pair)
+        }
+        receiveGreeting(pair)
     }
 
-    private func connect(_ pair: Pair, targetIndex: Int) {
-        guard !pair.closed, active, targetIndex < targets.count,
-              let address = IPAddressParser.address(targets[targetIndex]) else {
+    private func receiveGreeting(_ pair: Pair) {
+        let room = ApiRelayGreeting.maximumBytes - pair.greeting.count
+        pair.inbound.receive(minimumIncompleteLength: 1, maximumLength: room) {
+            [weak self, weak pair] data, _, isComplete, error in
+            guard let self = self, let pair = pair, !pair.closed else { return }
+            if let data = data { pair.greeting.append(contentsOf: data) }
+            guard !isComplete, error == nil else {
+                self.close(pair)
+                return
+            }
+            switch ApiRelayGreeting.verdict(pair.greeting, token: self.token, host: BootstrapDNS.apiHost) {
+            case .incomplete:
+                self.receiveGreeting(pair)
+            case .refused:
+                self.close(pair)
+            case .accepted:
+                self.admit(pair)
+            }
+        }
+    }
+
+    private func admit(_ pair: Pair) {
+        guard pairs.count - waiting.count < ApiRelay.maximumPairs else {
             close(pair)
             return
         }
-        let parameters = NWParameters.tcp
-        if let interface = physicalInterface() {
-            parameters.requiredInterface = interface
+        waiting.removeAll { $0 === pair }
+        pair.admitted = true
+        pair.lastActivity = Date()
+        connect(pair, addresses: targets.ordered[...])
+    }
+
+    /// Opens the outbound side toward the first of `addresses`, then toward
+    /// the next ones when it does not answer.
+    private func connect(_ pair: Pair, addresses: ArraySlice<String>) {
+        guard !pair.closed, active, let address = addresses.first,
+              let host = IPAddressParser.address(address) else {
+            close(pair)
+            return
         }
-        parameters.prohibitedInterfaceTypes = [.loopback]
-        let outbound = NWConnection(host: address, port: ApiRelay.apiPort, using: parameters)
+        let outbound = dial(host)
         pair.outbound = outbound
-        var started = false
         outbound.stateUpdateHandler = { [weak self, weak pair] state in
             guard let self = self, let pair = pair, pair.outbound === outbound else { return }
             switch state {
             case .ready:
-                if !started {
-                    started = true
-                    pair.lastActivity = Date()
-                    self.pump(from: pair.inbound, to: outbound, pair: pair, inbound: true)
-                    self.pump(from: outbound, to: pair.inbound, pair: pair, inbound: false)
+                if !pair.connected {
+                    self.targets.answered(address)
+                    self.splice(pair, outbound)
                 }
             case .waiting, .failed:
-                if started {
+                if pair.connected {
                     self.close(pair)
                 } else {
-                    // Next address of the API, if any.
-                    outbound.stateUpdateHandler = nil
-                    outbound.cancel()
-                    pair.outbound = nil
-                    self.connect(pair, targetIndex: targetIndex + 1)
+                    self.connectNext(pair, addresses: addresses)
                 }
             case .cancelled:
-                if started { self.close(pair) }
+                if pair.connected { self.close(pair) }
             default:
                 break
             }
         }
         outbound.start(queue: queue)
+        // A network that drops the packets reports nothing for a minute.
+        queue.asyncAfter(deadline: .now() + ApiRelay.connectTimeout) { [weak self, weak pair, weak outbound] in
+            guard let self = self, let pair = pair, let outbound = outbound,
+                  pair.outbound === outbound, !pair.connected else { return }
+            self.connectNext(pair, addresses: addresses)
+        }
+    }
+
+    /// The first of `addresses` did not answer.
+    private func connectNext(_ pair: Pair, addresses: ArraySlice<String>) {
+        pair.outbound?.stateUpdateHandler = nil
+        pair.outbound?.cancel()
+        pair.outbound = nil
+        if let address = addresses.first { targets.failed(address) }
+        connect(pair, addresses: addresses.dropFirst())
+    }
+
+    /// Sends the ClientHello on, then every byte both ways.
+    private func splice(_ pair: Pair, _ outbound: NWConnection) {
+        pair.connected = true
+        pair.lastActivity = Date()
+        let hello = Data(pair.greeting.dropFirst(ApiRelayGreeting.tokenBytes))
+        pair.greeting = []
+        outbound.send(content: hello, completion: .contentProcessed { [weak self, weak pair] error in
+            guard let self = self, let pair = pair, !pair.closed else { return }
+            if error != nil {
+                self.close(pair)
+            } else {
+                self.pump(from: pair.inbound, to: outbound, pair: pair, inbound: true)
+            }
+        })
+        pump(from: outbound, to: pair.inbound, pair: pair, inbound: false)
     }
 
     private func pump(from source: NWConnection, to destination: NWConnection, pair: Pair, inbound: Bool) {
@@ -251,6 +470,7 @@ final class ApiRelay {
         pair.outbound?.cancel()
         pair.outbound = nil
         pairs.removeValue(forKey: ObjectIdentifier(pair))
+        waiting.removeAll { $0 === pair }
     }
 
     private func startSweep() {

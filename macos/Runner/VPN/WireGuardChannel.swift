@@ -50,6 +50,7 @@ final class WireGuardChannel {
         "stealth_transport_failed": "La connexion en mode furtif a échoué.",
         "tunnel_active": "Déconnectez le VPN avant de changer de compte.",
         "connection_cancelled": "La connexion VPN a été annulée.",
+        "runtime_owned_by_another_user": "Le VPN a été connecté depuis un autre compte de ce Mac.",
     ]
 
     private static func failure(_ error: TunnelError) -> TunnelError {
@@ -104,6 +105,7 @@ final class WireGuardChannel {
         case "releaseRuntimeAsAdministrator":
             // No per-user runtime ownership on macOS (DESIGN §2.14).
             reply.success(["status": "unsupported", "win32_error": 0] as [String: Any])
+        case "renewStealth": renewStealth(arguments, reply: reply)
         case "resetAmneziaWgIdentity": resetAmneziaWgIdentity(arguments, reply: reply)
         case "resetIdentity": resetIdentity(reply)
         case "resolveApiAddresses": resolveApiAddresses(reply)
@@ -153,26 +155,30 @@ final class WireGuardChannel {
     }
 
     /// Tells a running session that a local identity changed, so that it
-    /// drops its reconnect caches and its restore record (DESIGN §2.6). Best
-    /// effort: every reconnect secret carries the current binding, so a cache
-    /// bound to the previous key can no longer reconnect anyway.
+    /// drops its reconnect caches and its restore record (DESIGN §2.6).
+    /// Without a session that answers, the record is given up through the
+    /// configuration, for the next start (TunnelController). Best effort:
+    /// every reconnect secret carries the current binding, so a cache bound
+    /// to the previous key can no longer reconnect anyway.
     private func notifyIdentityChange(
         _ method: String,
         arguments: JSONValue? = nil,
         completion: @escaping () -> Void
     ) {
         guard controller.isSessionRunning else {
-            completion()
+            controller.forgetRestoreRecord(completion: completion)
             return
         }
         controller.send(
             method: TunnelMethod.wireguard(method), args: arguments, secret: nil,
             timeout: TunnelController.Timeout.cancel
         ) { result in
-            if case .failure(let error) = result {
-                self.log.info("identity change notice not delivered: \(error.code, privacy: .public)")
+            guard case .failure(let error) = result else {
+                completion()
+                return
             }
-            completion()
+            self.log.info("identity change notice not delivered: \(error.code, privacy: .public)")
+            self.controller.forgetRestoreRecord(completion: completion)
         }
     }
 
@@ -403,21 +409,31 @@ final class WireGuardChannel {
             }
             // Missing identity or another account: replace it, keeping the
             // prepared protection (GetOrCreatePublicKey with release=false).
-            self.replaceIdentity(account: account, completion: complete)
+            self.replaceIdentity(account: account, renew: false, completion: complete)
         }
     }
 
     /// ResetIdentity(release=false) + CreateIdentityForAccount: a running
-    /// WireGuard-family engine is suspended first (standby is kept).
-    private func replaceIdentity(account: String, completion: @escaping (Result<String, TunnelError>) -> Void) {
+    /// WireGuard-family engine is suspended first (standby is kept). The
+    /// identity of another account is kept for its return; `renew` drops the
+    /// one that `account` has.
+    private func replaceIdentity(
+        account: String,
+        renew: Bool,
+        completion: @escaping (Result<String, TunnelError>) -> Void
+    ) {
         controller.engineRunning(where: { $0.owner.isWireGuardFamily && $0.engineRunning }) { running in
             let replace: () -> Void = {
-                if let error = IdentityStore.deleteWireGuard() {
+                // Whatever the WireGuard item holds: the others may still be
+                // those of another account.
+                var failure = IdentityStore.switchAccount(to: account)
+                if failure == nil, renew { failure = IdentityStore.deleteWireGuard() }
+                if let error = failure {
                     completion(.failure(error))
                     return
                 }
-                let created = IdentityStore.createWireGuard(account: account).map { $0.publicKey }
-                self.notifyIdentityChange("recreateIdentityForAccount") { completion(created) }
+                let ready = IdentityStore.wireGuard(for: account).map { $0.publicKey }
+                self.notifyIdentityChange("recreateIdentityForAccount") { completion(ready) }
             }
             switch running {
             case .some(false):
@@ -511,7 +527,7 @@ final class WireGuardChannel {
                 }
                 // Nothing to block without kill switch nor IPv4-only (Dart
                 // only prepares for those): no session is started for it.
-                guard protection.retainsProtectionAfterFailure || self.controller.isSessionRunning else {
+                guard protection.blocksBeforeTunnel || self.controller.isSessionRunning else {
                     finish(.success(.null))
                     return
                 }
@@ -537,30 +553,42 @@ final class WireGuardChannel {
                 WireGuardChannel.complete(reply, error)
                 done()
             }
+            let damaged: Bool
             switch IdentityStore.readWireGuard() {
+            case .failure(let error) where error.code == "key_unavailable":
+                // A damaged identity serves no account. The sign-in goes on:
+                // the next connection says so and offers a new one.
+                damaged = true
             case .failure(let error):
                 complete(error)
                 return
             case .success(let identity?) where identity.account == account:
-                complete(nil)
+                // A change to another account may have stopped half-way: the
+                // keys of this one come back. No session uses those that
+                // leave.
+                complete(IdentityStore.switchAccount(to: account))
                 return
             default:
-                break
+                damaged = false
             }
             // GetOrCreatePublicKey(release=true): refused while a WireGuard
             // session is active; nothing is stopped.
             self.wireGuardSessionActive { active in
                 if active {
-                    complete(TunnelError("tunnel_active"))
+                    complete(damaged ? nil : TunnelError("tunnel_active"))
                     return
                 }
-                if let error = IdentityStore.deleteWireGuard() {
+                if let error = IdentityStore.switchAccount(to: account) {
                     complete(error)
                     return
                 }
-                let created = IdentityStore.createWireGuard(account: account)
+                if damaged {
+                    complete(nil)
+                    return
+                }
+                let ready = IdentityStore.wireGuard(for: account)
                 self.notifyIdentityChange("recreateIdentityForAccount") {
-                    switch created {
+                    switch ready {
                     case .failure(let error): complete(error)
                     case .success: complete(nil)
                     }
@@ -572,7 +600,6 @@ final class WireGuardChannel {
     // MARK: 16. reconnect
 
     private func reconnect(_ arguments: ChannelArguments?, reply: OnceResult) {
-        let ipv4Only = arguments?.object?["ipv4Only"]?.boolValue
         let forwarded = arguments?.value ?? .null
         attemptSerialized(reply) { attempt, finish in
             var secret: [String: JSONValue] = [:]
@@ -586,7 +613,6 @@ final class WireGuardChannel {
                 family: .wireguard,
                 arguments: forwarded,
                 secret: secret.isEmpty ? nil : .object(secret),
-                ipv4Only: ipv4Only,
                 requiresConnectedStatus: true,
                 attempt: attempt,
                 completion: finish
@@ -602,7 +628,7 @@ final class WireGuardChannel {
             return
         }
         serialized(reply) { done in
-            self.replaceIdentity(account: account) { result in
+            self.replaceIdentity(account: account, renew: true) { result in
                 WireGuardChannel.complete(reply, result.map { _ in JSONValue.null })
                 done()
             }
@@ -724,6 +750,24 @@ final class WireGuardChannel {
     private func trafficStatistics(_ reply: OnceResult) {
         controller.trafficStatistics(family: .wireguard, allowsReasserting: false) { value in
             reply.success(value.anyValue)
+        }
+    }
+
+    // MARK: 25. renewStealth
+
+    /// macOS only: the access of the connected Stealth tunnel was renewed.
+    /// The provider checks the entries and puts them in its restore record,
+    /// in turn with its connections. It does nothing to the tunnel.
+    private func renewStealth(_ arguments: ChannelArguments?, reply: OnceResult) {
+        guard let object = arguments?.object else {
+            reply.failure(WireGuardChannel.failure("invalid_configuration"))
+            return
+        }
+        controller.send(
+            method: TunnelMethod.sessionRenewStealth, args: .object(object), secret: nil,
+            timeout: TunnelController.Timeout.control
+        ) { result in
+            WireGuardChannel.complete(reply, result)
         }
     }
 }

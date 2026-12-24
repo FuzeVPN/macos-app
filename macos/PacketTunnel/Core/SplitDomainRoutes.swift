@@ -13,21 +13,24 @@
 //    possibly to a resolver outside the tunnel;
 //  * exclude mode: only a route takes an address out of the tunnel. The gate
 //    keeps the answer, one second at most, while `follow` applies the
-//    settings with its addresses. macOS can reset connections each time, so
-//    the gate groups and spaces these batches; a name whose addresses get no
-//    route stays in the VPN.
+//    settings with its addresses. macOS can reset connections each time, also
+//    those of other applications, so the gate groups and spaces these
+//    batches, an address outside the tunnel already asks for none, and the
+//    next tunnel of the session starts with the routes of the previous one.
+//    Beyond 1024 routes, the gate tells which ones leave. A name whose
+//    addresses get no route stays in the VPN.
 //
-// The listed names themselves are also resolved here, once, when the tunnel
-// is up: their addresses get a route for the applications that do not ask
-// the system's resolver (their own encrypted DNS). The names are asked to
-// the profile's VPN resolvers through the tunnel: the provider's sockets
-// cannot enter it, so the question goes through the engine or the OpenVPN
-// packet bridge. Learned addresses accumulate until the tunnel stops, so a
-// connection that was steered once keeps its route.
+// The listed names themselves are also resolved here, when the tunnel is up:
+// their addresses get a route for the applications that do not ask the
+// system's resolver (their own encrypted DNS). The names are asked to the
+// profile's VPN resolvers through the tunnel: the provider's sockets cannot
+// enter it, so the question goes through the engine or the OpenVPN packet
+// bridge. A question without an answer goes to the next resolver, and in
+// include mode it is asked again while the tunnel runs.
 //
 // Limitations (documented): for an application with its own encrypted DNS,
-// only the listed names are covered, at the addresses they had when the
-// tunnel started; a routed address shared with other names (CDNs) is steered
+// only the listed names are covered, at the addresses they had when they were
+// resolved; a routed address shared with other names (CDNs) is steered
 // for them too (any excluded address, and in include mode those of the listed
 // names themselves); included names have no IPv6 address; through the tunnel,
 // a truncated answer to the provider is not retried over TCP and no EDNS0 is
@@ -37,12 +40,19 @@ import Foundation
 import os
 
 final class SplitDomainRoutes {
-    static let maximumPerDomain = 32
+    /// Addresses of one listed name and family.
+    static let maximumPerAnswer = 32
+    /// The limit of the gate too (splitMaxRouted).
     static let maximumTotal = 1024
-    /// Domains looked up at the same time, at most.
+    /// Routes the next tunnel of the session starts with, at most.
+    static let maximumKept = 512
+    /// Questions asked at the same time, at most.
     static let maximumWorkers = 8
-    /// Longest wait of one exchange through the tunnel.
-    static let tunnelAttemptMs: UInt64 = 2000
+    /// Longest wait of the first exchange of a question, then of the others:
+    /// a lost packet must leave time for them.
+    static let firstAttemptMs: UInt64 = 1000
+    static let nextAttemptMs: UInt64 = 2000
+    static let maximumAttempts = 4
 
     /// What a resolution needs to know about the tunnel it serves.
     struct Context {
@@ -54,27 +64,37 @@ final class SplitDomainRoutes {
         var endpointHosts: [String]
         /// One UDP exchange through the tunnel: resolver, query, deadline
         /// (monotonic ms) -> reply, nil without one. May block until the
-        /// deadline.
+        /// deadline; called by `maximumWorkers` threads at the same time.
         var exchange: (_ resolver: String, _ query: [UInt8], _ deadline: UInt64) -> [UInt8]?
-        /// A cancelled connection: checked between domains and before each
-        /// exchange.
+        /// A cancelled connection: checked before each question and exchange.
         var cancelled: () -> Bool = { false }
-        /// Domains looked up at the same time (1: one after the other).
-        var workers = 1
+    }
+
+    /// What the learned addresses depend on.
+    private struct Scope: Equatable {
+        var policy: SplitTunnelPolicy
+        var resolvers: [String]
     }
 
     /// Serial: the loop of a closed gate ends before the next one starts.
     private let queue = DispatchQueue(label: "com.fuzevpn.mac.tunnel.domains", qos: .userInitiated)
     private let lock = NSLock()
+    /// The oldest first. Kept without a gate for the next tunnel of `scope`.
     private var learned: [IpPrefix] = []
+    private var scope: Scope?
     /// The engine's gate, -1 when the tunnel has no domains.
     private var gateHandle: Int32 = -1
+    /// The listed names of the current tunnel without a usable answer.
+    private var unanswered: [Question] = []
+    /// Milliseconds before they are asked again, then after each time; the
+    /// last delay repeats.
+    var laterDelaysMs = [5_000, 15_000, 60_000, 300_000]
 
     /// Learned host prefixes of the current tunnel.
     var prefixes: [IpPrefix] {
         lock.lock()
         defer { lock.unlock() }
-        return learned
+        return gateHandle >= 0 ? learned : []
     }
 
     /// Handle of the engine's gate (`fuze_split_open`), nil without domains.
@@ -110,13 +130,30 @@ final class SplitDomainRoutes {
             TunnelLog.provider.error("provider split_gate_failed \(FuzeCode.name(handle), privacy: .public)")
             return false
         }
+        let next = Scope(policy: split, resolvers: resolvers)
         lock.lock()
+        // An include tunnel routes nothing more until its names are resolved.
+        let kept = split.mode == .exclude && scope == next ? Array(learned.suffix(SplitDomainRoutes.maximumKept)) : []
+        learned = kept
+        scope = next
+        unanswered = []
         gateHandle = handle
         lock.unlock()
+        // The first settings of the tunnel carry them.
+        for host in kept { FuzeEngine.splitRoute(handle, address: host.addressText) }
         return true
     }
 
-    /// Closes the gate and forgets every learned address.
+    /// Forgets the addresses of the previous tunnels: the session ends.
+    func forget() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard gateHandle < 0 else { return }
+        learned = []
+        scope = nil
+    }
+
+    /// Closes the gate: the tunnel has no learned address any more.
     func clear() {
         clear(ifGate: gate)
     }
@@ -131,113 +168,189 @@ final class SplitDomainRoutes {
             return
         }
         gateHandle = -1
-        learned = []
         lock.unlock()
         if handle >= 0 { FuzeEngine.splitClose(handle) }
     }
 
-    /// Addresses a domain may steer for this tunnel.
+    /// Whether an address of a domain needs a route of its own: it may be
+    /// steered, and the settings of the tunnel do not steer it already.
     static func steerable(_ address: IpPrefix, context: Context) -> Bool {
         guard address.isAllowedSplitTunnelPrefix, !address.isNonUnicastOrLocal else { return false }
         if context.ipv4Only && address.ipv6 { return false }
         let host = address.host
+        func isIn(_ prefixes: [IpPrefix]) -> Bool { prefixes.contains { $0.contains(host) } }
+        if isIn(context.policy.prefixes) { return false }
         if context.policy.mode == .include {
-            if IpPrefix.hostPrefixes(context.endpointHosts).contains(where: { $0.contains(host) }) { return false }
-            if IpPrefix.localNetworkPrefixes.contains(where: { $0.contains(host) }) { return false }
-        } else if IpPrefix.hostPrefixes(context.vpnDns).contains(where: { $0.contains(host) }) {
-            return false
+            return !isIn(IpPrefix.hostPrefixes(context.endpointHosts)) && !isIn(IpPrefix.localNetworkPrefixes)
         }
-        return true
+        if context.policy.allowLan && isIn(IpPrefix.localNetworkPrefixes) { return false }
+        return !isIn(IpPrefix.hostPrefixes(context.vpnDns))
     }
 
-    /// Adds the steerable ones of `texts` to the learned addresses of the
-    /// tunnel of `handle`, as long as there is room. Returns the new ones,
-    /// nil when that tunnel is over.
-    private func learn(_ texts: [String], context: Context, handle: Int32) -> [IpPrefix]? {
-        let hosts = texts.compactMap { IpPrefix.parseHost($0) }
-            .filter { SplitDomainRoutes.steerable($0, context: context) }
+    /// The learned addresses after a batch.
+    struct Change: Equatable {
+        var learned: [IpPrefix]
         var added: [IpPrefix] = []
-        lock.lock()
-        guard gateHandle == handle else {
-            lock.unlock()
-            return nil
+        /// Some address got no room.
+        var full = false
+    }
+
+    /// `learned` with the steerable ones of `texts`, in the place of
+    /// `dropped`: without a new address, nothing leaves either.
+    static func change(_ learned: [IpPrefix], adding texts: [String], dropping dropped: [String],
+                       context: Context) -> Change {
+        let leaving = Set(dropped.compactMap { IpPrefix.parseHost($0) })
+        var next = Change(learned: learned.filter { !leaving.contains($0) })
+        for text in texts {
+            guard let host = IpPrefix.parseHost(text), steerable(host, context: context),
+                  !next.learned.contains(host) else { continue }
+            guard next.learned.count < maximumTotal else {
+                next.full = true
+                break
+            }
+            next.learned.append(host)
+            next.added.append(host)
         }
-        for host in hosts where learned.count < SplitDomainRoutes.maximumTotal && !learned.contains(host) {
-            learned.append(host)
-            added.append(host)
-        }
-        lock.unlock()
-        return added
+        if next.added.isEmpty { next.learned = learned }
+        return next
     }
 
     // MARK: Listed names
 
-    /// Resolves the domains of `context` once, before `deadline` (monotonic
-    /// ms), and merges the result. When the set grew, `apply` applies the
-    /// settings of the tunnel with `prefixes` and waits; false when they are
-    /// not in force. Nothing is merged once `context.cancelled()` holds.
-    func resolve(_ context: Context, deadline: UInt64, apply: () -> Bool) {
-        let domains = context.policy.domains
-        guard SplitDomainRoutes.needsGate(context.policy), let handle = gate else { return }
+    /// Asks the domains of `context` before `deadline` (monotonic ms), and
+    /// merges the result. When the set grew, `apply` applies the settings of
+    /// the tunnel with `prefixes` and waits; false when they are not in force.
+    /// `settle`: the settings in force are not the final ones, and `apply`
+    /// runs whatever was learned. Nothing is merged nor applied once
+    /// `context.cancelled()` holds. Returns whether the settings that `apply`
+    /// had to apply are in force.
+    @discardableResult
+    func resolve(_ context: Context, deadline: UInt64, settle: Bool = false, apply: () -> Bool) -> Bool {
+        guard SplitDomainRoutes.needsGate(context.policy), let handle = gate else { return !settle }
+        let families = context.ipv4Only ? [false] : [false, true]
+        let questions: [Question] = families.flatMap { ipv6 in
+            context.policy.domains.map { Question(name: $0, ipv6: ipv6) }
+        }
+        switch ask(questions, context: context, handle: handle, deadline: deadline, apply: apply) {
+        case .routed: return true
+        case .unchanged: return !settle || apply()
+        case .failed: return false
+        }
+    }
+
+    /// One listed name and address family.
+    private struct Question {
+        var name: String
+        var ipv6: Bool
+        var attempts = 0
+        /// Index of the resolver to ask, nil: the one that answers the others.
+        var server: Int?
+    }
+
+    /// Asks `questions`, routes the addresses, and keeps the questions that
+    /// got no usable answer. Failed once cancelled.
+    @discardableResult
+    private func ask(_ questions: [Question], context: Context, handle: Int32, deadline: UInt64,
+                     apply: () -> Bool) -> FuzeEngine.SplitResult {
         let servers = context.vpnDns.filter { text in
             guard let host = IpPrefix.parseHost(text) else { return false }
             return !(context.ipv4Only && host.ipv6)
         }
-        let round = Round(count: domains.count)
+        let round = Round(questions, servers: servers.count)
         let work: () -> Void = {
-            while MonotonicClock.nowMs() < deadline, !context.cancelled(), let index = round.claim() {
-                round.add(SplitDomainRoutes.lookUp(domains[index], context: context, servers: servers,
-                                                   deadline: deadline))
+            while MonotonicClock.nowMs() < deadline, !context.cancelled(), let turn = round.next() {
+                var addresses: [BootstrapDNS.Address] = []
+                let answered = BootstrapDNS.lookUpFamily(
+                    host: turn.question.name, ipv6: turn.question.ipv6, publicOnly: false, deadline: deadline,
+                    maximumAddresses: SplitDomainRoutes.maximumPerAnswer,
+                    attemptMs: turn.question.attempts == 1 ? SplitDomainRoutes.firstAttemptMs
+                        : SplitDomainRoutes.nextAttemptMs,
+                    exchange: { message, tcp, attemptDeadline -> [UInt8]? in
+                        // UDP only: a truncated answer is not retried over TCP.
+                        if tcp || context.cancelled() { return nil }
+                        return context.exchange(servers[turn.server], message, attemptDeadline)
+                    }, addresses: &addresses)
+                if answered {
+                    round.answered(addresses.map { $0.text })
+                } else {
+                    round.silent(turn)
+                }
             }
         }
-        let workers = max(1, min(context.workers, SplitDomainRoutes.maximumWorkers, domains.count))
         let group = DispatchGroup()
-        for _ in 1..<workers {
+        for _ in 1..<max(1, min(SplitDomainRoutes.maximumWorkers, questions.count)) {
             DispatchQueue.global(qos: .utility).async(group: group, execute: work)
         }
         work()
         // Every worker ends by the deadline: each exchange is bounded by it.
         group.wait()
-        if !context.cancelled() { _ = route(round.addresses, context: context, handle: handle, apply: apply) }
-    }
-
-    /// The addresses of one domain, asked through the tunnel.
-    private static func lookUp(_ domain: String, context: Context, servers: [String], deadline: UInt64) -> [String] {
-        guard !servers.isEmpty, let canonical = BootstrapDNS.canonicalHost(domain) else { return [] }
-        let addresses = BootstrapDNS.lookupServers(
-            servers, host: canonical, publicOnly: false, ipv4Only: context.ipv4Only, deadline: deadline,
-            maximumAddresses: maximumPerDomain, attemptMs: tunnelAttemptMs
-        ) { server, message, tcp, attemptDeadline -> [UInt8]? in
-            // UDP only: a truncated answer is not retried over TCP.
-            if tcp || context.cancelled() { return nil }
-            return context.exchange(server, message, attemptDeadline)
+        if context.cancelled() { return .failed }
+        let result = route(round.addresses, dropping: [], context: context, handle: handle, apply: apply)
+        // Without their routes, the addresses are asked again as well.
+        let remaining = (result == .failed ? questions : round.remaining)
+            .map { Question(name: $0.name, ipv6: $0.ipv6) }
+        if !remaining.isEmpty {
+            TunnelLog.provider.error("provider split_names_unanswered \(remaining.count, privacy: .public)")
         }
-        return (addresses ?? []).map { $0.text }
+        lock.lock()
+        if gateHandle == handle { unanswered = remaining }
+        lock.unlock()
+        return result
     }
 
-    /// One round shared by its workers: the next domain, and what they gave.
+    /// The questions of one round, shared by its workers. One that gets no
+    /// usable answer goes to the next resolver, after the others.
     private final class Round {
+        struct Turn {
+            var question: Question
+            var server: Int
+            /// The answers received before it.
+            var answers: Int
+        }
+
         private let lock = NSLock()
-        private let count: Int
-        private var claimed = 0
+        private let servers: Int
+        private var waiting: [Question]
+        private var unanswered: [Question] = []
         private var found: [String] = []
+        /// The resolver of the questions not asked yet.
+        private var server = 0
+        private var answers = 0
 
-        init(count: Int) {
-            self.count = count
+        init(_ questions: [Question], servers: Int) {
+            waiting = questions
+            self.servers = servers
         }
 
-        func claim() -> Int? {
+        func next() -> Turn? {
             lock.lock()
             defer { lock.unlock() }
-            guard claimed < count else { return nil }
-            claimed += 1
-            return claimed - 1
+            guard servers > 0, !waiting.isEmpty else { return nil }
+            var question = waiting.removeFirst()
+            question.attempts += 1
+            return Turn(question: question, server: question.server ?? server, answers: answers)
         }
 
-        func add(_ addresses: [String]) {
+        func answered(_ addresses: [String]) {
             lock.lock()
             defer { lock.unlock() }
+            answers += 1
             found += addresses
+        }
+
+        func silent(_ turn: Turn) {
+            lock.lock()
+            defer { lock.unlock() }
+            let next = (turn.server + 1) % servers
+            // Nothing was answered meanwhile: not only this reply was lost.
+            if turn.server == server && turn.answers == answers { server = next }
+            var question = turn.question
+            question.server = next
+            if question.attempts < SplitDomainRoutes.maximumAttempts {
+                waiting.append(question)
+            } else {
+                unanswered.append(question)
+            }
         }
 
         var addresses: [String] {
@@ -245,32 +358,65 @@ final class SplitDomainRoutes {
             defer { lock.unlock() }
             return found
         }
+
+        /// Without a usable answer.
+        var remaining: [Question] {
+            lock.lock()
+            defer { lock.unlock() }
+            return unanswered + waiting
+        }
     }
 
-    // MARK: Excluded subdomains
+    /// Include mode: a listed name without an answer has no route, and the
+    /// applications that do not ask the system's resolver reach it outside the
+    /// tunnel. It is asked again until it is answered or `clear`. (In exclude
+    /// mode, a name without a route stays in the VPN.)
+    private func askLater(_ context: Context, handle: Int32, after delays: ArraySlice<Int>,
+                          apply: @escaping () -> Bool) {
+        lock.lock()
+        let questions = gateHandle == handle ? unanswered : []
+        lock.unlock()
+        guard let delay = delays.first, !questions.isEmpty else { return }
+        queue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+            guard let self = self, self.gate == handle else { return }
+            var asking = context
+            asking.cancelled = { [weak self] in context.cancelled() || self?.gate != handle }
+            self.ask(questions, context: asking, handle: handle,
+                     deadline: MonotonicClock.nowMs() + DirectResolver.lookupBudgetMs, apply: apply)
+            self.askLater(context, handle: handle, after: delays.count > 1 ? delays.dropFirst() : delays, apply: apply)
+        }
+    }
+
+    // MARK: While the tunnel runs
 
     /// Exclude mode: routes the addresses the gate finds in the answers, from
-    /// now until `clear`. `apply` applies the settings of the tunnel with
+    /// now until `clear`. Include mode: asks the unanswered names again.
+    /// `apply` applies the settings of the tunnel with
     /// `prefixes` and waits; false when they are not in force. `deliver`
     /// receives the answers of a tunnel whose packets the engine does not
     /// carry (OpenVPN), also while `apply` runs on another queue.
     func follow(_ context: Context, apply: @escaping () -> Bool, deliver: ((Data) -> Void)? = nil) {
-        guard context.policy.mode == .exclude, let handle = gate else { return }
+        guard let handle = gate else { return }
+        guard context.policy.mode == .exclude else {
+            askLater(context, handle: handle, after: laterDelaysMs[...], apply: apply)
+            return
+        }
         queue.async { [weak self] in
             var buffer = [UInt8](repeating: 0, count: deliver == nil ? 0 : FuzeEngine.maximumPacketBytes)
             func drain() {
                 guard let deliver = deliver else { return }
                 while let packet = FuzeEngine.splitTake(handle, buffer: &buffer) { deliver(packet) }
             }
-            while let addresses = FuzeEngine.splitNext(handle) {
-                if !addresses.isEmpty {
-                    let batch = DispatchGroup()
-                    DispatchQueue.global(qos: .userInitiated).async(group: batch) { [weak self] in
-                        let result = self?.route(addresses, context: context, handle: handle, apply: apply) ?? .failed
+            while let batch = FuzeEngine.splitNext(handle) {
+                if !batch.added.isEmpty {
+                    let applying = DispatchGroup()
+                    DispatchQueue.global(qos: .userInitiated).async(group: applying) { [weak self] in
+                        let result = self?.route(batch.added, dropping: batch.dropped, context: context,
+                                                 handle: handle, apply: apply) ?? .failed
                         FuzeEngine.splitDone(handle, result: result)
                     }
                     // The settings can take longer than an answer may wait.
-                    while batch.wait(timeout: .now() + .milliseconds(50)) == .timedOut { drain() }
+                    while applying.wait(timeout: .now() + .milliseconds(50)) == .timedOut { drain() }
                 }
                 drain()
             }
@@ -279,28 +425,35 @@ final class SplitDomainRoutes {
 
     // MARK: Routes
 
-    /// Learns addresses and applies the settings that route them.
-    private func route(_ addresses: [String], context: Context, handle: Int32,
+    /// Learns addresses in the place of `dropped`, and applies the settings
+    /// that route them. Failed when the tunnel of `handle` is over.
+    private func route(_ addresses: [String], dropping dropped: [String], context: Context, handle: Int32,
                        apply: () -> Bool) -> FuzeEngine.SplitResult {
-        guard let added = learn(addresses, context: context, handle: handle) else { return .failed }
-        if added.isEmpty { return .unchanged }
+        lock.lock()
+        guard gateHandle == handle else {
+            lock.unlock()
+            return .failed
+        }
+        let previous = learned
+        let change = SplitDomainRoutes.change(previous, adding: addresses, dropping: dropped, context: context)
+        learned = change.learned
+        lock.unlock()
+        if change.added.isEmpty { return change.full ? .failed : .unchanged }
         func announce() {
-            for host in added { FuzeEngine.splitRoute(handle, address: host.addressText) }
+            for host in change.added { FuzeEngine.splitRoute(handle, address: host.addressText) }
         }
-        if context.policy.mode == .include {
-            // Before the settings: the gate leaves the packets of a real
-            // address alone when the provider routes it.
-            announce()
-            return apply() ? .routed : .failed
-        }
+        // Before the settings in include mode: the gate leaves the packets of
+        // a real address alone when the provider routes it. After them in
+        // exclude mode: the gate no longer asks for these addresses.
+        let include = context.policy.mode == .include
+        if include { announce() }
         if apply() {
-            // After them: the gate no longer asks for these addresses.
-            announce()
+            if !include { announce() }
             return .routed
         }
-        // Not in force: the next answer brings them again.
+        // Not in force: the next answer or question brings them again.
         lock.lock()
-        if gateHandle == handle { learned.removeAll { added.contains($0) } }
+        if gateHandle == handle { learned = previous }
         lock.unlock()
         return .failed
     }

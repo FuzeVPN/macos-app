@@ -34,9 +34,6 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL carriesIPv6;
 /// Tunnel MTU (Core's value, 1500 when nothing was pushed).
 @property (nonatomic, readonly) NSInteger mtu;
-/// block-outside-dns (DNS protection): every query goes to the tunnel
-/// resolvers.
-@property (nonatomic, readonly) BOOL strictDNS;
 
 - (instancetype)init NS_UNAVAILABLE;
 @end
@@ -78,13 +75,18 @@ NS_ASSUME_NONNULL_BEGIN
 /// The attempt went past profile validation (the previous session was or
 /// may have been stopped).
 @property (nonatomic, readonly) BOOL attemptStarted;
+/// What Core did, as fields of the native trace (stage, last_event,
+/// first_error, last_error, failure_before_stop, reconnects,
+/// engine_connect_ms): fixed vocabulary and numbers. nil when Core was not
+/// started.
+@property (nonatomic, readonly, copy, nullable) NSDictionary<NSString *, NSString *> *attempt;
 
 - (instancetype)init NS_UNAVAILABLE;
 @end
 
 /// Applies the settings of `plan` and calls `completion` once, with YES when
-/// the system accepted them. Called on a Core thread, which waits at most
-/// 10 s for the completion.
+/// the system accepted them. Called on a Core thread, which waits for the
+/// completion until the session is stopped: the handler bounds its answer.
 typedef void (^FZOpenVPNSettingsHandler)(FZOpenVPNTunnelPlan *plan, void (^completion)(BOOL applied));
 /// Core lost (NO) or regained (YES) its server after a successful connect.
 typedef void (^FZOpenVPNHealthHandler)(BOOL healthy);
@@ -112,8 +114,8 @@ typedef uint32_t (^FZOpenVPNInterfaceIndexProvider)(void);
 /// deadline plus the stop bounds. `privateKeyPem` is consumed: its bytes are
 /// zeroed and its length set to 0 before this returns. `cancelRequested` is
 /// polled every 100 ms while Core connects. `willStart` runs once the profile
-/// is valid, before the previous session is stopped; NO fails the attempt
-/// with network_protection_failed.
+/// is valid and the previous session stopped (or its stop timed out); NO
+/// fails the attempt with network_protection_failed.
 - (FZOpenVPNOutcome *)connectWithActivation:(FZOpenVPNActivation *)activation
                               privateKeyPem:(NSMutableData *)privateKeyPem
                             cancelRequested:(BOOL (^)(void))cancelRequested
@@ -139,7 +141,8 @@ typedef uint32_t (^FZOpenVPNInterfaceIndexProvider)(void);
 - (BOOL)trafficStatisticsReceived:(int64_t *)received
                              sent:(int64_t *)sent NS_SWIFT_NAME(trafficStatistics(received:sent:));
 
-/// Core reconnect(0) of a connected session (network change, wake).
+/// Core reconnect(0) of an established session, connected or already
+/// reconnecting (network change, wake). Nothing otherwise.
 - (void)reconnectTransport;
 
 /// Re-applies the settings of the established tunnel through the settings
@@ -157,20 +160,17 @@ typedef uint32_t (^FZOpenVPNInterfaceIndexProvider)(void);
 /// `source` to port 53 of `resolver` (numeric, same family) into the tunnel,
 /// as if the system had sent it, and returns the reply from that resolver
 /// to the same source port with the same ID; that reply never reaches the
-/// packet flow. One exchange at a time; blocks for at most `timeoutMs`
-/// (5000 at most), waiting for a previous exchange included: never call it
-/// on the main queue. nil without a reply, or when no tunnel carries the
-/// family.
+/// packet flow. Several threads can ask at the same time (16 at most); blocks
+/// for at most `timeoutMs` (5000 at most): never call it on the main queue.
+/// nil without a reply, or when no tunnel carries the family.
 - (nullable NSData *)exchangeTunnelDns:(NSData *)query
                                 source:(NSString *)source
                               resolver:(NSString *)resolver
                              timeoutMs:(uint32_t)timeoutMs
     NS_SWIFT_NAME(exchangeTunnelDns(_:source:resolver:timeoutMs:));
 
-/// Fixed-vocabulary diagnostics: stage, last_event, first_error,
-/// last_error, tun_failure (strings), reconnects (number), connected,
-/// running (booleans).
-@property (nonatomic, readonly, copy) NSDictionary<NSString *, id> *diagnostics;
+/// Reconnections that Core made in the current or last attempt.
+@property (nonatomic, readonly) uint32_t reconnects;
 
 @end
 

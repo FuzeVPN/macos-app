@@ -177,6 +177,12 @@ func TestXrayLogsBecomeRateLimitedCodes(t *testing.T) {
 	if codes := logs.all(); len(codes) != 0 {
 		t.Fatalf("logged %v", codes)
 	}
+	xrayStarting.Store(true)
+	handler.Handle(&xlog.GeneralMessage{Severity: xlog.Severity_Warning, Content: "Xray 26.11.9 started"})
+	xrayStarting.Store(false)
+	if codes := logs.all(); len(codes) != 0 {
+		t.Fatalf("the announcement of a start was logged: %v", codes)
+	}
 	handler.Handle(&xlog.GeneralMessage{Severity: xlog.Severity_Error, Content: "dial 192.0.2.10:443 failed"})
 	handler.Handle(&xlog.GeneralMessage{Severity: xlog.Severity_Warning, Content: "192.0.2.10:443"})
 	if codes := logs.all(); len(codes) != 1 || codes[0] != logXrayError {
@@ -194,6 +200,14 @@ func TestStampedRelayLifecycle(t *testing.T) {
 	if !strings.Contains(engineInfo(), `"xray":"26.11.9"`) {
 		t.Fatal("engine info does not report the verified Xray")
 	}
+	// The loopback interface has no route to an IPv6 entry.
+	ipv6 := strings.Replace(stealthFixture, "192.0.2.10", "2001:db8::10", 1)
+	if handle, _ := stealthStart([]byte(ipv6), loopbackIndex(t)); handle != codeNetwork ||
+		globalStealthDialer.target.Load() != nil {
+		t.Fatalf("a relay started without a route to its entry: %d", handle)
+	}
+	logs := recordLogs(t)
+	xrayLogLimit.last.Store(0)
 	handle, port := stealthStart([]byte(stealthXHTTPFixture), 0)
 	if handle < 0 || port == 0 || lookupStealth(handle) == nil || stealthPathChanged(handle, loopbackIndex(t)) != codeOK {
 		t.Fatalf("the relay did not start: %d", handle)
@@ -202,11 +216,14 @@ func TestStampedRelayLifecycle(t *testing.T) {
 		t.Fatal("a second relay started")
 	}
 	endpoint := "127.0.0.1:" + strconv.Itoa(int(port))
-	tunnel := tunnelStart(kindWireGuard, 7, []byte(strings.Replace(wgFixture, "198.51.100.7:51820", endpoint, 1)))
+	tunnel := tunnelStart(kindWireGuard, 7, []byte(strings.Replace(wgFixture, "198.51.100.7:51820", endpoint, 1)), 0)
 	if tunnel < 0 {
 		t.Fatalf("the relay endpoint was refused: %d", tunnel)
 	}
 	stopAll()
+	if codes := logs.all(); len(codes) != 0 {
+		t.Fatalf("a normal start and stop logged %v", codes)
+	}
 	if stealthPathChanged(handle, 0) != codeUnknownHandle || globalStealthDialer.target.Load() != nil {
 		t.Fatal("stop_all left the relay")
 	}

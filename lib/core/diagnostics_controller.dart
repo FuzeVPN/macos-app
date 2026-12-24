@@ -78,7 +78,10 @@ class DiagnosticsController extends ChangeNotifier {
   final List<DiagnosticReceipt> _receipts = [];
   Map<String, Object?>? _lastSnapshot;
   FrozenDiagnosticReport? _preparedReport;
-  DiagnosticError? _lastError;
+  // Dated by the wall clock: the monotonic one stops while a Mac sleeps.
+  ({DiagnosticError error, DateTime at})? _lastError;
+  static const _lastErrorAge = Duration(hours: 1);
+  String? _localAccount;
   DiagnosticsFailure? lastFailure;
 
   String? get accountId => _accountId;
@@ -138,9 +141,8 @@ class DiagnosticsController extends ChangeNotifier {
       );
       _appVersion = appVersion;
       _environment =
-          DiagnosticSnapshot.fromMap({
-                'environment': environment,
-              }).reportFragments['environment']!
+          DiagnosticSnapshot.fromMap({'environment': environment})
+                  .reportFragments['environment']!
               as Map<String, Object?>;
     } catch (_) {
       lastFailure = const DiagnosticsFailure('diagnostic_environment_invalid');
@@ -177,13 +179,9 @@ class DiagnosticsController extends ChangeNotifier {
     _consent = false;
     _optOutPending = _locallyRevokedAccounts.contains(_accountId);
     _authPaused = false;
-    if (previous != null && previous != _accountId) {
-      _events.clear();
-      _droppedEvents = 0;
-      _lastError = null;
-      _lastSnapshot = null;
-      _preparedReport = null;
-      _receipts.clear();
+    // A session may also end before its account was ever verified.
+    if (_accountId == null || (previous != null && previous != _accountId)) {
+      _forgetEvidence();
     }
     _sessionReady = () async {
       try {
@@ -219,6 +217,34 @@ class DiagnosticsController extends ChangeNotifier {
       }),
     );
     return _sessionReady;
+  }
+
+  void _forgetEvidence() {
+    _events.clear();
+    _droppedEvents = 0;
+    _lastError = null;
+    _lastSnapshot = null;
+    _preparedReport = null;
+    _receipts.clear();
+  }
+
+  /// Without a diagnostics session ([PlatformFeatures.diagnosticReports]), the
+  /// evidence kept in memory still belongs to one account: it is forgotten when
+  /// that account leaves ([account] is null), and again if another one follows,
+  /// for what the end of the previous session has recorded meanwhile. An
+  /// account that left before it was known differs from every other one. Never
+  /// touches the storage.
+  void followLocalAccount(String? account) {
+    if (_disposed) return;
+    if (account == null ||
+        (_localAccount != null && _localAccount != account)) {
+      // A collection still running must not bring its result back.
+      _generation = ++_nextGeneration;
+      _forgetEvidence();
+      lastFailure = null;
+      _notify();
+    }
+    _localAccount = account ?? _localAccount ?? '';
   }
 
   Future<void> suspendSession({bool purge = false}) =>
@@ -304,7 +330,7 @@ class DiagnosticsController extends ChangeNotifier {
     bool terminal = true,
   }) {
     if (_disposed) return;
-    _lastError = error;
+    _lastError = (error: error, at: _now());
     recordEvent(
       DiagnosticEvent(
         stage: error.stage,
@@ -432,6 +458,16 @@ class DiagnosticsController extends ChangeNotifier {
     }
   }
 
+  /// The last error, unless it is too old to explain what the user reports.
+  DiagnosticError? get _recentError {
+    final last = _lastError;
+    if (last == null) return null;
+    final age = _now().difference(last.at);
+    if (!age.isNegative && age <= _lastErrorAge) return last.error;
+    _lastError = null;
+    return null;
+  }
+
   FrozenDiagnosticReport? prepareManualReport({
     Map<String, Object?>? snapshot,
   }) {
@@ -463,7 +499,7 @@ class DiagnosticsController extends ChangeNotifier {
         full: true,
         state: state as String,
         protocol: protocol as String,
-        error: _lastError,
+        error: _recentError,
         fragments: fragments,
         events: _events
             .map((e) => e.value.toJson(offsetMs: (e.at - start).inMilliseconds))

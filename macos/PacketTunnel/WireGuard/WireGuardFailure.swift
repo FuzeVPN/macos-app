@@ -20,6 +20,8 @@ enum WireGuardFailure: Error, Equatable {
     case awgAdapterConfig
     case awgOuterRoute
     case serviceFailure
+    /// The filter of the split-tunnel domains could not be opened.
+    case splitDomainsFailure
     /// `setTunnelNetworkSettings` failed; carries the NSError code.
     case networkProtectionFailure(osError: Int)
     case awgProbe
@@ -65,7 +67,8 @@ enum WireGuardFailure: Error, Equatable {
         case .awgConfiguration, .invalidConfiguration:
             return ("invalid_configuration",
                     "La configuration reçue du service VPN est invalide.")
-        case .awgAdapterCreate, .awgAdapterPending, .awgAdapterConfig, .awgOuterRoute, .serviceFailure, .none:
+        case .awgAdapterCreate, .awgAdapterPending, .awgAdapterConfig, .awgOuterRoute, .serviceFailure,
+             .splitDomainsFailure, .none:
             return ("tunnel_failure",
                     "Le tunnel VPN n’a pas pu être démarré.")
         case .networkProtectionFailure:
@@ -100,6 +103,9 @@ enum WireGuardFailure: Error, Equatable {
                 "stage": .string("network_settings"),
                 "os_error": .int(Int64(osError)),
             ])
+        }
+        if case .splitDomainsFailure = self {
+            return TunnelError(code, message: message, details: ["stage": .string("split_domains")])
         }
         return TunnelError(code, message: message)
     }

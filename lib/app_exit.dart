@@ -13,7 +13,13 @@ import 'l10n/app_localizations.dart';
 
 final _pendingExitDialogs = <AppController>{};
 
-enum _ExitDecision { quit }
+enum _ExitDecision {
+  quit,
+
+  /// macOS: Quit pressed again while a Disconnect runs. The window goes at
+  /// once and the process ends with the Disconnect.
+  quitAfterDisconnect,
+}
 
 /// Shared by the account panel, the sign-in dialog, the Windows
 /// notification-area menu and a close request that no notification-area icon
@@ -25,6 +31,10 @@ enum _ExitDecision { quit }
 /// while something is engaged. In a portable copy, Quit first performs the
 /// explicit stop, which is what releases the protections, and closes once
 /// that stop is confirmed; pressing Quit again closes at once.
+///
+/// On macOS the network extension keeps a healthy tunnel, but the interface
+/// itself carries a Disconnect to its end: Quit waits for one in progress,
+/// and pressing it again hides the window while the process finishes it.
 Future<void> requestAppExit(
   BuildContext context,
   AppController controller,
@@ -37,9 +47,15 @@ Future<void> requestAppExit(
       context: context,
       builder: (dialogContext) => _ExitDialog(controller: controller),
     );
-    if (decision != _ExitDecision.quit) return;
+    if (decision == null) return;
+    const window = WindowBridge();
     try {
-      await const WindowBridge().quit();
+      if (decision == _ExitDecision.quitAfterDisconnect) {
+        // The native side bounds this wait and ends the process by itself.
+        await window.quitAfterDisconnect();
+        await _disconnectEnded(controller);
+      }
+      await window.quit();
     } on PlatformException {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -55,7 +71,31 @@ Future<void> requestAppExit(
   }
 }
 
-/// Only an explicit Quit completes this dialog with [_ExitDecision.quit].
+// An explicit stop runs, whatever started it, or another flow (sign-out,
+// update, device removal) is stopping the VPN.
+bool _isStopping(AppController controller) =>
+    controller.isStoppingVpn ||
+    (controller.vpnStatus == VpnStatus.disconnecting &&
+        !controller.canCancelConnection);
+
+Future<void> _disconnectEnded(AppController controller) async {
+  try {
+    await controller.disconnectVpn();
+  } catch (_) {
+    // The application quits either way, as the user asked twice.
+  }
+  if (!_isStopping(controller)) return;
+  final ended = Completer<void>();
+  void listener() {
+    if (!_isStopping(controller) && !ended.isCompleted) ended.complete();
+  }
+
+  controller.addListener(listener);
+  await ended.future;
+  controller.removeListener(listener);
+}
+
+/// Only an explicit Quit completes this dialog with an [_ExitDecision].
 class _ExitDialog extends StatefulWidget {
   const _ExitDialog({required this.controller});
 
@@ -68,8 +108,9 @@ class _ExitDialog extends StatefulWidget {
 class _ExitDialogState extends State<_ExitDialog> {
   // A stop requested from this dialog has not settled yet.
   bool _stopRequested = false;
-  // Portable: that stop was requested by Quit, which closes once it is
-  // confirmed. Pressing Quit again meanwhile closes at once.
+  // Portable, or macOS during a Disconnect: that stop was requested by Quit,
+  // which closes once it is confirmed. Pressing Quit again meanwhile closes
+  // at once.
   bool _quitWhenStopped = false;
   // The last stop requested from this dialog left a tunnel, a protection or
   // an unknown state behind.
@@ -79,12 +120,7 @@ class _ExitDialogState extends State<_ExitDialog> {
 
   AppController get _controller => widget.controller;
 
-  // An explicit stop runs, started here or anywhere else, or another flow
-  // (sign-out, update, device removal) is stopping the VPN.
-  bool get _stopping =>
-      _controller.isStoppingVpn ||
-      (_controller.vpnStatus == VpnStatus.disconnecting &&
-          !_controller.canCancelConnection);
+  bool get _stopping => _isStopping(_controller);
 
   bool get _idle =>
       _controller.vpnStatus == VpnStatus.disconnected &&
@@ -159,10 +195,13 @@ class _ExitDialogState extends State<_ExitDialog> {
     final route = ModalRoute.of<_ExitDecision>(context);
     if (route == null || !route.isActive) return;
     final navigator = Navigator.of(context);
+    final decision = PlatformFeatures.interfaceDrivesDisconnect && _stopping
+        ? _ExitDecision.quitAfterDisconnect
+        : _ExitDecision.quit;
     if (route.isCurrent) {
-      navigator.pop(_ExitDecision.quit);
+      navigator.pop(decision);
     } else {
-      navigator.removeRoute(route, _ExitDecision.quit);
+      navigator.removeRoute(route, decision);
     }
   }
 
@@ -180,6 +219,10 @@ class _ExitDialogState extends State<_ExitDialog> {
           PlatformFeatures.portableDistribution &&
           !controller.updates.canUseInstaller;
       final stopping = _stopping;
+      // macOS: a Disconnect in progress ends with this process unless Quit
+      // waits for it.
+      final drivesDisconnect =
+          !portable && PlatformFeatures.interfaceDrivesDisconnect;
       // Something a Disconnect would stop or release right now. A healthy
       // tunnel counts only in a portable copy, whose Quit stops it, and there
       // even while another operation briefly holds the stop back:
@@ -229,18 +272,27 @@ class _ExitDialogState extends State<_ExitDialog> {
           (failed && controller.canDisconnectVpn) ||
           (!portable && engaged) ||
           (_stopRequested && !_quitWhenStopped);
-      // Installed: the service outlives this window with whatever it holds.
+      // Installed: the service (macOS: the network extension) outlives this
+      // window with whatever it holds.
       final interfaceOnly =
           !portable && (engaged || stopping || otherBusy || failed);
       // Portable: the first press stops, then closes once that is confirmed.
       // A press while that stop runs, or after it failed, closes at once.
+      // macOS: the same for a Disconnect in progress only.
       final stopsBeforeQuit =
-          portable && !_quitWhenStopped && !failed && (engaged || stopping);
-      // Portable: Quit now closes without a confirmed stop (it failed, or
-      // Quit is pressed again while it runs). The engine ends with this
+          !_quitWhenStopped &&
+          !failed &&
+          ((portable && engaged) ||
+              ((portable || drivesDisconnect) && stopping));
+      // Quit now closes without a confirmed stop (it failed, or Quit is
+      // pressed again while it runs). Portable: the engine ends with this
       // window and nothing is left to release a kill switch it holds.
+      // macOS: the extension keeps the kill switch until the Disconnect
+      // reaches its end.
       final quitLeavesProtection =
-          portable && !stopsBeforeQuit && (failed || stopping || engaged);
+          !stopsBeforeQuit &&
+          ((portable && (failed || stopping || engaged)) ||
+              (drivesDisconnect && (failed || stopping)));
       return AlertDialog(
         scrollable: true,
         icon: Align(

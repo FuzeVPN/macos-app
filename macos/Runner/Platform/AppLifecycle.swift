@@ -3,13 +3,22 @@
 // Window, menu bar and process lifecycle of the interface, the macOS
 // counterpart of the Windows `flutter_window.cpp` / `window_close_policy.h`:
 // - closing the window (red button, Cmd+W) hides it to the menu bar while
-//   the status item exists (no Dock icon while hidden); without a status
-//   item the window stays and Dart is asked to confirm (`closeRequested`);
+//   the status item exists (no Dock icon while hidden), after leaving full
+//   screen; without a status item, or when FuzeVPN has to be quit and opened
+//   again from the Applications folder, the window stays and Dart is asked
+//   to confirm (`closeRequested`);
 // - Cmd+Q, the app menu and the Dock's Quit also go to Dart's confirmation,
-//   which calls `quit`; logout, restart and shutdown are never held up;
-// - a launch at login (or `--minimized`) starts hidden in the menu bar and
-//   shows the window if no status item appears within 10 s;
-// - a reopen (Dock click, Finder, Spotlight, a second launch) shows it.
+//   which calls `quit`, or hides the window until the Disconnect in progress
+//   ends; logout, restart and shutdown are never held up (TunnelController
+//   finishes an interrupted Disconnect at the next launch);
+// - a launch at login (or `--minimized`) starts hidden in the menu bar, runs
+//   the Flutter engine without its window and shows the window if no status
+//   item appears within 10 s;
+// - a reopen (Dock click, Finder, Spotlight, a second launch) shows it;
+// - Dart follows whether the window can be seen and the display options of
+//   the accessibility settings (`windowPresentation`), the Settings item of
+//   the application menu opens its settings page (`openSettings`), and the
+//   menu bar takes the language of the interface (`setMenuTitles`).
 
 import AppKit
 import FlutterMacOS
@@ -18,9 +27,19 @@ import Foundation
 final class AppLifecycle: NSObject, NSWindowDelegate {
     static let shared = AppLifecycle()
 
+    /// Longest wait of a Quit for the Disconnect in progress: the call that
+    /// this Disconnect interrupts, the provider message and the session stop
+    /// normally take a few seconds.
+    private static let disconnectDeadline: TimeInterval = 60
+    /// Longest wait of a Quit for the on-demand rule of a session that
+    /// starts: TunnelController.Timeout.sessionStart, then one save.
+    private static let ruleDeadline: TimeInterval = 25
+
     private(set) var window: NSWindow?
     private(set) var startedHidden = false
     private(set) var trayAvailable = false
+    private(set) var presentation = WindowPresentation()
+    private var presentationFollowed = false
     private var quitConfirmed = false
     private var sessionEnding = false
     /// System uptime of the last willPowerOffNotification.
@@ -30,6 +49,10 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
     /// System uptime when the user session was last switched back in.
     private var sessionSwitchedInSince: TimeInterval?
     private var hiddenStartTimer: DispatchWorkItem?
+    /// The window is entering or leaving full screen.
+    private var fullScreenTransition = false
+    /// The window closes to the menu bar once it has left full screen.
+    private var hidesAfterFullScreen = false
     private var saveTimer: DispatchWorkItem?
     private var observers: [NSObjectProtocol] = []
 
@@ -52,6 +75,13 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
         )
     }
 
+    /// Whether the user session has stayed at the screen since `uptime`
+    /// (system uptime): no other account had its desktop there. Main queue.
+    func hasStayedActive(since uptime: TimeInterval) -> Bool {
+        UserSwitchWindow.stayedActive(
+            since: uptime, switchedOut: sessionSwitchedOut, switchedInSince: sessionSwitchedInSince)
+    }
+
     // MARK: Setup
 
     /// From MainFlutterWindow.awakeFromNib, before anything is shown.
@@ -66,6 +96,11 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
         ) { [weak self] _ in
             guard let window = self?.window else { return }
             WindowGeometry.refit(window)
+        })
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.updatePresentation()
         })
     }
 
@@ -112,6 +147,14 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
     /// applicationDidFinishLaunching, once the single-instance lock is held.
     func didFinishLaunching() {
         if startedHidden {
+            // FlutterViewController runs its engine when its view appears,
+            // which a window that stays hidden never does: without this, no
+            // Dart code runs (no status item, no launch connection). The
+            // view does not run it again when the window shows later.
+            guard runEngine() else {
+                show()
+                return
+            }
             // The status item normally appears within a second. Without it
             // the window is the only way in.
             let timer = DispatchWorkItem { [weak self] in
@@ -123,6 +166,11 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
         } else {
             show()
         }
+    }
+
+    private func runEngine() -> Bool {
+        guard let controller = window?.contentViewController as? FlutterViewController else { return false }
+        return controller.engine.run(withEntrypoint: nil)
     }
 
     private static func fourCharCode(_ text: String) -> UInt32 {
@@ -162,10 +210,12 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
 
     func show() {
         cancelHiddenStart()
+        hidesAfterFullScreen = false
         guard let window = window else { return }
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
+        updatePresentation(visible: true)
         if #available(macOS 14.0, *) {
             NSApp.activate()
         } else {
@@ -180,9 +230,63 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
 
     private func hideToMenuBar() {
         guard let window = window else { return }
+        switch WindowHiding.step(
+            fullScreen: window.styleMask.contains(.fullScreen), inTransition: fullScreenTransition
+        ) {
+        case .hide:
+            hideNow(window)
+        case .leaveFullScreen:
+            hidesAfterFullScreen = true
+            window.toggleFullScreen(nil)
+        case .waitForTransition:
+            hidesAfterFullScreen = true
+        }
+    }
+
+    private func hideNow(_ window: NSWindow) {
+        hidesAfterFullScreen = false
         WindowGeometry.save(window)
         window.orderOut(nil)
+        updatePresentation(visible: false)
         NSApp.setActivationPolicy(.accessory)
+    }
+
+    /// "Settings…" in the application menu (Cmd+, reaches it when Flutter
+    /// leaves the key unused).
+    func openSettings() {
+        show()
+        WindowChannel.shared?.notify("openSettings")
+    }
+
+    /// `setMenuTitles`: the interface may use another language than macOS.
+    func setMenuTitles(_ titles: [String: String]) {
+        guard let menu = NSApp.mainMenu else { return }
+        MenuTitles.apply(titles, to: menu, services: NSApp.servicesMenu, help: NSApp.helpMenu)
+    }
+
+    // MARK: Presentation
+
+    /// `windowPresentation`: the current state. Every later change is then
+    /// sent to Dart, never one from before it listened.
+    func followPresentation() -> [String: Any] {
+        updatePresentation()
+        presentationFollowed = true
+        return presentation.channelValue
+    }
+
+    /// Reads the display options again; `visible` is nil when unchanged.
+    private func updatePresentation(visible: Bool? = nil) {
+        let workspace = NSWorkspace.shared
+        let next = WindowPresentation(
+            visible: visible ?? presentation.visible,
+            increaseContrast: workspace.accessibilityDisplayShouldIncreaseContrast,
+            reduceMotion: workspace.accessibilityDisplayShouldReduceMotion
+        )
+        guard next != presentation else { return }
+        presentation = next
+        if presentationFollowed {
+            WindowChannel.shared?.notify("windowPresentation", arguments: next.channelValue)
+        }
     }
 
     private func cancelHiddenStart() {
@@ -201,10 +305,27 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
 
     // MARK: Quit
 
-    /// `quit`: the user confirmed in Dart.
+    /// `quit`: the user confirmed in Dart. A kill switch that is being set
+    /// up is finished first, behind a hidden window; quitting again ends the
+    /// application at once.
     func quit() {
         quitConfirmed = true
-        DispatchQueue.main.async { NSApp.terminate(nil) }
+        if TunnelController.shared.isArmingRule { hideToMenuBar() }
+        TunnelController.shared.whenRuleIsArmed(timeout: AppLifecycle.ruleDeadline) {
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        }
+    }
+
+    /// `quit` with `finishingDisconnect`: the user confirmed while Dart
+    /// disconnects. The window goes at once, Dart calls `quit` when the
+    /// Disconnect ends, and the deadline quits without it. Not
+    /// `.terminateLater`: AppKit then waits in a nested run loop, and the
+    /// main queue that the Disconnect needs would not run inside the block
+    /// that asked to terminate.
+    func quitAfterDisconnect() {
+        quitConfirmed = true
+        hideToMenuBar()
+        DispatchQueue.main.asyncAfter(deadline: .now() + AppLifecycle.disconnectDeadline) { NSApp.terminate(nil) }
     }
 
     func shouldTerminate() -> NSApplication.TerminateReply {
@@ -226,16 +347,59 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
     // MARK: NSWindowDelegate
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if trayAvailable {
+        if trayAvailable && !SystemExtensionActivator.shared.requiresApplicationsFolder {
             hideToMenuBar()
         } else {
             // No status item: the window is the only way back in and the only
             // place left to quit from. Dart opens its Quit confirmation; the
-            // request itself changes nothing in the VPN.
+            // request itself changes nothing in the VPN. The same outside the
+            // Applications folder: this copy can never connect, and hidden it
+            // would answer for the one copied there (SingleInstance).
             show()
             WindowChannel.shared?.notify("closeRequested")
         }
         return false
+    }
+
+    // Full screen: a window closed there leaves full screen first
+    // (hideToMenuBar), then hides, unless it was shown again meanwhile.
+    // AppKit ignores another change made from inside these calls.
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        fullScreenTransition = true
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        fullScreenTransitionEnded()
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        fullScreenTransitionEnded()
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        fullScreenTransition = true
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        fullScreenTransitionEnded()
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        fullScreenTransition = false
+        // Closing is still what the user asked for.
+        guard hidesAfterFullScreen else { return }
+        DispatchQueue.main.async {
+            if self.hidesAfterFullScreen { self.hideNow(window) }
+        }
+    }
+
+    private func fullScreenTransitionEnded() {
+        fullScreenTransition = false
+        guard hidesAfterFullScreen else { return }
+        DispatchQueue.main.async {
+            if self.hidesAfterFullScreen { self.hideToMenuBar() }
+        }
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -246,6 +410,18 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
         scheduleSave()
     }
 
+    /// Covered, minimized, on another space, the display asleep, or back.
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window = window else { return }
+        updatePresentation(visible: window.isVisible && window.occlusionState.contains(.visible))
+    }
+
+    /// The occlusion state can stay "not visible" when a covered window comes
+    /// back: the window in use is always taken for visible.
+    func windowDidBecomeKey(_ notification: Notification) {
+        updatePresentation(visible: true)
+    }
+
     private func scheduleSave() {
         saveTimer?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -254,6 +430,99 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
         }
         saveTimer = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+}
+
+/// How a window closed to the menu bar goes away. Ordered out in full screen,
+/// it would leave its Space behind, black and empty.
+enum WindowHiding {
+    enum Step: Equatable {
+        case hide
+        case leaveFullScreen
+        /// It enters or leaves full screen: decided again once it is done,
+        /// AppKit ignores a change asked for meanwhile.
+        case waitForTransition
+    }
+
+    static func step(fullScreen: Bool, inTransition: Bool) -> Step {
+        if inTransition { return .waitForTransition }
+        return fullScreen ? .leaveFullScreen : .hide
+    }
+}
+
+/// What Dart follows of the window and of the display options that Flutter
+/// does not read on macOS.
+struct WindowPresentation: Equatable {
+    /// False while nobody can see the window: hidden in the menu bar,
+    /// minimized, covered, or not shown yet.
+    var visible = false
+    var increaseContrast = false
+    var reduceMotion = false
+
+    var channelValue: [String: Any] {
+        ["visible": visible, "increaseContrast": increaseContrast, "reduceMotion": reduceMotion]
+    }
+}
+
+/// The titles of MainMenu.xib, found by what the items do. The name of the
+/// application has none, and AppKit names the full screen item itself, for it
+/// changes with the state of the window.
+enum MenuTitles {
+    static let items: [String: String] = [
+        "orderFrontStandardAboutPanel:": "about",
+        "openSettings:": "settings",
+        "hide:": "hide",
+        "hideOtherApplications:": "hideOthers",
+        "unhideAllApplications:": "showAll",
+        "terminate:": "quit",
+        "undo:": "undo",
+        "redo:": "redo",
+        "cut:": "cut",
+        "copy:": "copy",
+        "paste:": "paste",
+        "delete:": "delete",
+        "selectAll:": "selectAll",
+        "performClose:": "close",
+        "performMiniaturize:": "minimize",
+        "performZoom:": "zoom",
+        "arrangeInFront:": "bringAllToFront",
+    ]
+
+    /// A menu is known by one of its items.
+    static let menus: [String: String] = [
+        "copy:": "edit",
+        "toggleFullScreen:": "view",
+        "performMiniaturize:": "window",
+    ]
+
+    static func apply(_ titles: [String: String], to menu: NSMenu, services: NSMenu?, help: NSMenu?) {
+        for item in menu.items {
+            guard let submenu = item.submenu else {
+                if let action = item.action, let key = items[NSStringFromSelector(action)],
+                   let title = titles[key] {
+                    item.title = title
+                }
+                continue
+            }
+            let key: String?
+            if submenu === services {
+                key = "services"
+            } else if submenu === help {
+                key = "help"
+            } else {
+                key = submenu.items.compactMap { child in
+                    child.action.flatMap { menus[NSStringFromSelector($0)] }
+                }.first
+            }
+            if let key = key, let title = titles[key] {
+                item.title = title
+                submenu.title = title
+            }
+            // macOS fills it with the actions of other applications.
+            if submenu !== services {
+                apply(titles, to: submenu, services: services, help: help)
+            }
+        }
     }
 }
 
@@ -284,5 +553,12 @@ enum UserSwitchWindow {
         if switchedOut { return true }
         guard let since = switchedInSince else { return false }
         return now >= since && now - since < grace
+    }
+
+    /// Whether no user switch happened since `uptime`.
+    static func stayedActive(since uptime: TimeInterval, switchedOut: Bool, switchedInSince: TimeInterval?) -> Bool {
+        if switchedOut { return false }
+        guard let back = switchedInSince else { return true }
+        return back <= uptime
     }
 }

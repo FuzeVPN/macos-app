@@ -7,7 +7,8 @@
 // the Windows Core additions openvpn/win/activation_network_contract.hpp and
 // openvpn/win/network_postcondition.hpp with POSIX inet_pton/inet_ntop. On
 // macOS the contract is evaluated against the tun-builder plan before any
-// network setting is applied (tun_builder_establish).
+// network setting is applied (tun_builder_establish). The data channel
+// ciphers of the activation, which Windows leaves to Core, are held here too.
 
 #if FUZE_WITH_OPENVPN
 
@@ -160,6 +161,31 @@ inline unsigned ActivationNetworkContractFailures(const ActivationNetworkContrac
     if (contract.expected.addresses != canonical.addresses || !valid_prefixes)
         failures |= kContractAddresses;
     return failures;
+}
+
+// The data channel ciphers of the activation that a tunnel may use: its AEAD
+// ciphers, under the names OpenVPN 3 Core gives them (case is ignored), each
+// once. Core announces no other kind to the server.
+inline std::vector<std::string> ActivationDataCiphers(const std::vector<std::string> &names) {
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+    std::vector<std::string> ciphers;
+    for (const auto &name : names) {
+        for (const std::string known : {"AES-128-GCM", "AES-192-GCM", "AES-256-GCM", "CHACHA20-POLY1305"}) {
+            const bool same = std::equal(name.begin(), name.end(), known.begin(), known.end(),
+                                         [&](char a, char b) { return lower(a) == lower(b); });
+            if (same && std::find(ciphers.begin(), ciphers.end(), known) == ciphers.end()) ciphers.push_back(known);
+        }
+    }
+    return ciphers;
+}
+
+// Profile lines that hold PUSH_REPLY to these ciphers. Core ignores
+// data-ciphers and would use a CBC cipher it never announced: any other
+// pushed cipher ends the attempt. The first filter that matches decides.
+inline std::string DataCipherFilters(const std::vector<std::string> &ciphers) {
+    std::string lines;
+    for (const auto &cipher : ciphers) lines += "pull-filter accept \"cipher " + cipher + "\"\n";
+    return lines + "pull-filter reject \"cipher\"\n";
 }
 
 }  // namespace fuzevpn::ovpn

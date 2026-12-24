@@ -5,9 +5,10 @@
 // names and the API bootstrap host are resolved here: UDP (TCP on
 // truncation), 1 s per exchange, 6 s per lookup, against the resolvers of
 // the physical service read from SCDynamicStore, every socket bound to the
-// physical interface (IP_BOUND_IF / IPV6_BOUND_IF). Public resolvers are
-// used only when the physical ones cannot be read (network-protection spec
-// 5.10). Split-tunnel domains are never asked here, but through the tunnel
+// physical interface (IP_BOUND_IF / IPV6_BOUND_IF): the ones typed in
+// Settings, then the ones the network announced. Public resolvers are used
+// only when the service has none (network-protection spec 5.10).
+// Split-tunnel domains are never asked here, but through the tunnel
 // (SplitDomainRoutes).
 
 import Darwin
@@ -20,6 +21,7 @@ final class DirectResolver {
     private static let ipv6BoundInterface: Int32 = 125
     private static let fallbackServers = ["1.1.1.1", "9.9.9.9", "8.8.8.8"]
     static let lookupBudgetMs: UInt64 = 6000
+    static let nat64BudgetMs: UInt64 = 3000
 
     struct Server {
         var ipv6: Bool
@@ -30,10 +32,14 @@ final class DirectResolver {
 
     private let interfaceIndex: () -> UInt32
     private let interfaceName: () -> String?
+    /// Whether the physical network carries IPv6 and no IPv4.
+    private let ipv6Only: () -> Bool
 
-    init(interfaceIndex: @escaping () -> UInt32, interfaceName: @escaping () -> String?) {
+    init(interfaceIndex: @escaping () -> UInt32, interfaceName: @escaping () -> String?,
+         ipv6Only: @escaping () -> Bool) {
         self.interfaceIndex = interfaceIndex
         self.interfaceName = interfaceName
+        self.ipv6Only = ipv6Only
     }
 
     // MARK: Public lookups
@@ -48,6 +54,19 @@ final class DirectResolver {
     func resolveEndpoint(host: String, ipv4Only: Bool, connectionDeadline: UInt64) -> [String]? {
         resolve(host: host, publicOnly: false, ipv4Only: ipv4Only,
                 connectionDeadline: connectionDeadline, maximumAddresses: BootstrapDNS.maximumAddresses)
+    }
+
+    /// The IPv6 addresses that reach the IPv4 server `address` on a physical
+    /// network without IPv4, through its NAT64. Empty on every other network
+    /// and when no NAT64 is found.
+    func nat64Addresses(of address: String, connectionDeadline: UInt64) -> [String] {
+        guard ipv6Only(), let server = IpPrefix.parseHost(address), !server.ipv6 else { return [] }
+        let deadline = min(MonotonicClock.nowMs() + DirectResolver.nat64BudgetMs, connectionDeadline)
+        return Nat64.addresses(
+            of: Array(server.bytes.prefix(4)), servers: physicalServers(ipv4Only: false), deadline: deadline
+        ) { server, message, tcp, attemptDeadline in
+            DirectResolver.exchange(server: server, query: message, tcp: tcp, deadline: attemptDeadline)
+        }.map { $0.text }
     }
 
     /// ResolveDirectAddresses: A and AAAA from the first server that answers
@@ -74,7 +93,7 @@ final class DirectResolver {
     // MARK: Servers of the physical service
 
     /// Resolvers of the physical service carrying `interfaceName()`, from
-    /// SCDynamicStore; the public fallback when none can be read.
+    /// SCDynamicStore; the public fallback when it has none.
     func physicalServers(ipv4Only: Bool) -> [Server] {
         let index = interfaceIndex()
         var texts: [String] = []
@@ -101,31 +120,41 @@ final class DirectResolver {
         guard let store = SCDynamicStoreCreate(nil, "com.fuzevpn.mac.tunnel.dns" as CFString, nil, nil) else {
             return []
         }
-        var result: [String] = []
+        return serviceResolvers(interfaceName: interfaceName, keys: { pattern in
+            SCDynamicStoreCopyKeyList(store, pattern as CFString) as? [String] ?? []
+        }, value: { key in
+            SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any]
+        })
+    }
+
+    /// The resolvers typed in Settings (`Setup:`), which macOS uses instead
+    /// of the announced ones, then the announced ones (`State:`): a typed one
+    /// may be out of reach of the physical interface.
+    static func serviceResolvers(interfaceName: String, keys: (String) -> [String],
+                                 value: (String) -> [String: Any]?) -> [String] {
         var services: [String] = []
         for family in ["IPv4", "IPv6"] {
-            let pattern = "State:/Network/Service/[^/]+/\(family)" as CFString
-            guard let keys = SCDynamicStoreCopyKeyList(store, pattern) as? [String] else { continue }
-            for key in keys {
-                guard let value = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
-                      let name = value["InterfaceName"] as? String, name == interfaceName else { continue }
+            for key in keys("State:/Network/Service/[^/]+/\(family)") {
+                guard let name = value(key)?["InterfaceName"] as? String, name == interfaceName else { continue }
                 let parts = key.components(separatedBy: "/")
                 guard parts.count == 5 else { continue }
                 if !services.contains(parts[3]) { services.append(parts[3]) }
             }
         }
-        for service in services {
-            let key = "State:/Network/Service/\(service)/DNS" as CFString
-            guard let value = SCDynamicStoreCopyValue(store, key) as? [String: Any],
-                  let addresses = value["ServerAddresses"] as? [String] else { continue }
-            for address in addresses where !result.contains(address) {
-                result.append(address)
+        var result: [String] = []
+        for domain in ["Setup:", "State:"] {
+            for service in services {
+                let settings = value("\(domain)/Network/Service/\(service)/DNS")
+                guard let addresses = settings?["ServerAddresses"] as? [String] else { continue }
+                for address in addresses where !result.contains(address) {
+                    result.append(address)
+                }
             }
         }
         return result
     }
 
-    private static func server(_ text: String, interfaceIndex: UInt32) -> Server? {
+    static func server(_ text: String, interfaceIndex: UInt32) -> Server? {
         let parts = text.split(separator: "%", maxSplits: 1).map(String.init)
         guard let host = parts.first, !host.isEmpty else { return nil }
         var storage = sockaddr_storage()
@@ -133,8 +162,9 @@ final class DirectResolver {
             var address = in6_addr()
             guard inet_pton(AF_INET6, host, &address) == 1 else { return nil }
             let bytes = withUnsafeBytes(of: &address) { Array($0) }
-            // Unspecified and multicast resolvers are never queried.
-            if bytes.allSatisfy({ $0 == 0 }) || bytes[0] == 0xff { return nil }
+            // Unspecified and multicast resolvers are never queried, nor is
+            // one of this Mac: it is not on the physical interface.
+            if bytes.dropLast().allSatisfy({ $0 == 0 }) && bytes[15] <= 1 || bytes[0] == 0xff { return nil }
             var socketAddress = sockaddr_in6()
             socketAddress.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
             socketAddress.sin6_family = sa_family_t(AF_INET6)
@@ -161,7 +191,9 @@ final class DirectResolver {
         var address = in_addr()
         guard inet_pton(AF_INET, host, &address) == 1 else { return nil }
         let value = UInt32(bigEndian: address.s_addr)
-        if value == 0 || value == 0xffff_ffff || (value & 0xf000_0000) == 0xe000_0000 { return nil }
+        if value == 0 || value == 0xffff_ffff || value >> 24 == 127 || (value & 0xf000_0000) == 0xe000_0000 {
+            return nil
+        }
         var socketAddress = sockaddr_in()
         socketAddress.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         socketAddress.sin_family = sa_family_t(AF_INET)

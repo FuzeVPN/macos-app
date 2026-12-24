@@ -211,6 +211,9 @@ extension AppDiagnostics on AppController {
         code == 'diagnostic_cancelled') {
       return null;
     }
+    if (!PlatformFeatures.diagnosticReports) {
+      return 'Le diagnostic est incomplet. Réessayez.';
+    }
     return 'Le rapport n’a pas pu être envoyé ou enregistré. Le VPN continue de fonctionner indépendamment.';
   }
 
@@ -263,6 +266,9 @@ extension AppDiagnostics on AppController {
         if (_diagnosticSupport != null) 'support': _diagnosticSupport,
       });
 
+  Future<void> copyDiagnostic() =>
+      _diagnosticsBridge.copyDiagnostic(diagnosticLocalExport);
+
   bool get canRunCompleteDiagnostic =>
       !_disposed &&
       !diagnosticRunning &&
@@ -307,7 +313,13 @@ extension AppDiagnostics on AppController {
         await runUserDiagnostic();
       } else {
         final generation = _diagnosticGeneration;
+        // No check runs here to read the environment of the report.
+        final environment = _loadDiagnosticEnvironment().timeout(
+          const Duration(seconds: 3),
+          onTimeout: () {},
+        );
         final support = await _collectCompleteSupport(report: 'busy');
+        await environment;
         if (!_disposed && generation == _diagnosticGeneration) {
           _diagnosticSupport = support;
           preparedDiagnosticReport = diagnostics.prepareManualReport(
@@ -352,6 +364,10 @@ extension AppDiagnostics on AppController {
     final report = preparedDiagnosticReport;
     if (report == null) {
       diagnosticMessage = 'Le diagnostic est incomplet. Réessayez.';
+    } else if (!PlatformFeatures.diagnosticReports) {
+      // Nothing is sent from here, signed in or not: the panel says to copy it.
+      diagnosticMessage =
+          'Diagnostic terminé. Consultez les résultats ci-dessous.';
     } else if (account == null) {
       diagnosticMessage = 'Diagnostic complet collecté. Connectez-vous à votre compte pour l’envoyer.';
     } else {
@@ -503,9 +519,24 @@ extension AppDiagnostics on AppController {
         'environment': observation['environment'],
       if (observation['service'] != null) 'service': observation['service'],
       if (observation['runtime'] != null) 'runtime': observation['runtime'],
+      if (observation['network_extension'] != null)
+        'network_extension': observation['network_extension'],
       'timeline': timeline,
     });
   }
+
+  /// FuzeVPN's own protection holds traffic without a connected tunnel, as
+  /// far as this window knows. On macOS nothing is held without a session
+  /// ([presence] is absent), except by a start that failed under the kill
+  /// switch: the native state then says so.
+  bool _protectionHeld(Object? presence) =>
+      requiresExplicitDisconnect &&
+      vpnStatus != VpnStatus.connected &&
+      (!PlatformFeatures.isMacOS ||
+          presence != 'absent' ||
+          _nativeProtectionStates.values.any(
+            (status) => status?.blocksTraffic ?? false,
+          ));
 
   List<DiagnosticCheckView> get diagnosticChecks {
     final values = diagnosticResults?['checks'];
@@ -518,11 +549,10 @@ extension AppDiagnostics on AppController {
         .toList(growable: false);
     final runtime = diagnosticResults?['runtime'];
     final snapshot = diagnosticResults?['snapshot'];
+    final presence = runtime is Map ? runtime['presence'] : null;
     // FuzeVPN's own protection can hold traffic without a live runtime; its
     // skipped checks then prove nothing about the policy Windows enforces.
-    final protectionHeld =
-        requiresExplicitDisconnect && vpnStatus != VpnStatus.connected;
-    final presence = runtime is Map ? runtime['presence'] : null;
+    final protectionHeld = _protectionHeld(presence);
     // A skipped tunnel check proves that no tunnel is active, unless the
     // runtime belongs to another Windows user.
     final tunnelSkipped =
@@ -553,7 +583,9 @@ extension AppDiagnostics on AppController {
                     ? 'Accès aux services FuzeVPN'
                     : _diagnosticApiCheckLabel(code, failure?.httpStatus),
               'service_availability' => 'Moteur VPN',
-              'driver_availability' => 'Pilote VPN',
+              'driver_availability' when PlatformFeatures.networkDriver =>
+                'Pilote VPN',
+              'driver_availability' => 'Interface réseau du VPN',
               'secure_storage' => 'Stockage protégé',
               'tunnel_configuration' => 'Configuration du tunnel',
               'tunnel_connection' => 'État du tunnel',
@@ -652,12 +684,15 @@ extension AppDiagnostics on AppController {
   }
 
   void _bindDiagnosticSession() {
+    final account = profile?.userId;
+    if (account == null || _disposed || _session.isSigningOut) return;
     // macOS cannot send reports yet (PlatformFeatures.diagnosticReports):
     // without a bound session nothing is queued, retried or uploaded, and
     // the local diagnostic and its export work as before.
-    if (!PlatformFeatures.diagnosticReports) return;
-    final account = profile?.userId;
-    if (account == null || _disposed || _session.isSigningOut) return;
+    if (!PlatformFeatures.diagnosticReports) {
+      diagnostics.followLocalAccount(account);
+      return;
+    }
     if (diagnostics.accountId != account) {
       _diagnosticGeneration++;
       _clearDiagnosticPresentation();
@@ -733,9 +768,10 @@ extension AppDiagnostics on AppController {
   void _suspendDiagnostics({required bool purge}) {
     _diagnosticGeneration++;
     _clearDiagnosticPresentation();
-    // Nothing was bound on macOS (see _bindDiagnosticSession).
     if (PlatformFeatures.diagnosticReports) {
       unawaited(diagnostics.suspendSession(purge: purge));
+    } else {
+      diagnostics.followLocalAccount(null);
     }
   }
 
@@ -956,7 +992,8 @@ extension AppDiagnostics on AppController {
     }
     // While FuzeVPN's filters hold traffic they decide this request, so it
     // says nothing about the Internet connection itself.
-    if (requiresExplicitDisconnect && vpnStatus != VpnStatus.connected) {
+    final runtime = result['runtime'];
+    if (_protectionHeld(runtime is Map ? runtime['presence'] : null)) {
       connectivity = 'skipped';
       connectivityCode = null;
     }
@@ -1055,7 +1092,7 @@ extension AppDiagnostics on AppController {
           // "Finish the disconnection" is an explicit stop, like Disconnect:
           // nothing reconnects on its own afterwards, neither the automatic
           // reconnection, a migration's reconnection nor the launch one.
-          _userStoppedVpn = true;
+          _noteUserStop();
           _deferredStartupAutoConnect = false;
           _migration.reconnectProtocol = null;
           _cancelAutomaticReconnect();
@@ -1249,27 +1286,30 @@ extension AppDiagnostics on AppController {
         diagnosticRepairRunning) {
       return;
     }
-    if (_automaticReconnectTimer != null &&
-        _automaticReconnectAttempts < AppController._reconnectDelays.length) {
-      return;
-    }
+    // Reported once, when the quick attempts are used up and not before. Each
+    // slow one that follows only renews the last error of a copied diagnostic.
+    final attemptFollows = _automaticReconnectTimer != null;
+    if (attemptFollows && !_quickReconnectsUsed) return;
+    final repeated =
+        attemptFollows &&
+        _automaticReconnectAttempts > AppController._reconnectDelays.length;
     if (vpnStatus != VpnStatus.error &&
         vpnStatus != VpnStatus.blocked &&
         !(_diagnosticOperation == 'disconnect' &&
             _diagnosticCandidate != null)) {
       return;
     }
-    final error = _diagnosticCandidate;
-    if (error != null) {
-      _emitDiagnosticError(error);
-    } else if (_automaticReconnectAttempts >=
-        AppController._reconnectDelays.length) {
-      _emitDiagnosticFailure(
-        'tunnel_failure',
-        operation: 'restore',
-        stage: 'recovery',
-      );
-    }
+    final error =
+        _diagnosticCandidate ??
+        (_quickReconnectsUsed
+            ? DiagnosticError(
+                code: 'tunnel_failure',
+                domain: 'tunnel',
+                operation: 'restore',
+                stage: 'recovery',
+              )
+            : null);
+    if (error != null) _emitDiagnosticError(error, terminal: !repeated);
   }
 
   void _emitDiagnosticFailure(
@@ -1308,7 +1348,9 @@ extension AppDiagnostics on AppController {
     );
   }
 
-  void _emitDiagnosticError(DiagnosticError error) {
+  /// Without [terminal], the error is dated and kept in the timeline, but no
+  /// automatic report follows.
+  void _emitDiagnosticError(DiagnosticError error, {bool terminal = true}) {
     if (_disposed ||
         _session.isSigningOut ||
         profile == null ||
@@ -1334,6 +1376,7 @@ extension AppDiagnostics on AppController {
       error,
       protocol: _diagnosticProtocol,
       state: _diagnosticState,
+      terminal: terminal,
     );
   }
 }

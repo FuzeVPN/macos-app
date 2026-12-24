@@ -196,14 +196,17 @@ class SessionRenewal {
   Future<_Outcome>? _settling;
   // Changes when the stored session is replaced or ended: retries stop.
   int _generation = 0;
-  // The upgrade route is unknown or the session was converted elsewhere:
-  // the classic session stays as it is in this run.
+  // The server does not know the upgrade route: classic sessions stay as
+  // they are in this run.
   bool _upgradeClosed = false;
-  // A presented token the server refused in this run.
+  // A presented token the server refused, or converted elsewhere, for the
+  // stored session. The next session starts without it.
   String? _refused;
-  // The access token the last rotation replaced. Requests still carrying it
-  // are answered 401 and are retried once with the new one.
-  String? _retired;
+  // The access tokens this session's rotations replaced, newest last.
+  // Requests still carrying one are answered 401 and are retried once with
+  // the current one: a long command keeps its token over several rotations.
+  final _retired = <String>[];
+  static const _maxRetired = 16;
   DateTime? _retryAt;
   Object? _failure;
 
@@ -241,7 +244,9 @@ class SessionRenewal {
   /// Null leaves the 401 to the caller's usual handling.
   Future<String?> retryToken(String rejected) async {
     if (!isApiToken(rejected)) return null;
-    if (rejected != _retired && rejected != await _store.token()) return null;
+    if (!_retired.contains(rejected) && rejected != await _store.token()) {
+      return null;
+    }
     // The server refused this access: it is renewed without waiting for the
     // local clock, which may run behind the server's, to call it due.
     final outcome = await _serial(
@@ -499,7 +504,7 @@ class SessionRenewal {
     _generation++;
     return _serial(() {
       _refused = null;
-      _retired = null;
+      _retired.clear();
       _retryAt = null;
       _failure = null;
       return change();
@@ -592,7 +597,8 @@ class SessionRenewal {
       }
       final (answer, renewed) = await _send(pending, generation);
       if (answer == _Answer.renewed) {
-        _retired = session!.accessToken;
+        _retired.add(session!.accessToken);
+        if (_retired.length > _maxRetired) _retired.removeAt(0);
         session = RenewableSession(tokens: renewed);
         // One replacement stores the pair and drops the answered request.
         await _store.saveRenewableSession(session);
@@ -609,7 +615,9 @@ class SessionRenewal {
           _refused = pending.token;
           break;
         } else {
-          _upgradeClosed = true;
+          // Converted elsewhere: this classic session, and only this one,
+          // stays as it is.
+          _refused = pending.token;
           await _store.clearRenewableSession();
           session = null;
         }
@@ -704,8 +712,12 @@ class SessionRenewal {
     return (_Answer.unavailable, null);
   }
 
-  bool _due(DateTime expiresAt) =>
-      !_now().isBefore(expiresAt.subtract(renewalMargin));
+  // Judged by the server's clock, which set [expiresAt]. A computer whose
+  // clock runs ahead would otherwise renew at every call. Its own clock only
+  // decides before the first answer of the API, whose date then corrects it.
+  bool _due(DateTime expiresAt) => !_now()
+      .add(_api.serverClockOffset ?? Duration.zero)
+      .isBefore(expiresAt.subtract(renewalMargin));
 
   String _requestId() => base64Url
       .encode(List<int>.generate(32, (_) => _random.nextInt(256)))

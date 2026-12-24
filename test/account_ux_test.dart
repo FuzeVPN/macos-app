@@ -4,8 +4,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/main.dart';
+
+import 'support/desktop_platforms.dart';
 
 const _firstProfile = UserProfile(
   userId: 'account-one',
@@ -37,12 +40,23 @@ class _Controller extends AppController {
     selectedLocation = locations.first;
   }
 
+  bool anotherAccountsVpn = false;
+  @override
+  bool get usesAnotherAccountsVpn => anotherAccountsVpn;
+
   int signOutCalls = 0;
+  int forgetCalls = 0;
   @override
   Future<void> initialize() async {}
   @override
   Future<void> signOut() async {
     signOutCalls++;
+  }
+
+  @override
+  Future<DeviceForgetResult> signOutAndForgetDevice() async {
+    forgetCalls++;
+    return DeviceForgetResult.forgotten;
   }
 }
 
@@ -165,6 +179,84 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     controller.dispose();
   });
+
+  testWidgets('signing out beside the VPN of another account of the Mac '
+      'announces no stop', (tester) async {
+    withHostPlatform(HostPlatform.macos);
+    _size(tester, const Size(1080, 640));
+    final controller = _Controller()
+      ..vpnStatus = VpnStatus.connected
+      ..anotherAccountsVpn = true;
+    await tester.pumpWidget(FuzeVpnApp(controller: controller));
+    await tester.pumpAndSettle();
+    await _openAccount(tester);
+    await _tap(tester, _signOut);
+    expect(find.text('Se déconnecter du compte ?'), findsNothing);
+    expect(controller.signOutCalls, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+    controller.dispose();
+  });
+
+  // The account button moves between the sidebar and the drawer at 1040 points:
+  // what the dialog asks for is done whichever of them is left.
+  for (final (from, to) in [
+    (const Size(1080, 640), const Size(800, 640)),
+    (const Size(800, 640), const Size(1080, 640)),
+  ]) {
+    Future<_Controller> resizeUnderAccountDialog(WidgetTester tester) async {
+      withHostPlatform(HostPlatform.macos);
+      _size(tester, from);
+      final controller = _Controller()..vpnStatus = VpnStatus.connected;
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(FuzeVpnApp(controller: controller));
+      await tester.pumpAndSettle();
+      await _openAccount(tester);
+      tester.view.physicalSize = to;
+      await tester.pumpAndSettle();
+      return controller;
+    }
+
+    testWidgets('signing out still works after a resize to ${to.width}', (
+      tester,
+    ) async {
+      final controller = await resizeUnderAccountDialog(tester);
+      await _tap(tester, _signOut);
+      expect(find.text('Se déconnecter du compte ?'), findsOneWidget);
+      await _tap(tester, _signOut);
+      expect(controller.signOutCalls, 1);
+      expect(quitCalls, 0);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('forgetting the device still works after a resize to '
+        '${to.width}', (tester) async {
+      final controller = await resizeUnderAccountDialog(tester);
+      await _tap(tester, find.text('Se déconnecter et oublier cet appareil'));
+      // The confirmation can lose its opener too.
+      tester.view.physicalSize = from;
+      await tester.pumpAndSettle();
+      await _tap(
+        tester,
+        find.byKey(const ValueKey('account-forget-device-confirm')),
+      );
+      expect(controller.forgetCalls, 1);
+      expect(
+        find.textContaining('Cet appareil a été retiré de votre compte'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('quitting still asks after a resize to ${to.width}', (
+      tester,
+    ) async {
+      await resizeUnderAccountDialog(tester);
+      await _tap(tester, find.text('Quitter FuzeVPN'));
+      expect(find.text('Quitter FuzeVPN ?'), findsOneWidget);
+      expect(quitCalls, 0);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   for (final atConfirmation in [false, true]) {
     testWidgets('a stale ${atConfirmation ? 'confirmation' : 'account action'} cannot sign out another account', (tester) async {

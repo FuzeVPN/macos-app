@@ -178,15 +178,19 @@ the test private keys `test/ssl/*.key` and
   SPDX headers of added files. It runs with Windows PowerShell 5.1 and
   PowerShell 7 and needs only `git`. The base is checked out through a
   private index, so the index of a clone passed with `-UpstreamGitDir` is not
-  modified, and no external `tar` is used.
+  modified, and no external `tar` is used. In the FuzeVPN for macOS
+  repository, Source checks run it on every change.
 - `tests/remote_cert_tls_test.cpp`: a native regression test for
-  CVE-2026-106017. It generates a CA, server and client certificates at run
+  CVE-2026-106017 and for `verify-x509-name`. It generates a CA, server and client certificates at run
   time, loads the FuzeVPN profile directives through `SSLConfigAPI::load()`,
   and checks a real OpenSSL handshake. A server certificate with `serverAuth`
   is accepted. One without EKU, with only `clientAuth`, or without key usage
   is refused. As a control, the no-EKU certificate is accepted when
-  `remote-cert-tls` is absent. The test fails on the previous base and passes
-  on this one.
+  `remote-cert-tls` is absent. A certificate of the same CA for another server
+  is refused by `verify-x509-name`, and accepted without it. The test fails on
+  the previous base and passes on this one. On a Mac, `tools/test-openvpn-core.sh`
+  builds and runs it after the native build, and so does the application job of
+  the CI.
 
 ## Updating the base
 
@@ -197,4 +201,5 @@ the test private keys `test/ssl/*.key` and
 3. Replace the vendored files with `git archive` of the patched branch, then
    delete the files ignored by `.gitignore`. Keep the FuzeVPN-owned paths.
 4. Update `upstream.json`, `FUZEVPN-PINNED-VERSION.txt` and this file.
-5. Run `verify.ps1`, the native build and tests, and the remote-cert test.
+5. Run `verify.ps1`, the native build and tests, and the remote-cert test
+   (`tools/test-openvpn-core.sh` on a Mac).

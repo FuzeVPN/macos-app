@@ -6,10 +6,10 @@
 // activation, canonical PEM material and the generated client profile. Port
 // of the Windows CoreConnectAttempt::PrepareProfile / BuildProfile and their
 // helpers (openvpn_core_module.cpp, openvpn_ip_validation.h,
-// openvpn_identity_selection.h). The only difference is the origin of the
-// private key: the application passes it with the request (secret
-// privateKeyPem); the extension never stores it. Included by the Core
-// translation unit only (OpenSSL headers).
+// openvpn_identity_selection.h). Two differences: the application passes the
+// private key with the request (secret privateKeyPem) and the extension never
+// stores it; the ciphers of the activation are enforced. Included by the Core
+// translation unit and by TunnelTests only (OpenSSL headers).
 
 #if FUZE_WITH_OPENVPN
 
@@ -300,6 +300,7 @@ inline bool KeyMatchesCertificate(const std::string &certificate, const std::str
 // Prepared material of one attempt. Destruction wipes every secret.
 struct PreparedProfile {
     ActivationNetworkContract contract;
+    std::vector<std::string> data_ciphers;
     std::string split_directives;
     std::string certificate;
     std::string ca_certificates;
@@ -352,6 +353,8 @@ inline const char *PrepareProfile(const ActivationInput &a, std::string *private
     for (const auto &cipher : a.ciphers) {
         if (!Cipher(cipher)) return "openvpn_profile_rejected";
     }
+    prepared->data_ciphers = ActivationDataCiphers(a.ciphers);
+    if (prepared->data_ciphers.empty()) return "openvpn_profile_rejected";
     for (const auto &dns : a.dns) {
         if (!IPv4(dns)) return "openvpn_profile_rejected";
     }
@@ -387,8 +390,8 @@ inline const char *PrepareProfile(const ActivationInput &a, std::string *private
     return nullptr;
 }
 
-// Windows BuildProfile, byte for byte. The remote material and the key are
-// wiped once they are inlined.
+// Windows BuildProfile, byte for byte but for the filters of the data channel
+// ciphers. The remote material and the key are wiped once they are inlined.
 inline void BuildProfile(const ActivationInput &a, PreparedProfile *prepared) {
     const auto &split = a.protection.split;
     const bool split_active = split.active();
@@ -412,6 +415,7 @@ inline void BuildProfile(const ActivationInput &a, PreparedProfile *prepared) {
     }
     profile += prepared->split_directives;
     for (const auto &dns : a.dns) profile += "dhcp-option DNS " + dns + "\n";
+    profile += DataCipherFilters(prepared->data_ciphers);
     profile += "data-ciphers ";
     for (size_t i = 0; i < a.ciphers.size(); ++i) {
         if (i) profile += ':';

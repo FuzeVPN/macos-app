@@ -7,6 +7,24 @@ import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/l10n/date_time_format.dart';
 import 'package:fuzevpn_macos/l10n/framework_editing_labels.dart';
 import 'package:fuzevpn_macos/l10n/framework_localizations.dart';
+import 'package:fuzevpn_macos/main.dart';
+
+import 'connection_ux_test.dart' show ConnectionUxController;
+import 'support/desktop_platforms.dart';
+
+Locale _locale(String tag) => switch (tag.split('-')) {
+  [final language, final script, final country] => Locale.fromSubtags(
+    languageCode: language,
+    scriptCode: script,
+    countryCode: country,
+  ),
+  [final language, final script] when script.length == 4 => Locale.fromSubtags(
+    languageCode: language,
+    scriptCode: script,
+  ),
+  [final language, final country] => Locale(language, country),
+  _ => Locale(tag),
+};
 
 void main() {
   setUpAll(initializeAppDateFormatting);
@@ -53,6 +71,45 @@ void main() {
       }
     },
   );
+
+  test('the system language is the first preferred one with a catalogue', () {
+    for (final (locales, language) in [
+      (const ['ca-ES', 'es-ES', 'en-ES'], AppLanguage.spanish),
+      (const ['eu', 'pt-PT', 'fr'], AppLanguage.brazilianPortuguese),
+      (const ['sr-Latn', 'zh-Hant-HK'], AppLanguage.traditionalChinese),
+      (const ['fr-CA', 'en-CA'], AppLanguage.french),
+      (const ['ca', 'gl'], AppLanguage.french),
+      (const <String>[], AppLanguage.french),
+    ]) {
+      expect(
+        AppLanguageLocale.fromLocales([
+          for (final tag in locales) _locale(tag),
+        ]),
+        language,
+        reason: '$locales',
+      );
+    }
+    expect(AppLanguageLocale.fromLocales(null), AppLanguage.french);
+  });
+
+  desktopPlatforms(() {
+    testWidgets('the window follows the preferred languages of the user', (
+      tester,
+    ) async {
+      tester.platformDispatcher.localesTestValue = [
+        for (final tag in const ['ca-ES', 'es-ES', 'en-ES']) _locale(tag),
+      ];
+      addTearDown(tester.platformDispatcher.clearLocalesTestValue);
+      final app = ConnectionUxController()..language = AppLanguage.system;
+      addTearDown(app.dispose);
+      await tester.pumpWidget(FuzeVpnApp(controller: app));
+      await tester.pumpAndSettle();
+      expect(
+        Localizations.localeOf(tester.element(find.byType(Scaffold).first)),
+        const Locale('es'),
+      );
+    });
+  });
 
   test('complex scripts retain joined spacing and Windows font fallback', () {
     for (final code in [

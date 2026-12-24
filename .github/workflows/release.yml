@@ -5,8 +5,16 @@ name: Signed macOS release
 # version tag, then attaches it and its SHA256SUMS to a draft GitHub release.
 # Publishing the draft stays a manual step (docs/releasing.md).
 #
-# Runs only when the repository variable MACOS_SIGNED_RELEASES is 'true' and
-# in the protected `release` environment, which holds these secrets:
+# Two jobs keep the signing key away from the build. `build` compiles the
+# application and its dependencies, whose build code is not ours, without any
+# secret. `sign` holds the key and runs only the scripts of this repository
+# and Apple's tools on the result: it never compiles, installs or downloads
+# anything else. When Apple takes longer than the job waits, "Re-run failed
+# jobs" signs and submits the same build again.
+#
+# Runs only when the repository variable MACOS_SIGNED_RELEASES is 'true'. The
+# `sign` job runs in the protected `release` environment, which holds these
+# secrets:
 #   MACOS_DEVELOPER_ID_APPLICATION_P12           base64 .p12 (certificate + key)
 #   MACOS_DEVELOPER_ID_APPLICATION_P12_PASSWORD
 #   MACOS_PROVISIONING_PROFILE_APP               base64 Developer ID profile
@@ -41,14 +49,13 @@ defaults:
     shell: bash
 
 jobs:
-  release:
-    name: Build, sign, notarize and staple
+  build:
+    name: Build the application
     if: vars.MACOS_SIGNED_RELEASES == 'true' && startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-15
-    timeout-minutes: 180
-    environment: release
-    permissions:
-      contents: write
+    timeout-minutes: 120
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,6 +63,7 @@ jobs:
           persist-credentials: false
 
       - name: Check the tag against pubspec.yaml
+        id: version
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version: \([0-9][0-9.]*\)+[0-9][0-9]*$/\1/p' pubspec.yaml)"
@@ -63,6 +71,7 @@ jobs:
             echo "The tag $GITHUB_REF_NAME does not match pubspec.yaml ($version)." >&2
             exit 1
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "FUZE_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Select pinned Xcode
@@ -77,19 +86,81 @@ jobs:
           test "$(git -C "$sdk" rev-parse HEAD)" = 'c197ca5199e9ee5661e865596c9c07294dfab51c'
           bash tools/bootstrap-macos.sh --exact-xcode
 
-      - name: Install the signing identity and profiles
+      - name: Build without a signing identity
+        run: bash tools/build-macos.sh --unsigned --exact-xcode --no-dmg
+
+      # The application and the notices that the package needs. An archive,
+      # because an artifact keeps neither symbolic links nor permissions.
+      - name: Pack the application for the signing job
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/unsigned"
+          mkdir -p "$input"
+          ditto "dist/macos/$FUZE_VERSION/FuzeVPN.app" "$input/FuzeVPN.app"
+          ditto build/notices/fuzeengine "$input/notices/fuzeengine"
+          ditto build/macos-native/notices "$input/notices/native"
+          COPYFILE_DISABLE=1 tar -c -z -f "$RUNNER_TEMP/unsigned.tar.gz" -C "$input" FuzeVPN.app notices
+
+      # An unsigned build, like the one Source checks keep: it holds no secret
+      # and cannot activate its network extension.
+      - name: Hand over to the signing job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-application
+          path: ${{ runner.temp }}/unsigned.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  sign:
+    name: Sign, notarize and staple
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 300
+    environment: release
+    permissions:
+      contents: write
+    env:
+      FUZE_VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select pinned Xcode
+        run: bash tools/check-xcode.sh --select --exact
+
+      - name: Take the application of the build job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-application
+          path: ${{ runner.temp }}/received
+
+      # Extracted in an empty directory: the archive comes from the job that
+      # ran the build code, and must not replace a script of this checkout.
+      - name: Unpack the application and its notices
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/unsigned"
+          mkdir -p "$input" "dist/macos/$FUZE_VERSION" build/notices build/macos-native
+          tar -x -z -f "$RUNNER_TEMP/received/unsigned.tar.gz" -C "$input"
+          ditto "$input/FuzeVPN.app" "dist/macos/$FUZE_VERSION/FuzeVPN.app"
+          ditto "$input/notices/fuzeengine" build/notices/fuzeengine
+          ditto "$input/notices/native" build/macos-native/notices
+
+      - name: Import the signing certificate
         env:
           P12: ${{ secrets.MACOS_DEVELOPER_ID_APPLICATION_P12 }}
           P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_APPLICATION_P12_PASSWORD }}
-          PROFILE_APP: ${{ secrets.MACOS_PROVISIONING_PROFILE_APP }}
-          PROFILE_TUNNEL: ${{ secrets.MACOS_PROVISIONING_PROFILE_TUNNEL }}
-          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          for name in P12 P12_PASSWORD PROFILE_APP PROFILE_TUNNEL TEAM_ID; do
-            if [ -z "${!name}" ]; then echo "The release secret for $name is missing." >&2; exit 1; fi
-          done
+          if [ -z "$P12" ] || [ -z "$P12_PASSWORD" ]; then
+            echo 'MACOS_DEVELOPER_ID_APPLICATION_P12 or its password is missing.' >&2
+            exit 1
+          fi
           keychain="$RUNNER_TEMP/fuzevpn-signing.keychain-db"
+          echo "FUZE_SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
           keychain_password="$(openssl rand -hex 24)"
           security create-keychain -p "$keychain_password" "$keychain"
           security set-keychain-settings -lut 21600 "$keychain"
@@ -100,38 +171,30 @@ jobs:
           rm -f "$RUNNER_TEMP/identity.p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
             -k "$keychain_password" "$keychain" > /dev/null
-          # Xcode looks up identities in the user search list.
+          # codesign builds the certificate chain from the search list.
           existing="$(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"$//')"
           # shellcheck disable=SC2086
           security list-keychains -d user -s "$keychain" $existing
-          install_profile() {
-            local file uuid
-            file="$RUNNER_TEMP/$1.provisionprofile"
-            printf '%s' "$2" | base64 --decode > "$file"
-            uuid="$(security cms -D -i "$file" | plutil -extract UUID raw -o - -)"
-            for directory in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" \
-                             "$HOME/Library/MobileDevice/Provisioning Profiles"; do
-              mkdir -p "$directory"
-              cp "$file" "$directory/$uuid.provisionprofile"
-            done
-            rm -f "$file"
-            printf '%s' "$uuid"
-          }
-          app_profile="$(install_profile app "$PROFILE_APP")"
-          tunnel_profile="$(install_profile tunnel "$PROFILE_TUNNEL")"
-          {
-            echo '// Generated by the release workflow; deleted when the job ends.'
-            echo 'FUZE_SIGNING = signed'
-            echo "DEVELOPMENT_TEAM = $TEAM_ID"
-            echo 'CODE_SIGN_IDENTITY = Developer ID Application'
-            echo "PROVISIONING_PROFILE_SPECIFIER = $app_profile"
-            echo "FUZE_TUNNEL_PROVISIONING_PROFILE = $tunnel_profile"
-            echo "OTHER_CODE_SIGN_FLAGS = --timestamp --keychain $keychain"
-          } > macos/Configs/Signing.local.xcconfig
-          echo "FUZE_SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
 
-      - name: Build and sign
-        run: bash tools/build-macos.sh --signed --exact-xcode
+      # The profile files carry the names of their secrets, which the messages
+      # of tools/sign-macos.sh then show.
+      - name: Sign with the provisioning profiles
+        env:
+          MACOS_PROVISIONING_PROFILE_APP: ${{ secrets.MACOS_PROVISIONING_PROFILE_APP }}
+          MACOS_PROVISIONING_PROFILE_TUNNEL: ${{ secrets.MACOS_PROVISIONING_PROFILE_TUNNEL }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for name in APPLE_TEAM_ID MACOS_PROVISIONING_PROFILE_APP MACOS_PROVISIONING_PROFILE_TUNNEL; do
+            if [ -z "${!name}" ]; then echo "The release secret $name is missing." >&2; exit 1; fi
+          done
+          for name in MACOS_PROVISIONING_PROFILE_APP MACOS_PROVISIONING_PROFILE_TUNNEL; do
+            printf '%s' "${!name}" | base64 --decode > "$RUNNER_TEMP/$name" \
+              || { echo "The release secret $name is not base64." >&2; exit 1; }
+          done
+          bash tools/sign-macos.sh "dist/macos/$FUZE_VERSION" --team "$APPLE_TEAM_ID" \
+            --app-profile "$RUNNER_TEMP/MACOS_PROVISIONING_PROFILE_APP" \
+            --tunnel-profile "$RUNNER_TEMP/MACOS_PROVISIONING_PROFILE_TUNNEL"
 
       - name: Notarize and staple
         env:
@@ -171,7 +234,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: notarization-${{ env.FUZE_VERSION }}
+          name: notarization-${{ env.FUZE_VERSION }}-${{ github.run_attempt }}
           path: build/notarization/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -193,7 +256,5 @@ jobs:
           if [ -n "${FUZE_SIGNING_KEYCHAIN:-}" ]; then
             security delete-keychain "$FUZE_SIGNING_KEYCHAIN" || true
           fi
-          rm -f macos/Configs/Signing.local.xcconfig "$RUNNER_TEMP/notary-key.p8" \
-            "$RUNNER_TEMP/identity.p12" "$RUNNER_TEMP"/*.provisionprofile
-          rm -f "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"*.provisionprofile \
-            "$HOME/Library/MobileDevice/Provisioning Profiles/"*.provisionprofile
+          rm -f "$RUNNER_TEMP/notary-key.p8" "$RUNNER_TEMP/identity.p12" \
+            "$RUNNER_TEMP"/MACOS_PROVISIONING_PROFILE_*

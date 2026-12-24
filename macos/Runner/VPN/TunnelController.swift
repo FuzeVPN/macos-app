@@ -12,13 +12,14 @@
 // behind it.
 //
 // Protection mapping (DESIGN §2.5, wireguard-channel §14.4):
-//   * kill switch: an on-demand Connect rule, enabled only once the session
-//     runs and disabled (and saved) before every explicit stop, with
+//   * kill switch: an on-demand Connect rule, enabled once the first session
+//     runs, left on by every later start and restart (OnDemandRule) and
+//     disabled (and saved) before every explicit stop, with
 //     includeAllNetworks when no split policy is active, else enforceRoutes
 //     and the extension's blocking standby (TunnelRoutingMode: excluded
 //     routes are ignored under includeAllNetworks);
-//   * without kill switch: enforceRoutes; a failed connect ends the session
-//     unless IPv4-only keeps a standby (G-8);
+//   * without kill switch: enforceRoutes; a failed connect ends the session,
+//     also with IPv4 only (G-8);
 //   * LAN option: fixed local-prefix exclusions applied by the extension,
 //     never excludeLocalNetworks (see SessionPlan).
 //
@@ -27,6 +28,11 @@
 // explicit Disconnect: it is latched from definitive signals only
 // (ExternalStop), reported as `stoppedOutsideApp` by
 // networkProtectionStatus, and on-demand goes off.
+//
+// A Disconnect needs this process until the session has ended. When the
+// application ended before that (a crash, a logout, a forced quit), the
+// release marker is already saved: the next launch finishes the Disconnect
+// instead of resuming the session.
 //
 // Threading: every member is used on the main queue, except
 // `isSessionRunning`, `stoppedOutsideApp`, `send` and `uninstall`, which may
@@ -99,6 +105,45 @@ final class ConnectAttempt {
     }
 }
 
+/// A step that only macOS ends (the system extension, which it may be
+/// replacing) and that a cancelled attempt leaves at once, so that a queued
+/// Disconnect starts. The step goes on without it. Main queue only.
+enum CancellableStep {
+    static func run(
+        _ attempt: ConnectAttempt,
+        _ step: (_ done: @escaping (TunnelError?) -> Void) -> Void,
+        completion: @escaping (TunnelError?) -> Void
+    ) {
+        var finished = false
+        let finish: (TunnelError?) -> Void = { error in
+            guard !finished else { return }
+            finished = true
+            completion(error)
+        }
+        attempt.onCancel { finish(TunnelError("connection_cancelled")) }
+        if !finished { step(finish) }
+    }
+}
+
+/// A step that is worth waiting for, but never longer than `limit`: `next`
+/// runs once, after the step or without it. Main queue only.
+enum BoundedStep {
+    static func run(
+        limit: TimeInterval,
+        _ step: (_ done: @escaping () -> Void) -> Void,
+        then next: @escaping () -> Void
+    ) {
+        var finished = false
+        let finish: () -> Void = {
+            guard !finished else { return }
+            finished = true
+            next()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: finish)
+        step(finish)
+    }
+}
+
 /// Manager-level settings derived from a request's protection options.
 struct SessionPlan {
     var owner: TunnelOwner
@@ -131,6 +176,7 @@ struct SessionPlan {
     /// splitTunnelMode, splitTunnelRoutes, splitTunnelDomains,
     /// splitTunnelLan}}. The protection map is decoded by the extension with
     /// the same reader as a request's arguments (DecodeProtectionOptions).
+    /// "user" is for the application alone (AutomaticResume).
     var providerConfiguration: [String: Any] {
         let settings = protection.settings
         var protectionMap: [String: Any] = [
@@ -151,7 +197,39 @@ struct SessionPlan {
             TunnelIPC.configurationOwnerKey: owner.rawValue,
             TunnelIPC.configurationProtectionKey: protectionMap,
             TunnelIPC.configurationVersionKey: TunnelIPC.version,
+            TunnelIPC.configurationUserKey: AutomaticResume.currentUser,
         ]
+    }
+
+    /// providerConfiguration as it is saved over `saved`: it keeps the epoch
+    /// (SavedEpoch).
+    func providerConfiguration(over saved: [String: Any]?) -> [String: Any] {
+        var result = providerConfiguration
+        result[TunnelIPC.configurationEpochKey] = SavedEpoch.of(saved)
+        return result
+    }
+}
+
+/// TunnelIPC.configurationEpochKey in providerConfiguration. A prepare or a
+/// connect keeps the one it finds, none included: the record of a connection
+/// made before the first epoch then stays valid.
+enum SavedEpoch {
+    static func of(_ saved: [String: Any]?) -> String? {
+        saved?[TunnelIPC.configurationEpochKey] as? String
+    }
+
+    static func renewed(_ saved: [String: Any]?) -> [String: Any] {
+        var result = saved ?? [:]
+        result[TunnelIPC.configurationEpochKey] = UUID().uuidString
+        return result
+    }
+
+    /// A release: with the marker (TunnelIPC.configurationReleasedKey), what
+    /// was started or recorded before it is not used any more.
+    static func released(_ saved: [String: Any]?) -> [String: Any] {
+        var result = renewed(saved)
+        result[TunnelIPC.configurationReleasedKey] = true
+        return result
     }
 }
 
@@ -193,6 +271,23 @@ enum ExternalStop {
         !endedRunning && TunnelError(systemError: error)?.code == RestorePolicy.stoppedOutsideApp
     }
 
+    /// Whether the release of a stop is still to be saved, once no session
+    /// runs. The rule must go off whoever saved it: macOS would start the
+    /// session again, or could drop traffic without it. With the rule already
+    /// off, the marker alone keeps a later start from System Settings, after
+    /// a restart of the Mac, from restoring the connection. It is not written
+    /// over another account's configuration, whose application may be
+    /// connecting with it.
+    static func owesRelease(onDemand: Bool, released: Bool, ofAnotherUser: Bool) -> Bool {
+        onDemand || !(released || ofAnotherUser)
+    }
+
+    /// A Disconnect that the application began (release marker saved) and
+    /// did not carry to its end: its session still runs, or blocks.
+    static func leavesDisconnectUnfinished(released: Bool, status: NEVPNStatus) -> Bool {
+        released && TunnelController.isRunning(status)
+    }
+
     enum Handling: Equatable {
         case latchNow
         /// When the operation ends, unless a session is up again.
@@ -212,6 +307,473 @@ enum ExternalStop {
         case .other?: return .latchAfterOperation
         }
     }
+}
+
+/// The sessions of the configuration, as its status notifications tell them.
+/// macOS may repeat a notification, or skip one: the status read is always
+/// the latest.
+struct ObservedSessions {
+    /// One read of the status.
+    struct Notice {
+        /// It ends a session that was up.
+        let endedRunning: Bool
+        fileprivate let serial: Int
+        fileprivate let trustsRefusal: Bool
+    }
+
+    /// What fetchLastDisconnectError gave for the end of a session that was
+    /// up, when no start was seen since.
+    private enum End {
+        /// No start nor session was seen yet: what came before the
+        /// application opened is not known.
+        case unseen
+        case none
+        case unread
+        case clean
+        case refusal
+    }
+
+    /// The configuration was read once: edges are observed from then on.
+    private(set) var isObserving = false
+    /// A session came up, and its end was not seen.
+    private(set) var isUp = false
+    private var end = End.unseen
+    private var serial = 0
+
+    @discardableResult
+    mutating func note(_ status: NEVPNStatus) -> Notice {
+        isObserving = true
+        let wasUp = isUp
+        switch status {
+        case .connected, .reasserting:
+            isUp = true
+            end = .none
+            serial += 1
+        case .connecting:
+            // The notification of the end may have read this later status.
+            isUp = false
+            end = .none
+            serial += 1
+        case .disconnected:
+            isUp = false
+            if wasUp {
+                end = .unread
+                serial += 1
+            }
+        case .invalid:
+            isUp = false
+        default:
+            break
+        }
+        return Notice(
+            endedRunning: status == .disconnected && wasUp, serial: serial, trustsRefusal: trustsRefusal)
+    }
+
+    /// Whether a refusal of the provider, read now, answers a start made
+    /// since the last session that was up. A refusal never brings a session
+    /// up: until one is read after its end was read without any, it may be
+    /// an earlier refusal returned again (a crash, an update of the
+    /// extension, a repeated notification).
+    var trustsRefusal: Bool { !isUp && end != .unread && end != .refusal }
+
+    /// The same for a refusal read because a start of this application
+    /// failed, maybe without ever showing: nothing but that failure says that
+    /// a start was answered, so one must have been seen, or a clean end.
+    var trustsRefusalOfFailedStart: Bool { trustsRefusal && end != .unseen }
+
+    /// The error read for `notice` arrived; `refused`: it is a refusal.
+    /// Whether that one counts, as `trustsRefusal`.
+    mutating func settle(_ notice: Notice, refused: Bool) -> Bool {
+        guard notice.serial == serial else { return notice.trustsRefusal }
+        if notice.endedRunning {
+            end = refused ? .refusal : .clean
+            return false
+        }
+        return trustsRefusal
+    }
+}
+
+/// A prepare or connect that the user did not ask for (`automaticResume`),
+/// against the VPN configuration, which every macOS account shares: only the
+/// user of an account starts again what was turned off without it, or
+/// replaces the session of another account.
+enum AutomaticResume {
+    /// This account, as TunnelIPC.configurationUserKey.
+    static let currentUser = String(getuid())
+
+    /// Whether the account saved with the configuration is another one.
+    /// Unknown (nil), it counts as this one.
+    static func isAnotherUser(_ saved: String?) -> Bool {
+        guard let saved = saved else { return false }
+        return saved != currentUser
+    }
+
+    enum Decision: Equatable {
+        case allowed
+        /// The VPN was turned off without this application.
+        case stopped
+        /// Another account's session runs, or blocks.
+        case usedByAnotherUser
+    }
+
+    /// `running`: a session exists. `resumes`: the application saw one up and
+    /// did not cause its end; otherwise nothing is resumed, and a connection
+    /// at launch is not held up by an earlier Disconnect, nor by an earlier
+    /// session of another account. The rest is the configuration read again:
+    /// saved, enabled, with the release marker. Disabled, another VPN
+    /// configuration was enabled, which enabling this one would disable.
+    static func decide(
+        running: Bool,
+        anotherUser: Bool,
+        resumes: Bool,
+        saved: Bool,
+        enabled: Bool,
+        released: Bool
+    ) -> Decision {
+        if running { return anotherUser ? .usedByAnotherUser : .allowed }
+        if saved && !enabled { return .stopped }
+        guard resumes else { return .allowed }
+        return !saved || released || anotherUser ? .stopped : .allowed
+    }
+}
+
+/// The kill switch's on-demand rule around the application's own starts and
+/// stops. While it is on, macOS starts the session again by itself and, with
+/// includeAllNetworks, is expected to drop traffic without one (not measured
+/// yet: porting-status.md, "Interval without an extension"). Turning it off
+/// for a start would open that block, and a failed start would leave it open:
+/// a rule that is on stays on, and only a Disconnect, a stop made outside the
+/// application or a plan without the kill switch turns it off.
+enum OnDemandRule {
+    /// Whether the rule stays on during a start of the application. `armed`:
+    /// it is on, in an enabled configuration that no Disconnect released.
+    /// Otherwise nothing blocks yet, and the rule goes on once the session
+    /// runs: a first connection that fails to start leaves no block behind.
+    static func staysOn(killSwitch: Bool, armed: Bool) -> Bool {
+        killSwitch && armed
+    }
+
+    enum AfterFailedStart: Equatable {
+        case startAgain
+        /// A stop made outside the application: an automatic resume never
+        /// undoes it.
+        case refuse
+        case fail(TunnelError)
+    }
+
+    /// Starts of one request, against on-demand starts that come first.
+    static let maximumStarts = 3
+
+    /// A start that failed. The provider refuses a start of the application
+    /// only when it resumes a session by itself (TunnelIPC.startResumeKey).
+    /// Otherwise a refusal answered a start without the application that
+    /// came first, or is an earlier one returned again. An automatic resume
+    /// takes it for a stop, which turns the rule off, only when it is
+    /// `trusted` (ObservedSessions.trustsRefusalOfFailedStart): in doubt, the
+    /// start failed and the rule stays on. A refusal code never reaches Dart.
+    static func afterFailedStart(
+        _ error: TunnelError, automaticResume: Bool, trusted: Bool, starts: Int
+    ) -> AfterFailedStart {
+        guard error.code == RestorePolicy.stoppedOutsideApp || error.code == RestorePolicy.startRequiresApp else {
+            return .fail(error)
+        }
+        let failed = TunnelError.stage("network_protection_failed", "session_start")
+        if automaticResume && error.code == RestorePolicy.stoppedOutsideApp {
+            return trusted ? .refuse : .fail(failed)
+        }
+        return starts < maximumStarts ? .startAgain : .fail(failed)
+    }
+
+    /// Whether a start that failed without the rule is given up for good
+    /// (TunnelController.retireFailedStart). `resumes`: it brought back a
+    /// session that nobody ended. `running`: its session is coming up.
+    static func retires(_ error: TunnelError, resumes: Bool, running: Bool) -> Bool {
+        !resumes && !(error.code == "connection_cancelled" && running)
+    }
+
+    enum AfterFailedEnable: Equatable {
+        /// The rule is on: only the reload that follows the save failed.
+        case ready
+        /// The rule is off: the session would not survive a crash or a
+        /// restart of the Mac, so it ends.
+        case stopSession
+        /// The rule may be on. A stop would then count as the user's
+        /// (StopKind) and on-demand's next start would be refused: the
+        /// session stays, blocked, and the failure is reported.
+        case keepSession
+    }
+
+    /// The save that turns the rule on, once a first session runs, failed.
+    /// `saved` is the rule read again from the preferences (nil: unreadable).
+    static func afterFailedEnable(saved: Bool?, running: Bool) -> AfterFailedEnable {
+        switch saved {
+        case .some(true): return running ? .ready : .keepSession
+        case .some(false): return .stopSession
+        case .none: return .keepSession
+        }
+    }
+
+    /// A kill-switch session is up without its rule: the application ended,
+    /// or the start was cancelled, before the rule was saved on. A restart of
+    /// the Mac or a crash of the extension would then end the block for good.
+    static func isMissing(
+        status: NEVPNStatus,
+        enabled: Bool,
+        onDemand: Bool,
+        killSwitch: Bool,
+        released: Bool
+    ) -> Bool {
+        guard status == .connected || status == .reasserting else { return false }
+        return killSwitch && enabled && !onDemand && !released
+    }
+
+    /// Whether to report all traffic as blocked although no session runs: the
+    /// rule is on with includeAllNetworks, under which macOS is expected to
+    /// drop it (see above), and a start of this application failed or no
+    /// session answered the rule (`unanswered`, UnansweredRule). Under
+    /// enforceRoutes only a running session blocks.
+    static func blocksWithoutSession(
+        startFailed: Bool, unanswered: Bool, armed: Bool, includeAllNetworks: Bool
+    ) -> Bool {
+        (startFailed || unanswered) && armed && includeAllNetworks
+    }
+
+    /// Whether to tell the window, which sees no session, that macOS may
+    /// start one by itself with the settings of the last connection: only a
+    /// Disconnect prevents it. Not for a rule whose starts are refused after
+    /// a stop, nor for that of another account of the Mac.
+    static func startsWithoutTheWindow(
+        armed: Bool, stopOwed: Bool, stoppedOutsideApp: Bool, ofAnotherUser: Bool
+    ) -> Bool {
+        armed && !stopOwed && !stoppedOutsideApp && !ofAnotherUser
+    }
+}
+
+/// An on-demand rule that brings no session up: the extension is not allowed
+/// yet, after FuzeVPN was put in the Trash and installed again for example,
+/// or fails each time. Nothing else says so when the application starts
+/// nothing itself. Main queue only.
+struct UnansweredRule {
+    /// Longer than a start on demand takes, and than the time the window
+    /// leaves it (AppController._onDemandGrace, about 12 s).
+    static let settling: TimeInterval = 15
+
+    private var since: TimeInterval?
+
+    /// `waiting`: the rule is on and its session is not up; its attempts,
+    /// which connect and end at once, change nothing. `now` is the system
+    /// uptime: a Mac asleep does not wait. Returns whether it lasts.
+    mutating func note(waiting: Bool, now: TimeInterval) -> Bool {
+        guard waiting else {
+            since = nil
+            return false
+        }
+        let start = since ?? now
+        since = start
+        return now - start >= UnansweredRule.settling
+    }
+}
+
+/// The wait for a session that this application starts. Its status may still
+/// read "disconnected" right after the start call. macOS may also end the
+/// session at once and bring it back by itself in the same second (seen with
+/// includeAllNetworks, on macOS 14.0): the first end is only a failure once
+/// it lasts. A second one is, at once: on-demand would try without end.
+struct SessionStartWait {
+    enum Step: Equatable {
+        case pending
+        case up
+        case failed
+    }
+
+    /// How long a session stays down before its start has failed.
+    static let settling: TimeInterval = 2
+
+    /// When it was first seen down, unless it left that state since.
+    private var downSince: TimeInterval? = 0
+    private var ends = 0
+
+    /// `elapsed`: since the start call.
+    mutating func step(status: NEVPNStatus, elapsed: TimeInterval) -> Step {
+        switch status {
+        case .connected, .reasserting:
+            return .up
+        case .disconnected, .invalid:
+            if downSince == nil { ends += 1 }
+            let since = downSince ?? elapsed
+            downSince = since
+            return ends > 1 || elapsed - since >= SessionStartWait.settling ? .failed : .pending
+        default:
+            downSince = nil
+            return .pending
+        }
+    }
+}
+
+/// The end of a session that this application stops. With the on-demand rule
+/// on, macOS may start the next session before the end is seen: the statuses
+/// that follow the stop then belong to that one.
+struct SessionStop {
+    private let restartsOnDemand: Bool
+    private let wasUp: Bool
+    private let connectedAt: Date?
+    private var ending = false
+
+    /// The session as it is when the stop is asked.
+    init(status: NEVPNStatus, connectedAt: Date?, restartsOnDemand: Bool) {
+        self.restartsOnDemand = restartsOnDemand
+        self.connectedAt = connectedAt
+        wasUp = status == .connected || status == .reasserting
+    }
+
+    mutating func hasEnded(status: NEVPNStatus, connectedAt: Date?) -> Bool {
+        switch status {
+        case .invalid, .disconnected:
+            return true
+        case .disconnecting:
+            ending = true
+            return false
+        case .connecting:
+            return restartsOnDemand && (wasUp || ending)
+        case .connected, .reasserting:
+            return restartsOnDemand && (ending || (wasUp && connectedAt != self.connectedAt))
+        @unknown default:
+            return false
+        }
+    }
+}
+
+/// One save of the VPN configuration, apart from NetworkExtension.
+enum ConfigurationSave {
+    enum Outcome {
+        case saved
+        /// Saved, but not read again: what the preferences hold is not known
+        /// for sure.
+        case reloadFailed(Error)
+        /// Nothing was saved.
+        case refused(Error)
+    }
+
+    typealias Step = (_ done: @escaping (Error?) -> Void) -> Void
+
+    /// Applies the change, saves and reloads. A configuration that another
+    /// process changed meanwhile (`isStale`) is reloaded and saved once more.
+    /// `apply` returns what undoes it: after a refusal, memory holds the
+    /// saved settings again even when the reload fails too, so that the next
+    /// attempt sees what is still to be changed.
+    static func run(
+        apply: @escaping () -> (() -> Void),
+        save: @escaping Step,
+        reload: @escaping Step,
+        isStale: @escaping (Error) -> Bool,
+        retried: Bool = false,
+        completion: @escaping (Outcome) -> Void
+    ) {
+        let undo = apply()
+        save { error in
+            guard let error = error else {
+                reload { reloadError in
+                    if let reloadError = reloadError {
+                        completion(.reloadFailed(reloadError))
+                    } else {
+                        completion(.saved)
+                    }
+                }
+                return
+            }
+            undo()
+            reload { _ in
+                if !retried && isStale(error) {
+                    ConfigurationSave.run(
+                        apply: apply, save: save, reload: reload, isStale: isStale,
+                        retried: true, completion: completion
+                    )
+                } else {
+                    completion(.refused(error))
+                }
+            }
+        }
+    }
+}
+
+/// The steps of an explicit Disconnect.
+enum ExplicitDisconnect {
+    typealias Step = (_ done: @escaping (TunnelError?) -> Void) -> Void
+
+    /// Whether there is a release to save. Not for a configuration that macOS
+    /// never saved, for example because the user refused it: saving it would
+    /// ask for the permission again, for a Disconnect.
+    static func owesRelease(saved: Bool, onDemand: Bool, released: Bool) -> Bool {
+        saved && (onDemand || !released)
+    }
+
+    enum AfterSessionCameUp: Equatable {
+        /// The session ends, and the release is saved again.
+        case finish
+        /// Another account of the Mac may have connected since: its session
+        /// stays, and the release is given up.
+        case giveUp
+        case nothing
+    }
+
+    /// A session is up although the user disconnected, and asked for none
+    /// since, while the release could not be saved (`owed`; `released`: it
+    /// was meanwhile). The extension refuses such a start once it was told of
+    /// the Disconnect, but one made without a session told it nothing:
+    /// on-demand or System Settings then starts the last connection again.
+    /// `ofAnotherUser`: another account connected last. Its VPN may be the
+    /// very one that the user disconnected (`isTheOneDisconnected`): nothing
+    /// in the configuration tells whether that account connected again, but
+    /// it takes a user switch, except for a desktop opened through Screen
+    /// Sharing, whose new connection can end here.
+    static func afterSessionCameUp(
+        running: Bool, owed: Bool, released: Bool, ofAnotherUser: Bool, isTheOneDisconnected: Bool
+    ) -> AfterSessionCameUp {
+        guard running else { return .nothing }
+        // The other account's connection would have removed the marker.
+        if released { return .finish }
+        guard owed else { return .nothing }
+        return ofAnotherUser && !isTheOneDisconnected ? .giveUp : .finish
+    }
+
+    /// `save` turns the on-demand rule off with the release marker, first, so
+    /// that macOS does not start the session again. The stop does not depend
+    /// on it: when macOS refuses to save, the session is told to release and
+    /// stopped all the same (the extension then refuses on-demand's starts),
+    /// and the save is tried again. A rule that is still on is reported,
+    /// since macOS may keep blocking; a marker alone is not.
+    static func run(
+        ruleIsOn: Bool,
+        save: @escaping Step,
+        stop: @escaping Step,
+        completion: @escaping (TunnelError?) -> Void
+    ) {
+        save { refused in
+            stop { notStopped in
+                guard refused != nil else {
+                    completion(notStopped)
+                    return
+                }
+                save { stillRefused in
+                    completion(notStopped ?? (ruleIsOn ? stillRefused : nil))
+                }
+            }
+        }
+    }
+}
+
+/// A wait counted in the time the Mac is awake, like the polls that drive it:
+/// neither sleep nor a change of the clock uses it up.
+struct AwakeTimer {
+    private let now: () -> TimeInterval
+    private let startedAt: TimeInterval
+
+    init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.now = now
+        startedAt = now()
+    }
+
+    var elapsed: TimeInterval { now() - startedAt }
 }
 
 /// What runs on the application's operation queue, for the stops made
@@ -260,6 +822,8 @@ final class TunnelController {
         static let sessionStop: TimeInterval = 20
         /// Session end after a failed connect (G-8).
         static let failedConnectStop: TimeInterval = 5
+        /// Copy of the extension's trace before a stop.
+        static let trace: TimeInterval = 1
     }
 
     static let maximumQueuedOperations = 64
@@ -267,6 +831,9 @@ final class TunnelController {
     /// Status notifications of an application stop may arrive this long
     /// after its wait settled.
     static let appStopGrace: TimeInterval = 1
+    /// A session seen without its on-demand rule is given this long to get
+    /// it from whoever started it (another macOS account's application).
+    static let ruleCheckDelay: TimeInterval = 5
 
     typealias QueuedOperation = (_ done: @escaping () -> Void) -> Void
 
@@ -281,6 +848,14 @@ final class TunnelController {
         case failed
         case timedOut
         case cancelled
+    }
+
+    /// The end of startOnce.
+    private enum StartOutcome {
+        case up
+        /// `trusted`: should the error be a refusal of the provider, it
+        /// counts (ObservedSessions.trustsRefusalOfFailedStart).
+        case failed(TunnelError, trusted: Bool)
     }
 
     private let log = Logger(subsystem: "com.fuzevpn.mac", category: "tunnel")
@@ -298,15 +873,37 @@ final class TunnelController {
     private var observers: [NSObjectProtocol] = []
     /// Stops this application asked for, until their notifications passed.
     private var appStops = 0
-    /// Status at the last status notification (nil until the configuration
-    /// is first read).
-    private var notifiedStatus: NEVPNStatus?
-    /// The session reached .connected since it last ended.
-    private var notifiedUp = false
-    /// The last .disconnected notification ended a session that was up, and
-    /// no start was seen since (admitNewSession).
-    private var lastEndEndedRunning = false
+    private var sessions = ObservedSessions()
+    /// A session came up that neither this application nor its user ended
+    /// since, as far as it knows: an automatic request resumes it, and the
+    /// provider is told so (startSession).
+    private var resumesSession = false
     private var onDemandDisablePending = false
+    /// A session came up, or was up at the first read: once no operation
+    /// runs, its on-demand rule is checked (OnDemandRule.isMissing).
+    private var ruleCheckPending = false
+    /// The last start of this application failed while the rule was on, and
+    /// no session came up since (OnDemandRule.blocksWithoutSession).
+    private var startFailedUnderRule = false
+    /// How long the rule has been on without a session (ruleIsUnanswered).
+    private var unansweredRule = UnansweredRule()
+    /// The user asked to disconnect, the release is not saved yet, and the
+    /// user asked for no session since.
+    private var releaseOwed = false
+    /// When the user disconnected the VPN of another account of the Mac
+    /// (system uptime), nil when it was one of this account
+    /// (ExplicitDisconnect.afterSessionCameUp).
+    private var disconnectedAnotherUserAt: TimeInterval?
+    /// The running operation ends a session that came up after a Disconnect
+    /// (finishOwedDisconnect). The window is not told of that session: it
+    /// would take it for a connection made elsewhere.
+    private var isFinishingDisconnect = false
+    /// A first session starts under the kill switch, and its on-demand rule
+    /// is not saved on yet (whenRuleIsArmed).
+    private(set) var isArmingRule = false
+    /// The first save of the configuration has no answer yet: macOS asks the
+    /// user to allow it, for as long as it takes.
+    private var configurationRequestOpen = false
     /// What the running operation is (ExternalStop.handling).
     private var operationKind = TunnelOperationKind.other
     /// A stop made outside the application seen during the running
@@ -345,15 +942,23 @@ final class TunnelController {
     // MARK: Public API
 
     /// Called by the channel registrations at launch: asks for the system
-    /// extension activation and loads the configuration so that status
-    /// reads answer at once.
+    /// extension activation, unless the user uninstalled the extension, and
+    /// loads the configuration so that status reads answer at once.
     func start() {
         onMain {
             guard !self.started else { return }
             self.started = true
-            SystemExtensionActivator.shared.activate { error in
-                if let error = error {
-                    self.log.error("extension activation: \(error.code, privacy: .public)")
+            if SystemExtensionActivator.shared.isRemoved {
+                // Neither the launch nor an automatic resume asks macOS for
+                // it again: only a connection of the user does. It releases
+                // the configuration that a failed removal left, not one that
+                // another account saved since (loadManager).
+                self.latchStoppedOutsideApp("extension_uninstalled")
+            } else {
+                SystemExtensionActivator.shared.activate { error in
+                    if let error = error {
+                        self.log.error("extension activation: \(error.code, privacy: .public)")
+                    }
                 }
             }
             self.loadManager(create: false) { _ in }
@@ -368,7 +973,8 @@ final class TunnelController {
     }
 
     /// A stop made outside the application ended the last session (System
-    /// Settings, the VPN menu, scutil, Remove Configuration). Any thread.
+    /// Settings, the VPN menu, scutil, Remove Configuration), or the user
+    /// uninstalled the extension. Any thread.
     var stoppedOutsideApp: Bool {
         statusLock.lock()
         defer { statusLock.unlock() }
@@ -402,16 +1008,19 @@ final class TunnelController {
     }
 
     /// Disables on-demand, stops the session, removes the configuration and
-    /// asks for the system extension deactivation.
-    func uninstall(completion: @escaping (TunnelError?) -> Void) {
+    /// asks for the system extension deactivation. Nothing but a connection
+    /// of the user installs them again. `extension_uninstall_failed`: the
+    /// configuration is gone and the extension stays; after any other error,
+    /// the configuration may stay as well.
+    func uninstall(completion: @escaping (Result<ExtensionRemoval, TunnelError>) -> Void) {
         onMain {
             let accepted = self.enqueue { done in
-                self.performUninstall { error in
-                    completion(error)
+                self.performUninstall { result in
+                    completion(result)
                     done()
                 }
             }
-            if !accepted { completion(TunnelError("broker_busy")) }
+            if !accepted { completion(.failure(TunnelError("broker_busy"))) }
         }
     }
 
@@ -447,6 +1056,7 @@ final class TunnelController {
                 finished = true
                 self.operationRunning = false
                 self.latchDeferredExternalStop()
+                self.checkOnDemandRule()
                 self.runNextOperation()
             }
         }
@@ -498,55 +1108,85 @@ final class TunnelController {
     /// Makes sure a session runs with the manager settings of `plan`.
     /// Completes with true when the session was started now with `prepare`
     /// as its first request (the prepare has then been executed), false when
-    /// it was already running (nothing was sent). An automatic resume may be
-    /// refused before a new session starts (admitNewSession).
+    /// it was already running, or when on-demand may have started it first
+    /// (the caller sends the prepare, which can be repeated). An automatic
+    /// resume may be refused before a new session starts (admitNewSession).
+    /// A start that fails without a reason of the provider asks macOS for the
+    /// extension again: when the user turned it off or removed it, that is
+    /// the error to report.
     func ensureSession(
         plan: SessionPlan,
         prepare: TunnelRequest,
         attempt: ConnectAttempt,
         completion: @escaping (Result<Bool, TunnelError>) -> Void
     ) {
-        SystemExtensionActivator.shared.activate { error in
+        CancellableStep.run(attempt, SystemExtensionActivator.shared.activate) { error in
             if let error = error {
                 completion(.failure(error))
                 return
             }
-            guard !attempt.isCancelled else {
-                completion(.failure(TunnelError("connection_cancelled")))
-                return
+            self.ensureActivatedSession(plan: plan, prepare: prepare, attempt: attempt) { result in
+                guard case .failure(let failure) = result,
+                      TunnelController.isUnexplainedStartFailure(failure) else {
+                    completion(result)
+                    return
+                }
+                CancellableStep.run(attempt, SystemExtensionActivator.shared.activateAgain) { extensionError in
+                    completion(.failure(extensionError ?? failure))
+                }
             }
-            self.loadManager(create: true) { result in
-                switch result {
-                case .failure(let error):
-                    completion(.failure(error))
-                case .success(let loaded):
-                    guard let manager = loaded else {
-                        completion(.failure(TunnelError.stage("network_protection_failed", "vpn_configuration")))
-                        return
-                    }
-                    self.settle(manager, attempt: attempt) { outcome in
-                        switch outcome {
-                        case .cancelled:
-                            completion(.failure(TunnelError("connection_cancelled")))
-                        case .timedOut, .failed:
-                            completion(.failure(TunnelError.stage("network_protection_failed", "session_start")))
-                        case .satisfied:
-                            if TunnelController.isRunning(manager.connection.status) {
-                                self.updateRunningSession(
+        }
+    }
+
+    /// ensureSession, once the system extension is activated.
+    private func ensureActivatedSession(
+        plan: SessionPlan,
+        prepare: TunnelRequest,
+        attempt: ConnectAttempt,
+        completion: @escaping (Result<Bool, TunnelError>) -> Void
+    ) {
+        loadManager(create: true) { result in
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let loaded):
+                guard let manager = loaded else {
+                    completion(.failure(TunnelError.stage("network_protection_failed", "vpn_configuration")))
+                    return
+                }
+                self.settle(manager, attempt: attempt) { outcome in
+                    switch outcome {
+                    case .cancelled:
+                        completion(.failure(TunnelError("connection_cancelled")))
+                    case .timedOut, .failed:
+                        completion(.failure(TunnelError.stage("network_protection_failed", "session_start")))
+                    case .satisfied:
+                        if TunnelController.isRunning(manager.connection.status) {
+                            if self.isAutomaticResume, let refusal = self.refusalOfResume(manager) {
+                                completion(.failure(refusal))
+                                return
+                            }
+                            guard self.operationKind == .userRequest || !self.disconnectUnfinished else {
+                                self.log.info("automatic resume refused: the session was disconnected")
+                                self.finishDisconnect {
+                                    completion(.failure(TunnelError("connection_cancelled")))
+                                }
+                                return
+                            }
+                            self.updateRunningSession(
+                                manager, plan: plan, prepare: prepare,
+                                attempt: attempt, completion: completion
+                            )
+                        } else {
+                            self.admitNewSession(manager) { refusal in
+                                if let refusal = refusal {
+                                    completion(.failure(refusal))
+                                    return
+                                }
+                                self.startNewSession(
                                     manager, plan: plan, prepare: prepare,
                                     attempt: attempt, completion: completion
                                 )
-                            } else {
-                                self.admitNewSession(manager) { refusal in
-                                    if let refusal = refusal {
-                                        completion(.failure(refusal))
-                                        return
-                                    }
-                                    self.startNewSession(
-                                        manager, plan: plan, prepare: prepare,
-                                        attempt: attempt, completion: completion
-                                    )
-                                }
                             }
                         }
                     }
@@ -559,12 +1199,18 @@ final class TunnelController {
     /// operation, once the refusal reads under way have answered. One of
     /// the user clears the stop made outside the application. An automatic
     /// resume (`automaticResume`) never undoes that stop: it is refused with
-    /// `connection_cancelled` while the stop is latched, and checked again
-    /// before it would start a new session (admitNewSession).
+    /// `connection_cancelled` while the stop is latched, while a Disconnect
+    /// still owes its release, or once the user uninstalled the extension,
+    /// and checked again before it would start a new session
+    /// (admitNewSession). Nor does it replace the session of another macOS
+    /// account: `runtime_owned_by_another_user` (AutomaticResume).
     func admitRequest(automaticResume: Bool, completion: @escaping (TunnelError?) -> Void) {
         guard automaticResume else {
             operationKind = .userRequest
             clearStoppedOutsideApp()
+            releaseOwed = false
+            // An earlier stop does not hold up the retries of this request.
+            if vpnStatus != .connected && vpnStatus != .reasserting { resumesSession = false }
             completion(nil)
             return
         }
@@ -573,12 +1219,39 @@ final class TunnelController {
         // again before a new session starts.
         outsideChangeSeen = TunnelController.isRunning(vpnStatus) || refusalChecks > 0
         afterRefusalChecks {
-            guard !self.stoppedOutsideApp else {
-                self.log.info("automatic resume refused: stopped outside the application")
+            guard !self.stoppedOutsideApp, !self.releaseOwed, !SystemExtensionActivator.shared.isRemoved else {
+                self.log.info("automatic resume refused: stopped outside the application, disconnected or uninstalled")
                 completion(TunnelError("connection_cancelled"))
                 return
             }
             completion(nil)
+        }
+    }
+
+    /// The running operation is a prepare or connect that the user did not
+    /// ask for.
+    private var isAutomaticResume: Bool { operationRunning && operationKind == .automaticResume }
+
+    /// Why an automatic resume may not use the configuration just read
+    /// again, nil when it may (AutomaticResume.decide).
+    private func refusalOfResume(_ manager: NETunnelProviderManager) -> TunnelError? {
+        let decision = AutomaticResume.decide(
+            running: TunnelController.isRunning(manager.connection.status),
+            anotherUser: TunnelController.isOfAnotherUser(manager),
+            resumes: resumesSession,
+            saved: managerSaved,
+            enabled: manager.isEnabled,
+            released: TunnelController.isMarkedReleased(manager)
+        )
+        switch decision {
+        case .allowed:
+            return nil
+        case .stopped:
+            log.info("automatic resume refused: turned off without this application")
+            return TunnelError("connection_cancelled")
+        case .usedByAnotherUser:
+            log.info("automatic resume refused: session of another account")
+            return TunnelError("runtime_owned_by_another_user")
         }
     }
 
@@ -587,41 +1260,45 @@ final class TunnelController {
     /// while it waited: when it saw a start or a stop made outside it (an
     /// on-demand attempt that the provider may have refused), the last
     /// disconnect error is read first, and trusted as observeExternalStop
-    /// trusts it (ExternalStop.refusesResume). Without that, an old error
-    /// never holds up a resume. Nor does it enable a configuration disabled
-    /// outside the application (another VPN configuration was enabled),
-    /// which would disable that one: only the user's request does.
+    /// trusts it (ObservedSessions). Without that, an old error never holds
+    /// up a resume. The provider has the last word (startSession): macOS does
+    /// not always tell the application of a stop.
     private func admitNewSession(
         _ manager: NETunnelProviderManager,
         completion: @escaping (TunnelError?) -> Void
     ) {
-        guard operationRunning && operationKind == .automaticResume else {
+        guard isAutomaticResume else {
             completion(nil)
             return
         }
-        let refuse: () -> Void = {
-            self.log.info("automatic resume refused: stopped outside the application")
-            completion(TunnelError("connection_cancelled"))
-        }
-        guard !stoppedOutsideApp, !(managerSaved && !manager.isEnabled) else {
-            refuse()
-            return
-        }
-        guard outsideChangeSeen || refusalChecks > 0, manager.connection.status == .disconnected else {
-            completion(nil)
-            return
-        }
-        // A session that was up ended since the last start seen: its end
-        // is not handled yet (notifiedUp), or it is the last one handled.
-        let endedRunning = notifiedUp || lastEndEndedRunning
-        manager.connection.fetchLastDisconnectError { error in
-            DispatchQueue.main.async {
-                let refused = ExternalStop.refusesResume(error: error, endedRunning: endedRunning)
-                if refused { self.noteExternalStop(RestorePolicy.stoppedOutsideApp) }
-                if refused || self.stoppedOutsideApp {
-                    refuse()
-                } else {
-                    completion(nil)
+        // The status is polled, too: its notification may still be to come.
+        if sessions.isUp && !TunnelController.isRunning(vpnStatus) { observeExternalStop() }
+        afterRefusalChecks {
+            guard !self.stoppedOutsideApp else {
+                self.log.info("automatic resume refused: stopped outside the application")
+                completion(TunnelError("connection_cancelled"))
+                return
+            }
+            if let refusal = self.refusalOfResume(manager) {
+                completion(refusal)
+                return
+            }
+            guard self.outsideChangeSeen || self.refusalChecks > 0,
+                  manager.connection.status == .disconnected else {
+                completion(nil)
+                return
+            }
+            manager.connection.fetchLastDisconnectError { error in
+                DispatchQueue.main.async {
+                    let refused = ExternalStop.refusesResume(
+                        error: error, endedRunning: !self.sessions.trustsRefusal)
+                    if refused { self.noteExternalStop(RestorePolicy.stoppedOutsideApp) }
+                    if refused || self.stoppedOutsideApp {
+                        self.log.info("automatic resume refused: stopped outside the application")
+                        completion(TunnelError("connection_cancelled"))
+                    } else {
+                        completion(nil)
+                    }
                 }
             }
         }
@@ -630,11 +1307,11 @@ final class TunnelController {
     /// Runs `body` once the refusal reads of observeExternalStop under way
     /// have answered, or after Timeout.status.
     private func afterRefusalChecks(_ body: @escaping () -> Void) {
-        let startedAt = Date()
+        let timer = AwakeTimer()
         var finished = false
         poll {
             if finished { return true }
-            guard self.refusalChecks > 0, Date().timeIntervalSince(startedAt) < Timeout.status else {
+            guard self.refusalChecks > 0, timer.elapsed < Timeout.status else {
                 finished = true
                 body()
                 return true
@@ -731,18 +1408,22 @@ final class TunnelController {
     }
 
     /// reconnect: only into a session that already runs (never starts one).
-    /// Answers false when there is none.
+    /// Answers false when there is none. Dart reconnects only by itself, so
+    /// the session of another macOS account is refused like any automatic
+    /// resume; the configuration is read again, since that account may have
+    /// connected without a notification here.
     func reconnect(
         family: TunnelFamily,
         arguments: JSONValue,
         secret: JSONValue?,
-        ipv4Only: Bool?,
         requiresConnectedStatus: Bool,
         attempt: ConnectAttempt,
         completion: @escaping (Result<JSONValue, TunnelError>) -> Void
     ) {
-        withManager { manager in
-            guard let manager = manager else {
+        loadManager(create: false) { result in
+            var current = self.manager
+            if case .success(let loaded) = result { current = loaded }
+            guard let manager = current else {
                 completion(.success(.bool(false)))
                 return
             }
@@ -752,8 +1433,12 @@ final class TunnelController {
                 completion(.success(.bool(false)))
                 return
             }
-            let saved = self.savedProtection ?? TunnelProtectionSettings.failClosed
-            let retains = saved.killSwitch || (ipv4Only ?? saved.ipv4Only)
+            guard !TunnelController.isOfAnotherUser(manager) else {
+                self.log.info("reconnect refused: session of another account")
+                completion(.failure(TunnelError("runtime_owned_by_another_user")))
+                return
+            }
+            let retains = (self.savedProtection ?? TunnelProtectionSettings.failClosed).killSwitch
             guard !attempt.isCancelled else {
                 completion(.failure(TunnelError("connection_cancelled")))
                 return
@@ -778,12 +1463,13 @@ final class TunnelController {
         }
     }
 
-    /// G-8: a failed connect without kill switch nor IPv4-only ends the
-    /// session, because macOS has no non-blocking "prepared" protection to
-    /// keep. Not applied to transport failures (the provider may still be
-    /// handling the request), to `tunnel_active` on a session this request
-    /// did not start (another engine owns it), or while on-demand would
-    /// restart the session.
+    /// G-8: a failed connect without the kill switch ends the session, because
+    /// macOS has no non-blocking "prepared" protection to keep: it would show
+    /// a connected VPN over clear traffic, also with IPv4 only, which would
+    /// block IPv6 alone. Not applied to transport failures (the provider may
+    /// still be handling the request), to `tunnel_active` on a session this
+    /// request did not start (another engine owns it), or while on-demand
+    /// would restart the session.
     func endFailedConnect(
         _ error: TunnelError,
         retainsProtection: Bool,
@@ -798,9 +1484,21 @@ final class TunnelController {
             return
         }
         log.info("ending the session after a failed connect: \(error.code, privacy: .public)")
-        stopSession(manager, timeout: Timeout.failedConnectStop) { _ in
-            completion(.failure(error))
+        keepTrace {
+            self.stopSession(manager, timeout: Timeout.failedConnectStop) { _ in
+                completion(.failure(error))
+            }
         }
+    }
+
+    /// Copies the trace of the extension, which no longer answers once its
+    /// session has ended: a diagnostic opened after a failure then shows it.
+    private func keepTrace(_ next: @escaping () -> Void) {
+        BoundedStep.run(
+            limit: Timeout.trace,
+            { done in NativeTrace.refreshMirror(timeout: Timeout.trace, completion: done) },
+            then: next
+        )
     }
 
     // MARK: Explicit stop
@@ -808,80 +1506,240 @@ final class TunnelController {
     /// Explicit disconnect of `family`: disables on-demand and saves the
     /// release marker (first, so that the stop is not followed by an
     /// automatic restart), sends `<family>.disconnect`, stops the session
-    /// and waits for it to end. A session owned by the other family is left
-    /// untouched.
+    /// and waits for it to end. The stop is owed even when macOS refuses to
+    /// read or save the configuration (ExplicitDisconnect). A session owned
+    /// by the other family is left untouched.
     func disconnect(
         family: TunnelFamily,
         stopTimeoutCode: String,
         completion: @escaping (TunnelError?) -> Void
     ) {
         loadManager(create: false) { result in
+            let current: NETunnelProviderManager?
             switch result {
+            case .success(let manager):
+                current = manager
             case .failure(let error):
-                completion(error)
-            case .success(nil):
+                // The configuration last read still stops the session.
+                guard let manager = self.manager else {
+                    completion(error)
+                    return
+                }
+                current = manager
+            }
+            guard let loaded = current else {
                 completion(nil)
-            case .success(let loaded?):
-                self.currentOwner(loaded) { owner in
-                    if let owner = owner, !family.releases(owner) {
-                        completion(nil)
-                        return
-                    }
-                    let release: () -> Void = {
+                return
+            }
+            self.currentOwner(loaded) { owner in
+                if let owner = owner, !family.releases(owner) {
+                    completion(nil)
+                    return
+                }
+                self.releaseOwed = true
+                self.disconnectedAnotherUserAt =
+                    TunnelController.isOfAnotherUser(loaded) ? ProcessInfo.processInfo.systemUptime : nil
+                var saves = 0
+                ExplicitDisconnect.run(
+                    ruleIsOn: loaded.isOnDemandEnabled,
+                    save: { done in
+                        saves += 1
+                        if saves == 1 {
+                            self.saveRelease(loaded, completion: done)
+                        } else {
+                            // As the preferences are after the stop.
+                            self.loadManager(create: false) { result in
+                                switch result {
+                                case .success(let manager?): self.saveRelease(manager, completion: done)
+                                case .success(nil): done(nil)
+                                case .failure: self.saveRelease(loaded, completion: done)
+                                }
+                            }
+                        }
+                    },
+                    stop: { done in
                         guard TunnelController.isRunning(loaded.connection.status) else {
-                            completion(nil)
+                            done(nil)
                             return
                         }
                         self.send(
                             method: family.method("disconnect"), args: nil, secret: nil,
                             timeout: Timeout.control
                         ) { reply in
+                            let stop: () -> Void = {
+                                self.stopSession(loaded, timeout: Timeout.sessionStop) { stopped in
+                                    done(stopped ? nil : TunnelError(stopTimeoutCode))
+                                }
+                            }
                             if case .failure(let error) = reply {
+                                // An extension that does not answer has no
+                                // trace to give either.
                                 self.log.error("disconnect message: \(error.code, privacy: .public)")
+                                stop()
+                            } else {
+                                self.keepTrace(stop)
                             }
-                            self.stopSession(loaded, timeout: Timeout.sessionStop) { stopped in
-                                completion(stopped ? nil : TunnelError(stopTimeoutCode))
-                            }
                         }
-                    }
-                    guard loaded.isOnDemandEnabled else {
-                        // On-demand is already off. The marker is still
-                        // saved, so that the provider releases even when no
-                        // session runs or the disconnect message fails; its
-                        // failure does not hold up the stop.
-                        if TunnelController.isMarkedReleased(loaded) {
-                            release()
-                            return
-                        }
-                        self.saveConfiguration(
-                            loaded, stage: "on_demand_disable",
-                            configure: { TunnelController.markReleased($0) }
-                        ) { error in
-                            if let error = error {
-                                self.log.error("release marker: \(error.code, privacy: .public)")
-                            }
-                            release()
-                        }
-                        return
-                    }
-                    // Saved with the release marker: the provider refuses a
-                    // start without the application until the next prepare
-                    // or connect saves the configuration again.
-                    self.saveConfiguration(
-                        loaded, stage: "on_demand_disable",
-                        configure: {
-                            $0.isOnDemandEnabled = false
-                            TunnelController.markReleased($0)
-                        }
-                    ) { error in
-                        if let error = error {
-                            completion(error)
-                        } else {
-                            release()
-                        }
-                    }
+                    },
+                    completion: completion
+                )
+            }
+        }
+    }
+
+    /// Saves the release of an explicit Disconnect, made here or outside the
+    /// application: on-demand off, with the marker that makes the provider
+    /// refuse a start without the application until the next prepare or
+    /// connect saves the configuration again. The marker is saved even when
+    /// on-demand was already off, so that the provider releases when no
+    /// session runs or the disconnect message fails. Nothing is saved twice,
+    /// nor for a configuration that was never saved.
+    private func saveRelease(_ manager: NETunnelProviderManager, completion: @escaping (TunnelError?) -> Void) {
+        guard ExplicitDisconnect.owesRelease(
+            saved: managerSaved, onDemand: manager.isOnDemandEnabled,
+            released: TunnelController.isMarkedReleased(manager)
+        ) else {
+            releaseOwed = false
+            completion(nil)
+            return
+        }
+        saveConfiguration(
+            manager, stage: "on_demand_disable",
+            configure: {
+                $0.isOnDemandEnabled = false
+                TunnelController.markReleased($0)
+            }
+        ) { error in
+            if let error = error {
+                self.log.error("release not saved: \(error.code, privacy: .public)")
+            } else {
+                self.releaseOwed = false
+            }
+            completion(error)
+        }
+    }
+
+    /// An identity was removed while no session ran, or the one that runs
+    /// did not answer: the provider may keep a restore record that connects
+    /// with it. A new epoch is saved, after which the provider uses no
+    /// earlier record, also that of another protocol, which only the next
+    /// connection replaces. After a release there is nothing left to renew,
+    /// and the configuration of another macOS account holds an identity of
+    /// that one. Best effort, within an operation.
+    func forgetRestoreRecord(completion: @escaping () -> Void) {
+        loadManager(create: false) { result in
+            guard case .success(let loaded?) = result, self.managerSaved,
+                  !TunnelController.isMarkedReleased(loaded), !TunnelController.isOfAnotherUser(loaded) else {
+                completion()
+                return
+            }
+            self.saveConfiguration(
+                loaded, stage: "vpn_configuration",
+                configure: {
+                    guard let configuration = $0.protocolConfiguration as? NETunnelProviderProtocol else { return }
+                    configuration.providerConfiguration = SavedEpoch.renewed(configuration.providerConfiguration)
+                    $0.protocolConfiguration = configuration
+                }
+            ) { error in
+                self.log.info("restore record given up: \(error?.code ?? "saved", privacy: .public)")
+                completion()
+            }
+        }
+    }
+
+    /// The configuration read last carries the release marker while its
+    /// session still runs.
+    private var disconnectUnfinished: Bool {
+        guard let manager = manager else { return false }
+        return ExternalStop.leavesDisconnectUnfinished(
+            released: TunnelController.isMarkedReleased(manager), status: manager.connection.status)
+    }
+
+    /// At launch: a Disconnect that an earlier process of the application
+    /// did not finish is finished first, before any request of Dart. The
+    /// user's own connection, when it came first, has removed the marker.
+    private func finishInterruptedDisconnect() {
+        guard disconnectUnfinished else { return }
+        let accepted = enqueue { done in
+            guard self.disconnectUnfinished else {
+                done()
+                return
+            }
+            self.finishDisconnect(completion: done)
+        }
+        if !accepted { log.error("interrupted disconnect not finished: too many operations") }
+    }
+
+    /// ExplicitDisconnect.afterSessionCameUp for the configuration read last.
+    private var afterSessionCameUp: ExplicitDisconnect.AfterSessionCameUp {
+        ExplicitDisconnect.afterSessionCameUp(
+            running: TunnelController.isRunning(vpnStatus),
+            owed: releaseOwed,
+            released: disconnectUnfinished,
+            ofAnotherUser: manager.map { TunnelController.isOfAnotherUser($0) } ?? false,
+            isTheOneDisconnected: disconnectedAnotherUserAt.map {
+                AppLifecycle.shared.hasStayedActive(since: $0)
+            } ?? false
+        )
+    }
+
+    /// A session came up although the user disconnected, before the release
+    /// was saved or while it was: that Disconnect is finished, unless the
+    /// session is another account's (ExplicitDisconnect.afterSessionCameUp).
+    private func finishOwedDisconnect() {
+        let accepted = enqueue { done in
+            self.isFinishingDisconnect = true
+            let end: () -> Void = {
+                self.isFinishingDisconnect = false
+                done()
+            }
+            // Read again: another account may have saved its connection.
+            self.loadManager(create: false) { result in
+                if case .failure = result, !self.releaseOwed {
+                    // The marker read last may be older than that connection.
+                    end()
+                    return
+                }
+                switch self.afterSessionCameUp {
+                case .finish:
+                    self.finishDisconnect(completion: end)
+                case .giveUp:
+                    self.releaseOwed = false
+                    end()
+                case .nothing:
+                    end()
                 }
             }
+        }
+        if !accepted { log.error("session after a disconnect not ended: too many operations") }
+    }
+
+    /// Ends a session left running by an earlier Disconnect, or started
+    /// again after it, whichever family owns it, then reports it like a stop
+    /// made outside the application: the window shows it disconnected and
+    /// does not reconnect by itself. Not while macOS still refuses to save
+    /// the release: the window says so since that Disconnect, and such a stop
+    /// would take the message away. In an operation.
+    private func finishDisconnect(completion: @escaping () -> Void) {
+        log.info("finishing an interrupted disconnect")
+        let owed = releaseOwed
+        let finish: (TunnelError?) -> Void = { error in
+            if let error = error {
+                self.log.error("interrupted disconnect: \(error.code, privacy: .public)")
+            }
+            if !TunnelController.isRunning(self.vpnStatus), !(owed && self.releaseOwed) {
+                self.latchStoppedOutsideApp("interrupted_disconnect")
+            }
+            completion()
+        }
+        let family = TunnelFamily.of(savedOwner ?? TunnelOwner.none)
+        disconnect(family: family, stopTimeoutCode: "tunnel_failure") { error in
+            guard error == nil, TunnelController.isRunning(self.vpnStatus) else {
+                finish(error)
+                return
+            }
+            let other: TunnelFamily = family == .wireguard ? .openvpn : .wireguard
+            self.disconnect(family: other, stopTimeoutCode: "tunnel_failure", completion: finish)
         }
     }
 
@@ -917,8 +1775,70 @@ final class TunnelController {
 
     var isOnDemandEnabled: Bool { manager?.isOnDemandEnabled ?? false }
 
+    /// macOS starts the session again should it end.
+    var hasArmedRule: Bool { manager.map { TunnelController.isRuleArmed($0) } ?? false }
+
     private var savedProviderConfiguration: [String: Any]? {
-        (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        manager.flatMap { TunnelController.providerConfiguration($0) }
+    }
+
+    private static func providerConfiguration(_ manager: NETunnelProviderManager) -> [String: Any]? {
+        (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+    }
+
+    /// The epoch that the requests to the provider carry.
+    private static func epoch(_ manager: NETunnelProviderManager) -> String? {
+        SavedEpoch.of(providerConfiguration(manager))
+    }
+
+    /// The on-demand rule is on, and macOS and the provider act on it: the
+    /// configuration is enabled and no Disconnect released it.
+    private static func isRuleArmed(_ manager: NETunnelProviderManager) -> Bool {
+        manager.isOnDemandEnabled && manager.isEnabled && !isMarkedReleased(manager)
+    }
+
+    /// OnDemandRule.isMissing for `manager`, unless the session was asked to
+    /// end or belongs to another account's desktop, which looks after it.
+    private func isRuleMissing(_ manager: NETunnelProviderManager) -> Bool {
+        guard !releaseOwed, !AppLifecycle.shared.isUserSessionInactive else { return false }
+        let protection = TunnelController.providerConfiguration(manager)?[TunnelIPC.configurationProtectionKey]
+            as? [String: Any]
+        return OnDemandRule.isMissing(
+            status: manager.connection.status,
+            enabled: manager.isEnabled,
+            onDemand: manager.isOnDemandEnabled,
+            killSwitch: protection?["killSwitch"] as? Bool ?? false,
+            released: TunnelController.isMarkedReleased(manager)
+        )
+    }
+
+    /// OnDemandRule.blocksWithoutSession for the saved rule.
+    private var blocksWithoutSession: Bool {
+        // Asked first: every read counts the time.
+        let unanswered = ruleIsUnanswered()
+        guard let manager = manager, !releaseOwed, !stoppedOutsideApp else { return false }
+        return OnDemandRule.blocksWithoutSession(
+            startFailed: startFailedUnderRule,
+            unanswered: unanswered,
+            armed: TunnelController.isRuleArmed(manager),
+            includeAllNetworks: savedIncludeAllNetworks
+        )
+    }
+
+    /// UnansweredRule for the saved rule, at every status change and every
+    /// read of the window.
+    @discardableResult
+    private func ruleIsUnanswered() -> Bool {
+        let status = vpnStatus
+        return unansweredRule.note(
+            waiting: hasArmedRule && status != .connected && status != .reasserting,
+            now: ProcessInfo.processInfo.systemUptime
+        )
+    }
+
+    /// The macOS account that last prepared or connected is not this one.
+    private static func isOfAnotherUser(_ manager: NETunnelProviderManager) -> Bool {
+        AutomaticResume.isAnotherUser(providerConfiguration(manager)?[TunnelIPC.configurationUserKey] as? String)
     }
 
     /// Owner saved with the configuration (last prepare or connect).
@@ -955,6 +1875,15 @@ final class TunnelController {
     /// DNS (RoutePlanner).
     var savedKillSwitch: Bool {
         savedIncludeAllNetworks || (savedProtection?.killSwitch ?? false)
+    }
+
+    /// Whether a session that answers blocks traffic while it is not
+    /// tunnelled. Its own options say so rather than the saved ones: the
+    /// session may have been started by another process. A session that has
+    /// taken no request yet has none.
+    static func holdsKillSwitch(_ session: TunnelSessionStatus, saved: Bool, includeAllNetworks: Bool) -> Bool {
+        guard session.owner != .none else { return saved }
+        return includeAllNetworks || session.killSwitch
     }
 
     /// session.status of the running provider.
@@ -1002,7 +1931,17 @@ final class TunnelController {
     /// confirm. `stoppedOutsideApp` (macOS only) is true while no session
     /// runs after a stop made outside the application, and while the
     /// system's own restart attempt of such a session is being refused;
-    /// false whenever a session runs.
+    /// false whenever a session runs. Traffic that macOS is expected to block
+    /// without a session, after a failed start or because none answers the
+    /// on-demand rule, is reported like a standby, so that the window says so
+    /// and offers Disconnect. `onDemandArmed` (macOS only): nothing runs nor
+    /// is reported as blocked, but the rule may start this account's session
+    /// at any moment.
+    /// `configurationRequestOpen` (macOS only): the operation under way waits
+    /// for the user to answer macOS, which asks to add the configuration.
+    /// `ownedByAnotherUser`: the session that runs, or
+    /// that this rule asks for, was connected from another macOS account,
+    /// with the settings of that one.
     func networkProtectionStatus(family: TunnelFamily, completion: @escaping ([String: JSONValue]) -> Void) {
         let inactive: [String: JSONValue] = [
             "active": .bool(false),
@@ -1011,10 +1950,33 @@ final class TunnelController {
             "ownedByAnotherUser": .bool(false),
             "runtimeAbsent": .bool(false),
             "stoppedOutsideApp": .bool(false),
+            "onDemandArmed": .bool(false),
+            "configurationRequestOpen": .bool(false),
+            "splitTunnelRangesUnrouted": .bool(false),
         ]
         let stopped: () -> [String: JSONValue] = {
             var reply = inactive
             reply["stoppedOutsideApp"] = .bool(self.stoppedOutsideApp)
+            reply["configurationRequestOpen"] = .bool(self.configurationRequestOpen)
+            // Asked for both families: every read counts the time.
+            let blocks = self.blocksWithoutSession
+            guard let manager = self.manager, family.reports(self.savedOwner ?? TunnelOwner.none) else {
+                return reply
+            }
+            let ofAnotherUser = TunnelController.isOfAnotherUser(manager)
+            if blocks {
+                reply["active"] = .bool(true)
+                reply["killSwitch"] = .bool(true)
+                reply["phase"] = .string("prepared")
+                reply["ownedByAnotherUser"] = .bool(ofAnotherUser)
+            } else {
+                reply["onDemandArmed"] = .bool(OnDemandRule.startsWithoutTheWindow(
+                    armed: TunnelController.isRuleArmed(manager),
+                    stopOwed: self.releaseOwed,
+                    stoppedOutsideApp: self.stoppedOutsideApp,
+                    ofAnotherUser: ofAnotherUser
+                ))
+            }
             return reply
         }
         withManager { manager in
@@ -1022,28 +1984,40 @@ final class TunnelController {
                 completion(stopped())
                 return
             }
-            if manager.connection.status == .connecting && !self.operationRunning && self.stoppedOutsideApp {
-                // On-demand trying again: the provider refuses it.
+            if self.isFinishingDisconnect {
+                // Its end is a moment away.
+                completion(stopped())
+                return
+            }
+            if manager.connection.status == .connecting && !self.operationRunning &&
+                (self.stoppedOutsideApp || self.releaseOwed || TunnelController.isMarkedReleased(manager)) {
+                // On-demand trying again, or macOS making a start again that
+                // was given up: the provider refuses it.
                 completion(stopped())
                 return
             }
             self.sessionStatus { result in
                 let status = manager.connection.status
-                guard TunnelController.isRunning(status) else {
+                guard TunnelController.isRunning(status), !self.isFinishingDisconnect else {
                     completion(stopped())
                     return
                 }
                 var reply = inactive
                 reply["active"] = .bool(true)
                 reply["killSwitch"] = .bool(self.savedKillSwitch)
+                reply["ownedByAnotherUser"] = .bool(
+                    self.manager.map { TunnelController.isOfAnotherUser($0) } ?? false)
                 switch result {
                 case .success(let session):
+                    reply["killSwitch"] = .bool(TunnelController.holdsKillSwitch(
+                        session, saved: self.savedKillSwitch, includeAllNetworks: self.savedIncludeAllNetworks))
                     guard family.reports(session.owner) else {
                         completion(inactive)
                         return
                     }
                     let tunnel = status == .connected && session.phase == .tunnel
                     reply["phase"] = .string(tunnel ? "tunnel" : "prepared")
+                    reply["splitTunnelRangesUnrouted"] = .bool(tunnel && session.splitTunnelRangesUnrouted == true)
                 case .failure:
                     guard family.reports(self.savedOwner ?? TunnelOwner.none) else {
                         completion(inactive)
@@ -1128,20 +2102,20 @@ final class TunnelController {
         }
     }
 
-    /// Diagnostic state for the diagnostics channel (no addresses, no keys).
-    func diagnosticSnapshot() -> [String: JSONValue] {
+    /// `network_extension` of the local diagnostic: why no connection may be
+    /// possible, known without a session nor an attempt. Closed words and
+    /// flags only (lib/core/diagnostics_support.dart). Main queue.
+    func diagnosticReport() -> [String: Any] {
         dispatchPrecondition(condition: .onQueue(.main))
-        var result: [String: JSONValue] = [
-            "configured": .bool(manager != nil && managerSaved),
-            "status": .string(TunnelController.statusName(vpnStatus)),
-            "onDemand": .bool(isOnDemandEnabled),
-            "includeAllNetworks": .bool(savedIncludeAllNetworks),
-            "queuedOperations": .int(Int64(operations.count)),
-            "operationRunning": .bool(operationRunning),
-            "stoppedOutsideApp": .bool(stoppedOutsideApp),
-            "systemExtension": .object(SystemExtensionActivator.shared.diagnosticState),
+        let activator = SystemExtensionActivator.shared
+        var result: [String: Any] = [
+            "state": activator.state.rawValue,
+            "removed": activator.isRemoved,
+            "configured": manager != nil && managerSaved,
+            "on_demand": hasArmedRule,
+            "stopped_outside_app": stoppedOutsideApp,
         ]
-        if let owner = savedOwner { result["owner"] = .string(owner.rawValue) }
+        if let error = activator.lastError { result["last_error"] = error.code }
         return result
     }
 
@@ -1152,18 +2126,6 @@ final class TunnelController {
         }
     }
 
-    static func statusName(_ status: NEVPNStatus) -> String {
-        switch status {
-        case .invalid: return "invalid"
-        case .disconnected: return "disconnected"
-        case .connecting: return "connecting"
-        case .connected: return "connected"
-        case .reasserting: return "reasserting"
-        case .disconnecting: return "disconnecting"
-        @unknown default: return "unknown"
-        }
-    }
-
     // MARK: Notifications
 
     private func statusDidChange() {
@@ -1171,8 +2133,11 @@ final class TunnelController {
             loadManager(create: false) { _ in }
             return
         }
-        refreshStatus()
+        storeStatus()
+        // Before the waits that this status ends: they look at its outcome.
         observeExternalStop()
+        runPollers()
+        checkOnDemandRule()
     }
 
     /// A session that ends, or a start that the provider refuses, without a
@@ -1180,9 +2145,7 @@ final class TunnelController {
     /// notification reads the last disconnect error: a refused start can go
     /// from connecting to disconnected before its first notification is
     /// handled, so no edge is required for the provider's refusal, but one
-    /// read when a session that was up ends is not trusted (ExternalStop).
-    /// For the same reason, a .connecting read ends a session that was up:
-    /// the notification of its end may have read a later status.
+    /// that may be an earlier refusal is not trusted (ObservedSessions).
     /// A clean stop needs a session that was up and is decided like the
     /// other stops by the running operation (noteExternalStop), unless the
     /// system extension may have been replaced meanwhile (an update also
@@ -1193,38 +2156,45 @@ final class TunnelController {
     /// loadManager.
     private func observeExternalStop() {
         let status = vpnStatus
-        let endedRunning = notifiedUp
-        notifiedStatus = status
-        switch status {
-        case .connected, .reasserting:
-            notifiedUp = true
-        case .connecting:
-            notifiedUp = false
-            lastEndEndedRunning = false
-        case .disconnected:
-            notifiedUp = false
-            lastEndEndedRunning = endedRunning
-        case .invalid:
-            notifiedUp = false
-        default:
-            break
-        }
-        if operationRunning && operationKind == .automaticResume { outsideChangeSeen = true }
-        if !TunnelController.isRunning(status) { disableOnDemandAfterExternalStop() }
-        guard status == .disconnected, let manager = manager, mayObserveExternalStop else { return }
-        // A disabled configuration is not restarted on demand.
-        let restarts = manager.isOnDemandEnabled && manager.isEnabled
+        let wasUp = sessions.isUp
+        let notice = sessions.note(status)
         // Once activated, the extension is not replaced again; an operation
         // that began before that may have replaced it.
         let extensionKept = SystemExtensionActivator.shared.state == .activated &&
             (!operationRunning || extensionActivatedBeforeOperation)
+        if status == .connected || status == .reasserting {
+            startFailedUnderRule = false
+            if appStops == 0 { resumesSession = true }
+            if !wasUp {
+                ruleCheckPending = true
+                // The release may have been saved while the session was
+                // already coming up.
+                if afterSessionCameUp != .nothing {
+                    finishOwedDisconnect()
+                } else if !operationRunning {
+                    // Another account may have connected, with its own
+                    // settings.
+                    configurationDidChange()
+                }
+            }
+        } else if notice.endedRunning && !extensionKept {
+            // macOS may give the stop of an update the user's reason.
+            resumesSession = false
+        }
+        if isAutomaticResume { outsideChangeSeen = true }
+        if !TunnelController.isRunning(status) { disableOnDemandAfterExternalStop() }
+        guard status == .disconnected, let manager = manager, mayObserveExternalStop else { return }
+        // A disabled configuration is not restarted on demand.
+        let restarts = manager.isOnDemandEnabled && manager.isEnabled
         refusalChecks += 1
         manager.connection.fetchLastDisconnectError { error in
             DispatchQueue.main.async {
                 self.refusalChecks -= 1
-                guard ExternalStop.latches(error: error, endedRunning: endedRunning, restartsOnDemand: restarts) else {
-                    return
-                }
+                let refused = TunnelError(systemError: error)?.code == RestorePolicy.stoppedOutsideApp
+                let trusted = self.sessions.settle(notice, refused: refused)
+                guard ExternalStop.latches(
+                    error: error, endedRunning: refused ? !trusted : notice.endedRunning, restartsOnDemand: restarts
+                ) else { return }
                 if error == nil {
                     guard extensionKept, !TunnelController.isRunning(self.vpnStatus),
                           SystemExtensionActivator.shared.state == .activated else { return }
@@ -1248,7 +2218,9 @@ final class TunnelController {
     /// clean stop), as the running operation decides
     /// (ExternalStop.handling).
     private func noteExternalStop(_ cause: String) {
-        guard mayObserveExternalStop else { return }
+        // Refused starts after a Disconnect whose release is not saved yet
+        // are that Disconnect's.
+        guard mayObserveExternalStop, !releaseOwed else { return }
         switch ExternalStop.handling(during: operationRunning ? operationKind : nil) {
         case .latchNow: latchStoppedOutsideApp(cause)
         case .latchAfterOperation: deferredExternalStop = cause
@@ -1283,33 +2255,67 @@ final class TunnelController {
         statusLock.unlock()
     }
 
-    /// While latched and no session runs, on-demand is saved off; tried
-    /// again on every status change until it holds.
+    /// While latched, or while a Disconnect still owes its release, and no
+    /// session runs, the release is saved as after a Disconnect: on-demand
+    /// off, and without includeAllNetworks, under which macOS may keep
+    /// dropping traffic after the extension refused a start. Tried again on
+    /// every status change until it holds.
     private func disableOnDemandAfterExternalStop() {
-        guard stoppedOutsideApp, !onDemandDisablePending, manager?.isOnDemandEnabled == true,
-              !TunnelController.isRunning(vpnStatus) else { return }
+        guard !onDemandDisablePending, let manager = manager, owesRelease(manager) else { return }
         onDemandDisablePending = true
         let accepted = enqueue { done in
             self.loadManager(create: false) { result in
-                guard self.stoppedOutsideApp, case .success(let loaded?) = result, loaded.isOnDemandEnabled,
-                      !TunnelController.isRunning(loaded.connection.status) else {
+                guard case .success(let loaded?) = result, self.owesRelease(loaded) else {
                     self.onDemandDisablePending = false
                     done()
                     return
                 }
-                self.saveConfiguration(
-                    loaded, stage: "on_demand_disable",
-                    configure: { $0.isOnDemandEnabled = false }
-                ) { error in
-                    if let error = error {
-                        self.log.error("on-demand off after an outside stop: \(error.code, privacy: .public)")
-                    }
+                self.saveRelease(loaded) { _ in
                     self.onDemandDisablePending = false
                     done()
                 }
             }
         }
         if !accepted { onDemandDisablePending = false }
+    }
+
+    private func owesRelease(_ manager: NETunnelProviderManager) -> Bool {
+        guard stoppedOutsideApp || releaseOwed, managerSaved,
+              !TunnelController.isRunning(manager.connection.status) else { return false }
+        return ExternalStop.owesRelease(
+            onDemand: manager.isOnDemandEnabled,
+            released: TunnelController.isMarkedReleased(manager),
+            // The user's own Disconnect is saved whoever connected.
+            ofAnotherUser: !releaseOwed && TunnelController.isOfAnotherUser(manager)
+        )
+    }
+
+    /// Turns the on-demand rule on again for a kill-switch session left
+    /// without it (OnDemandRule.isMissing): at launch, and when a session
+    /// comes up. A rule turned off in System Settings while the session runs
+    /// is left alone until the next of these.
+    private func checkOnDemandRule() {
+        guard ruleCheckPending, !operationRunning, operations.isEmpty, !reloadAfterOperation else { return }
+        ruleCheckPending = false
+        guard let manager = manager, isRuleMissing(manager) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + TunnelController.ruleCheckDelay) {
+            guard let manager = self.manager, self.isRuleMissing(manager) else { return }
+            _ = self.enqueue { done in
+                self.loadManager(create: false) { result in
+                    guard case .success(let loaded?) = result, self.isRuleMissing(loaded) else {
+                        done()
+                        return
+                    }
+                    self.saveConfiguration(
+                        loaded, stage: "on_demand_enable",
+                        configure: { $0.isOnDemandEnabled = true }
+                    ) { error in
+                        self.log.info("on-demand rule put back: \(error?.code ?? "saved", privacy: .public)")
+                        done()
+                    }
+                }
+            }
+        }
     }
 
     private func configurationDidChange() {
@@ -1322,13 +2328,18 @@ final class TunnelController {
     }
 
     private func refreshStatus() {
+        storeStatus()
+        runPollers()
+    }
+
+    private func storeStatus() {
         let status = vpnStatus
         statusLock.lock()
         lockedStatus = status
         // A session came up: whatever stopped the last one is over.
         if status == .connected { stoppedOutsideAppLatched = false }
         statusLock.unlock()
-        runPollers()
+        ruleIsUnanswered()
     }
 
     // MARK: Manager
@@ -1409,13 +2420,21 @@ final class TunnelController {
                 }
                 self.managerLoaded = true
                 self.refreshStatus()
-                if self.notifiedStatus == nil {
-                    // Edges are observed from the first read on.
-                    self.notifiedStatus = self.vpnStatus
-                    self.notifiedUp = self.vpnStatus == .connected || self.vpnStatus == .reasserting
+                if !self.sessions.isObserving {
+                    // Nothing but the removal remembered at launch can be
+                    // latched yet. A configuration of another account was
+                    // saved after it: its block is not this removal's.
+                    if let selected = selected, TunnelController.isOfAnotherUser(selected) {
+                        self.clearStoppedOutsideApp()
+                    }
+                    self.sessions.note(self.vpnStatus)
+                    self.resumesSession = self.sessions.isUp
+                    self.ruleCheckPending = self.sessions.isUp
+                    self.finishInterruptedDisconnect()
                 }
                 if let cause = externalStop { self.noteExternalStop(cause) }
                 completion(.success(self.manager))
+                self.checkOnDemandRule()
             }
         }
     }
@@ -1424,7 +2443,7 @@ final class TunnelController {
         let configuration = (manager.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         configuration.providerBundleIdentifier = TunnelController.providerBundleIdentifier
         configuration.serverAddress = TunnelController.configurationDescription
-        configuration.providerConfiguration = plan.providerConfiguration
+        configuration.providerConfiguration = plan.providerConfiguration(over: configuration.providerConfiguration)
         configuration.includeAllNetworks = plan.includeAllNetworks
         configuration.excludeLocalNetworks = plan.excludeLocalNetworks
         configuration.enforceRoutes = plan.enforceRoutes
@@ -1462,50 +2481,69 @@ final class TunnelController {
               !sessionSettingsDiffer(manager, plan: plan),
               manager.isEnabled, manager.isOnDemandEnabled == onDemand,
               let saved = configuration.providerConfiguration else { return false }
-        return NSDictionary(dictionary: saved).isEqual(to: plan.providerConfiguration)
+        return NSDictionary(dictionary: saved).isEqual(to: plan.providerConfiguration(over: saved))
     }
 
     /// Applies `configure`, saves and reloads (NE requires the reload before
-    /// a start). A stale configuration is reloaded and saved once more.
+    /// a start), as ConfigurationSave.
     private func saveConfiguration(
         _ manager: NETunnelProviderManager,
         stage: String,
         configure: @escaping (NETunnelProviderManager) -> Void,
-        retried: Bool = false,
         completion: @escaping (TunnelError?) -> Void
     ) {
         let isNew = !managerSaved
-        configure(manager)
-        manager.saveToPreferences { error in
-            DispatchQueue.main.async {
-                if let error = error as NSError? {
-                    if !retried && error.domain == TunnelController.vpnErrorDomain &&
-                        error.code == TunnelController.configurationStale {
-                        manager.loadFromPreferences { _ in
-                            DispatchQueue.main.async {
-                                self.saveConfiguration(
-                                    manager, stage: stage, configure: configure,
-                                    retried: true, completion: completion
-                                )
-                            }
-                        }
-                        return
+        ConfigurationSave.run(
+            apply: {
+                let onDemand = manager.isOnDemandEnabled
+                let enabled = manager.isEnabled
+                // A copy: `configure` changes the object in place.
+                let settings = manager.protocolConfiguration?.copy() as? NEVPNProtocol
+                configure(manager)
+                return {
+                    manager.protocolConfiguration = settings
+                    manager.isEnabled = enabled
+                    manager.isOnDemandEnabled = onDemand
+                }
+            },
+            save: { done in
+                self.configurationRequestOpen = isNew
+                manager.saveToPreferences { error in
+                    DispatchQueue.main.async {
+                        self.configurationRequestOpen = false
+                        if error == nil { self.managerSaved = true }
+                        done(error)
                     }
-                    self.log.error("configuration save failed: \(error.code, privacy: .public)")
-                    completion(TunnelController.configurationError(error, stage: stage, isNew: isNew))
+                }
+            },
+            reload: { done in
+                // Nothing to read back from a configuration never saved.
+                guard self.managerSaved else {
+                    done(nil)
                     return
                 }
-                self.managerSaved = true
                 manager.loadFromPreferences { error in
                     DispatchQueue.main.async {
                         self.refreshStatus()
-                        if let error = error {
-                            completion(TunnelController.configurationError(error, stage: stage, isNew: false))
-                        } else {
-                            completion(nil)
-                        }
+                        done(error)
                     }
                 }
+            },
+            isStale: { error in
+                let nsError = error as NSError
+                return nsError.domain == TunnelController.vpnErrorDomain &&
+                    nsError.code == TunnelController.configurationStale
+            }
+        ) { outcome in
+            switch outcome {
+            case .saved:
+                completion(nil)
+            case .reloadFailed(let error):
+                self.log.error("configuration reload failed: \((error as NSError).code, privacy: .public)")
+                completion(TunnelController.configurationError(error, stage: stage, isNew: false))
+            case .refused(let error):
+                self.log.error("configuration save failed: \((error as NSError).code, privacy: .public)")
+                completion(TunnelController.configurationError(error, stage: stage, isNew: isNew))
             }
         }
     }
@@ -1545,6 +2583,8 @@ final class TunnelController {
         }, completion: completion)
     }
 
+    /// Starts a session with `prepare` as its first request, keeping an
+    /// on-demand rule that is on (OnDemandRule.staysOn).
     private func startNewSession(
         _ manager: NETunnelProviderManager,
         plan: SessionPlan,
@@ -1552,6 +2592,19 @@ final class TunnelController {
         attempt: ConnectAttempt,
         completion: @escaping (Result<Bool, TunnelError>) -> Void
     ) {
+        if OnDemandRule.staysOn(killSwitch: plan.onDemand, armed: TunnelController.isRuleArmed(manager)) {
+            startUnderRule(manager, plan: plan, prepare: prepare, attempt: attempt) { error in
+                if let error = error {
+                    let status = manager.connection.status
+                    self.startFailedUnderRule = status != .connected && status != .reasserting
+                    completion(.failure(error))
+                } else {
+                    // On-demand may have started it first, without `prepare`.
+                    completion(.success(false))
+                }
+            }
+            return
+        }
         // On-demand stays off until the session runs: an on-demand start
         // would race this start and lose its first request.
         saveConfiguration(
@@ -1566,13 +2619,18 @@ final class TunnelController {
                 completion(.failure(TunnelError("connection_cancelled")))
                 return
             }
-            self.startSession(manager, request: prepare, attempt: attempt) { error in
+            self.isArmingRule = plan.onDemand
+            let finish: (Result<Bool, TunnelError>) -> Void = { result in
+                self.isArmingRule = false
+                completion(result)
+            }
+            self.startSession(manager, request: prepare, attempt: attempt, underRule: false) { error in
                 if let error = error {
-                    completion(.failure(error))
+                    self.retireFailedStart(manager, error: error) { finish(.failure(error)) }
                     return
                 }
                 guard plan.onDemand else {
-                    completion(.success(true))
+                    finish(.success(true))
                     return
                 }
                 self.saveConfiguration(
@@ -1580,16 +2638,105 @@ final class TunnelController {
                     configure: { self.configure($0, plan: plan, onDemand: true) }
                 ) { error in
                     guard let error = error else {
-                        completion(.success(true))
+                        finish(.success(true))
                         return
                     }
-                    // A kill switch that would not survive a crash or a
-                    // reboot is not reported as prepared.
-                    self.stopSession(manager, timeout: Timeout.failedConnectStop) { _ in
-                        completion(.failure(error))
-                    }
+                    self.settleFailedEnable(error, completion: finish)
                 }
             }
+        }
+    }
+
+    /// A first session did not start: nothing blocked before it, and the
+    /// failure is about to be reported. macOS may still make that start again
+    /// by itself, with the same options, once a network is back: traffic
+    /// would then stop, minutes later, behind a window that shows no VPN. The
+    /// release is saved as after a Disconnect, so that the provider refuses
+    /// it (RestorePolicy.isAbandoned), and a session that is up after all is
+    /// stopped. The next prepare or connect saves the configuration again.
+    /// Not for a resume, which goes on trying and which a release would
+    /// refuse, nor for a cancelled start whose session is already coming up:
+    /// the kill switch then holds it.
+    private func retireFailedStart(
+        _ manager: NETunnelProviderManager,
+        error: TunnelError,
+        completion: @escaping () -> Void
+    ) {
+        guard OnDemandRule.retires(
+            error, resumes: resumesSession, running: TunnelController.isRunning(manager.connection.status)
+        ) else {
+            completion()
+            return
+        }
+        saveRelease(manager) { _ in
+            self.stopSession(manager, timeout: Timeout.failedConnectStop) { _ in completion() }
+        }
+    }
+
+    /// Runs `body` once no session waits for its on-demand rule
+    /// (isArmingRule), or after `timeout`: ending the application before
+    /// that would leave a kill switch that a crash of the extension or a
+    /// restart of the Mac ends.
+    func whenRuleIsArmed(timeout: TimeInterval, _ body: @escaping () -> Void) {
+        let timer = AwakeTimer()
+        poll {
+            guard !self.isArmingRule || timer.elapsed >= timeout else { return false }
+            body()
+            return true
+        }
+    }
+
+    /// The rule could not be saved on, or the save could not be read back:
+    /// what the preferences hold decides (OnDemandRule.afterFailedEnable). A
+    /// kill switch that would not survive a crash or a reboot is not
+    /// reported as prepared.
+    private func settleFailedEnable(
+        _ error: TunnelError,
+        completion: @escaping (Result<Bool, TunnelError>) -> Void
+    ) {
+        loadManager(create: false) { result in
+            var saved: NETunnelProviderManager?
+            if case .success(let loaded) = result { saved = loaded }
+            let running = saved.map { TunnelController.isRunning($0.connection.status) } ?? false
+            switch OnDemandRule.afterFailedEnable(saved: saved?.isOnDemandEnabled, running: running) {
+            case .ready:
+                completion(.success(true))
+            case .keepSession:
+                completion(.failure(error))
+            case .stopSession:
+                guard let manager = saved else {
+                    completion(.failure(error))
+                    return
+                }
+                self.stopSession(manager, timeout: Timeout.failedConnectStop) { _ in
+                    completion(.failure(error))
+                }
+            }
+        }
+    }
+
+    /// A start with the on-demand rule left on: nothing opens the block, not
+    /// even the end of this application. Completes with nil once a session
+    /// is up, started by on-demand or here.
+    private func startUnderRule(
+        _ manager: NETunnelProviderManager,
+        plan: SessionPlan,
+        prepare: TunnelRequest,
+        attempt: ConnectAttempt,
+        completion: @escaping (TunnelError?) -> Void
+    ) {
+        let start: () -> Void = {
+            self.startSession(manager, request: prepare, attempt: attempt, underRule: true, completion: completion)
+        }
+        if configurationMatches(manager, plan: plan, onDemand: true) {
+            start()
+            return
+        }
+        saveConfiguration(
+            manager, stage: "vpn_configuration",
+            configure: { self.configure($0, plan: plan, onDemand: true) }
+        ) { error in
+            if let error = error { completion(error) } else { start() }
         }
     }
 
@@ -1623,6 +2770,13 @@ final class TunnelController {
     /// includeAllNetworks, excludeLocalNetworks and enforceRoutes apply at
     /// session start only: a running session with other values is stopped
     /// (its engine suspended first when a tunnel is up) and started again.
+    /// With the kill switch, the on-demand rule stays on in between: macOS
+    /// brings a session back whatever happens here and, without a split
+    /// policy, is expected to drop traffic until then (OnDemandRule). The
+    /// provider is told, because on-demand's start would be refused after a
+    /// stop of the user: first, since nothing may change when it does not
+    /// answer, and again once the settings are saved, since that can outlast
+    /// the short time an announcement counts (RestorePolicy.restartWindowMs).
     private func restartSession(
         _ manager: NETunnelProviderManager,
         plan: SessionPlan,
@@ -1631,27 +2785,55 @@ final class TunnelController {
         completion: @escaping (Result<Bool, TunnelError>) -> Void
     ) {
         log.info("restarting the session for new protection settings")
+        let unconfirmed = TunnelError.stage("network_protection_failed", "ne_options_mismatch")
+        let announce: (@escaping (TunnelError?) -> Void) -> Void = { done in
+            guard plan.onDemand else {
+                done(nil)
+                return
+            }
+            self.send(
+                method: TunnelMethod.sessionRestarting, args: nil, secret: nil, timeout: Timeout.cancel
+            ) { reply in
+                if case .failure(let error) = reply { done(error) } else { done(nil) }
+            }
+        }
         let restart: () -> Void = {
             self.saveConfiguration(
                 manager, stage: "vpn_configuration",
-                configure: { self.configure($0, plan: plan, onDemand: false) }
+                configure: { self.configure($0, plan: plan, onDemand: plan.onDemand) }
             ) { error in
                 if let error = error {
                     completion(.failure(error))
                     return
                 }
-                self.stopSession(manager, timeout: Timeout.sessionStop) { stopped in
-                    guard stopped else {
-                        completion(.failure(TunnelError.stage("network_protection_failed", "ne_options_mismatch")))
-                        return
+                // Whatever the answer: the saved settings need the restart.
+                announce { _ in
+                    self.stopSession(manager, timeout: Timeout.sessionStop) { stopped in
+                        guard stopped else {
+                            completion(.failure(unconfirmed))
+                            return
+                        }
+                        self.startNewSession(
+                            manager, plan: plan, prepare: prepare, attempt: attempt, completion: completion
+                        )
                     }
-                    self.startNewSession(manager, plan: plan, prepare: prepare, attempt: attempt, completion: completion)
+                }
+            }
+        }
+        let begin: () -> Void = {
+            announce { error in
+                if let error = error {
+                    // Nothing changed: the session keeps its settings.
+                    self.log.error("restart not announced: \(error.code, privacy: .public)")
+                    completion(.failure(unconfirmed))
+                } else {
+                    restart()
                 }
             }
         }
         sessionStatus { result in
             guard case .success(let status) = result, status.phase == .tunnel else {
-                restart()
+                begin()
                 return
             }
             self.send(
@@ -1661,65 +2843,149 @@ final class TunnelController {
                 if case .failure(let error) = reply {
                     completion(.failure(error))
                 } else {
-                    restart()
+                    begin()
                 }
             }
         }
     }
 
-    /// Starts the session with `request` in its start options and waits for
-    /// it to come up. A provider failure is read back with
-    /// fetchLastDisconnectError.
+    /// Starts the session with `request` as its first request, as often as
+    /// OnDemandRule.afterFailedStart decides, and completes with nil once one
+    /// is up. An automatic resume that would undo a stop made outside the
+    /// application is refused, here for one seen while the configuration was
+    /// saved, and by the provider for one that macOS did not report.
+    /// `underRule`: the on-demand rule is on.
     private func startSession(
         _ manager: NETunnelProviderManager,
         request: TunnelRequest,
-        attempt: ConnectAttempt?,
+        attempt: ConnectAttempt,
+        underRule: Bool,
+        starts: Int = 1,
         completion: @escaping (TunnelError?) -> Void
     ) {
+        guard !attempt.isCancelled else {
+            completion(TunnelError("connection_cancelled"))
+            return
+        }
+        let refuse: () -> Void = {
+            self.log.info("automatic resume refused: stopped outside the application")
+            completion(TunnelError("connection_cancelled"))
+        }
+        guard !isAutomaticResume || !stoppedOutsideApp else {
+            refuse()
+            return
+        }
+        let resumes = isAutomaticResume && resumesSession
+        startOnce(manager, request: request, attempt: attempt, underRule: underRule, resumes: resumes) { outcome in
+            guard case .failed(let error, trusted: let trusted) = outcome else {
+                self.resumesSession = true
+                completion(nil)
+                return
+            }
+            // Without the rule, only a start that said so was refused.
+            let refusable = self.isAutomaticResume && (underRule || resumes)
+            switch OnDemandRule.afterFailedStart(
+                error, automaticResume: refusable, trusted: trusted, starts: starts
+            ) {
+            case .startAgain:
+                self.startSession(
+                    manager, request: request, attempt: attempt, underRule: underRule,
+                    starts: starts + 1, completion: completion
+                )
+            case .refuse:
+                self.noteExternalStop(RestorePolicy.stoppedOutsideApp)
+                refuse()
+            case .fail(let error):
+                completion(error)
+            }
+        }
+    }
+
+    /// One start with `request` in its start options, and `resumes`
+    /// (TunnelIPC.startResumeKey), then a wait for the session to come up
+    /// (SessionStartWait). A provider failure is read back with
+    /// fetchLastDisconnectError, unless the session came up during that read.
+    /// macOS may have started the session first, without `request`, or
+    /// started it again since a failed start of this request: it is waited
+    /// for. Under the rule, it goes on after a start that takes too long:
+    /// that one is not stopped, since the provider would take the stop for
+    /// the user's and refuse on-demand's next start.
+    private func startOnce(
+        _ manager: NETunnelProviderManager,
+        request: TunnelRequest,
+        attempt: ConnectAttempt,
+        underRule: Bool,
+        resumes: Bool,
+        completion: @escaping (StartOutcome) -> Void
+    ) {
+        var request = request
+        request.epoch = TunnelController.epoch(manager)
         guard let data = try? request.encoded(), let json = String(data: data, encoding: .utf8) else {
-            completion(TunnelError("invalid_request"))
+            completion(.failed(TunnelError("invalid_request"), trusted: false))
             return
         }
         do {
-            try manager.connection.startVPNTunnel(options: [TunnelIPC.startOptionKey: json as NSString])
+            let status = manager.connection.status
+            let alreadyStarted = status == .connecting || status == .connected || status == .reasserting
+            if !alreadyStarted {
+                var options: [String: NSObject] = [TunnelIPC.startOptionKey: json as NSString]
+                if resumes { options[TunnelIPC.startResumeKey] = NSNumber(value: true) }
+                try manager.connection.startVPNTunnel(options: options)
+            }
         } catch {
             log.error("session start refused: \((error as NSError).code, privacy: .public)")
-            completion(TunnelError.stage("network_protection_failed", "session_start", osError: (error as NSError).code))
-            return
+            // On-demand's own start may be the reason: it is waited for.
+            guard underRule, TunnelController.isRunning(manager.connection.status) else {
+                completion(.failed(TunnelError.stage(
+                    "network_protection_failed", "session_start", osError: (error as NSError).code
+                ), trusted: false))
+                return
+            }
         }
         refreshStatus()
-        var observedStart = false
+        var wait = SessionStartWait()
         waitForStatus(manager, timeout: Timeout.sessionStart, attempt: attempt, decide: { status, elapsed in
-            switch status {
-            case .connected, .reasserting:
-                return .satisfied
-            case .disconnected, .invalid:
-                // The status may still read "disconnected" right after the
-                // start call; a session that never left it within 2 s failed.
-                return observedStart || elapsed >= 2 ? .failed : .pending
-            default:
-                observedStart = true
-                return .pending
+            // The notification of this start may read a later status.
+            if status == .connecting { self.sessions.note(status) }
+            switch wait.step(status: status, elapsed: elapsed) {
+            case .up: return .satisfied
+            case .failed: return .failed
+            case .pending: return .pending
             }
         }) { outcome in
             switch outcome {
             case .satisfied:
-                completion(nil)
+                completion(.up)
             case .failed:
+                // As it is now: a start that comes during the read is not the
+                // one that this error answers.
+                let trusted = self.sessions.trustsRefusalOfFailedStart
                 manager.connection.fetchLastDisconnectError { error in
                     DispatchQueue.main.async {
+                        let status = manager.connection.status
+                        guard status != .connected, status != .reasserting else {
+                            completion(.up)
+                            return
+                        }
                         let mapped = TunnelController.sessionStartError(error)
                         self.log.error("session start failed: \(mapped.code, privacy: .public)")
-                        completion(mapped)
+                        completion(.failed(mapped, trusted: trusted))
                     }
                 }
             case .timedOut:
-                self.stopSession(manager, timeout: Timeout.sessionStop) { _ in }
-                completion(TunnelError.stage("network_protection_failed", "session_start"))
+                if !underRule { self.stopSession(manager, timeout: Timeout.sessionStop) { _ in } }
+                completion(.failed(
+                    TunnelError.stage("network_protection_failed", "session_start"), trusted: false))
             case .cancelled:
-                completion(TunnelError("connection_cancelled"))
+                completion(.failed(TunnelError("connection_cancelled"), trusted: false))
             }
         }
+    }
+
+    /// A session that did not start, without an answer of the provider
+    /// (sessionStartError): the extension may not run at all.
+    static func isUnexplainedStartFailure(_ error: TunnelError) -> Bool {
+        error.code == "network_protection_failed" && error.details?["stage"]?.stringValue == "session_start"
     }
 
     /// The provider's startTunnel error (TunnelError.nsError), directly or as
@@ -1734,7 +3000,8 @@ final class TunnelController {
 
     /// Stops the session and waits until it has ended. Completes with false
     /// on timeout. Counted as a stop of this application until its status
-    /// notifications have passed (ExternalStop).
+    /// notifications have passed (ExternalStop). The next session may
+    /// already be starting when the rule is on (SessionStop).
     private func stopSession(
         _ manager: NETunnelProviderManager,
         timeout: TimeInterval,
@@ -1745,9 +3012,15 @@ final class TunnelController {
             return
         }
         appStops += 1
+        // The provider cannot tell this stop from the user's.
+        resumesSession = false
+        var stop = SessionStop(
+            status: manager.connection.status, connectedAt: manager.connection.connectedDate,
+            restartsOnDemand: manager.isOnDemandEnabled && manager.isEnabled
+        )
         manager.connection.stopVPNTunnel()
         waitForStatus(manager, timeout: timeout, attempt: nil, decide: { status, _ in
-            TunnelController.isRunning(status) ? .pending : .satisfied
+            stop.hasEnded(status: status, connectedAt: manager.connection.connectedDate) ? .satisfied : .pending
         }) { outcome in
             // An unconfirmed stop may still end later.
             let grace = TunnelController.appStopGrace + (outcome == .satisfied ? 0 : timeout)
@@ -1758,25 +3031,27 @@ final class TunnelController {
         }
     }
 
-    /// The release marker (TunnelIPC.configurationReleasedKey), saved with
-    /// on-demand off by an explicit Disconnect or an uninstall.
+    /// The release (SavedEpoch.released), saved with on-demand off by an
+    /// explicit Disconnect, an uninstall or a first start that failed.
+    /// Without includeAllNetworks, macOS has no reason left to drop traffic,
+    /// neither until the stop is over nor after it; the next start saves it
+    /// again.
     private static func markReleased(_ manager: NETunnelProviderManager) {
         guard let configuration = manager.protocolConfiguration as? NETunnelProviderProtocol else { return }
-        var providerConfiguration = configuration.providerConfiguration ?? [:]
-        providerConfiguration[TunnelIPC.configurationReleasedKey] = true
-        configuration.providerConfiguration = providerConfiguration
+        configuration.providerConfiguration = SavedEpoch.released(configuration.providerConfiguration)
+        configuration.includeAllNetworks = false
         manager.protocolConfiguration = configuration
     }
 
     private static func isMarkedReleased(_ manager: NETunnelProviderManager) -> Bool {
-        let configuration = (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
-        return configuration?[TunnelIPC.configurationReleasedKey] as? Bool ?? false
+        providerConfiguration(manager)?[TunnelIPC.configurationReleasedKey] as? Bool ?? false
     }
 
     // MARK: Waiting
 
     /// Re-evaluates `decide` on every status notification and every 250 ms
-    /// until it settles, the attempt is cancelled or `timeout` elapses.
+    /// until it settles, the attempt is cancelled or `timeout` elapses, in
+    /// time awake: a Mac that slept during a start has not waited for it.
     private func waitForStatus(
         _ manager: NETunnelProviderManager,
         timeout: TimeInterval,
@@ -1784,11 +3059,11 @@ final class TunnelController {
         decide: @escaping (NEVPNStatus, TimeInterval) -> WaitDecision,
         completion: @escaping (WaitOutcome) -> Void
     ) {
-        let startedAt = Date()
+        let timer = AwakeTimer()
         var finished = false
         poll {
             if finished { return true }
-            let elapsed = Date().timeIntervalSince(startedAt)
+            let elapsed = timer.elapsed
             var outcome: WaitOutcome?
             if attempt?.isCancelled == true {
                 outcome = .cancelled
@@ -1841,7 +3116,8 @@ final class TunnelController {
         timeout: TimeInterval,
         completion: @escaping (Result<JSONValue, TunnelError>) -> Void
     ) {
-        let request = TunnelRequest(method: method, args: args, secret: secret)
+        let request = TunnelRequest(
+            method: method, args: args, secret: secret, epoch: SavedEpoch.of(savedProviderConfiguration))
         var message: Data
         do {
             message = try request.encoded()
@@ -1886,11 +3162,12 @@ final class TunnelController {
 
     // MARK: Uninstall
 
-    private func performUninstall(completion: @escaping (TunnelError?) -> Void) {
+    private func performUninstall(completion: @escaping (Result<ExtensionRemoval, TunnelError>) -> Void) {
         NETunnelProviderManager.loadAllFromPreferences { managers, error in
             DispatchQueue.main.async {
                 if let error = error {
-                    completion(TunnelController.configurationError(error, stage: "vpn_configuration", isNew: false))
+                    completion(.failure(
+                        TunnelController.configurationError(error, stage: "vpn_configuration", isNew: false)))
                     return
                 }
                 let identifier = TunnelController.providerBundleIdentifier
@@ -1905,8 +3182,13 @@ final class TunnelController {
                     self.managerSaved = false
                     self.managerLoaded = true
                     self.refreshStatus()
-                    SystemExtensionActivator.shared.deactivate { deactivationError in
-                        completion(error ?? deactivationError)
+                    SystemExtensionActivator.shared.deactivate { removal in
+                        if case .success = removal { self.latchStoppedOutsideApp("extension_uninstalled") }
+                        if let error = error {
+                            completion(.failure(error))
+                        } else {
+                            completion(removal)
+                        }
                     }
                 }
             }

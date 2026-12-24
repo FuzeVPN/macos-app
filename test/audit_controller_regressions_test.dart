@@ -361,10 +361,17 @@ void main() {
     () async {
       final older = Completer<DeviceList>();
       final api = _Api()..migrationStatus = LocationMigrationStatus.ready;
-      final store = _Store()..selectionGate = Completer<void>();
+      final store = _Store();
       final controller = _controller(api: api, store: store)
         ..pendingTargetLocation = fixture.target;
       addTearDown(controller.dispose);
+      // The destination is also written before the request leaves: only the
+      // commit that follows the answer is held here.
+      api.onMigrationStarted = () {
+        store
+          ..selectionWriteStarted = false
+          ..selectionGate = Completer<void>();
+      };
       final migrating = controller.startPreparedLocationMigration();
       await _waitUntil(() => store.selectionWriteStarted);
       // The final location commit has not happened yet. This GET starts after
@@ -510,6 +517,7 @@ class _Api extends fixture.ProbeApi {
   LocationMigrationStatus migrationStatus = LocationMigrationStatus.draining;
   final deviceGates = <Completer<DeviceList>>[];
   int deviceCalls = 0;
+  void Function()? onMigrationStarted;
   @override
   Future<DeviceList> devices(String token) async {
     deviceCalls++;
@@ -533,6 +541,7 @@ class _Api extends fixture.ProbeApi {
     required String deviceId,
     required String locationId,
   }) async {
+    onMigrationStarted?.call();
     if (migrationStatus == LocationMigrationStatus.ready) {
       accountDevices = [
         VpnDevice(

@@ -155,8 +155,8 @@ void main() {
     File('tools/dependency-pins.json').readAsStringSync(),
   ) as Map<String, dynamic>;
 
-  // CI sets FUZEVPN_REQUIRE_NATIVE_DEPENDENCIES to the triplet its native job
-  // just built (arm64-osx-fuzevpn or x64-osx-fuzevpn): the check then never
+  // CI sets FUZEVPN_REQUIRE_NATIVE_DEPENDENCIES to each triplet its native job
+  // just built (arm64-osx-fuzevpn, then x64-osx-fuzevpn): the check then never
   // skips and a missing tree fails. Without it (Flutter-only checkouts) the
   // check runs whenever the Apple silicon bootstrap output is present.
   final triplets = ((pins['vcpkg'] as Map<String, dynamic>)['triplets'] as List)
@@ -198,6 +198,76 @@ void main() {
         : 'Run the native dependency bootstrap to check built artifacts '
               '(CI runs this check after building them).',
   );
+
+  test('la CI vérifie les dépendances natives et les copies modifiées', () {
+    final text = File('.github/workflows/ci.yml')
+        .readAsStringSync()
+        .replaceAll('\r\n', '\n');
+    // The step fails when a tree is missing: it names every pinned triplet
+    // and tests no condition.
+    final step = RegExp(
+      r'- name: Check the built native dependency versions\n((?: {8}.*\n)+)',
+    ).firstMatch(text)?.group(1);
+    expect(step, isNotNull);
+    final loop = RegExp(r'for triplet in ([^;\n]+); do').firstMatch(step!);
+    expect(loop?.group(1)?.split(' ').toSet(), triplets);
+    expect(
+      step,
+      contains(
+        r'FUZEVPN_REQUIRE_NATIVE_DEPENDENCIES="$triplet" '
+        'flutter test --no-pub test/dependency_lock_test.dart',
+      ),
+    );
+    expect(step, isNot(matches(RegExp(r'\bif\b|\|\||continue-on-error'))));
+
+    // The copies of upstream code that this repository modifies.
+    final archive =
+        (pins['tray_manager_upstream'] as Map<String, dynamic>)['name'];
+    expect(
+      text,
+      contains(
+        'run: ./third_party/tray_manager/fuzevpn-verify-upstream.ps1 '
+        '-Archive .toolchain/downloads/$archive\n',
+      ),
+    );
+    expect(
+      text,
+      contains(
+        'run: ./third_party/openvpn3-core/fuzevpn-patches/verify.ps1\n',
+      ),
+    );
+    expect(text, contains('run: bash tools/test-openvpn-core.sh\n'));
+  });
+
+  test('la clé de signature reste hors du job qui compile', () {
+    final text = File('.github/workflows/release.yml')
+        .readAsStringSync()
+        .replaceAll('\r\n', '\n');
+    final jobs = {
+      for (final match in RegExp(
+        r'^  ([a-z]+):\n((?:(?: {4}.*)?\n)+)',
+        multiLine: true,
+      ).allMatches(text.substring(text.indexOf('\njobs:\n'))))
+        match.group(1): match.group(2)!,
+    };
+    expect(jobs.keys, ['build', 'sign']);
+    expect(jobs['build'], isNot(contains('secrets.')));
+    expect(jobs['build'], isNot(contains('environment:')));
+    expect(jobs['build'], contains('tools/build-macos.sh --unsigned'));
+    // The job that holds the key compiles, installs and caches nothing.
+    expect(jobs['sign'], contains('environment: release\n'));
+    expect(jobs['sign'], contains('tools/sign-macos.sh'));
+    for (final build in const [
+      'bootstrap-macos.sh',
+      'build-macos.sh',
+      'build-native.sh',
+      'flutter',
+      'xcodebuild',
+      'actions/cache',
+    ]) {
+      expect(jobs['sign'], isNot(contains(build)));
+    }
+  });
 
   test('les outils et le moteur suivent dependency-pins.json', () {
     expect(pins['platform'], 'macos');

@@ -147,6 +147,134 @@ void main() {
     expect(fixture.connections(), 1);
     expect(fixture.requests(), 2);
   });
+
+  test('a changed network path never swallows the next request', () async {
+    final fixture = await _silencedServer();
+    addTearDown(fixture.close);
+    final api = fixture.api;
+    await api.login(email: 'synthetic@example.invalid', password: 's');
+    // The suspended tunnel takes the kept connection with it: what is sent
+    // on it is neither delivered nor refused.
+    fixture.silence();
+    api.resetConnections();
+    await api.login(email: 'synthetic@example.invalid', password: 's');
+    expect(fixture.connections(), 2);
+    expect(fixture.swallowed(), 0);
+  });
+
+  test('the date of an answer tells how far the clock of the server is', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    DateTime? date;
+    var age = false;
+    server.listen((request) async {
+      await request.drain<void>();
+      final headers = request.response.headers
+        ..contentType = ContentType.json
+        ..removeAll(HttpHeaders.dateHeader);
+      if (date != null) headers.date = date;
+      if (age) headers.set(HttpHeaders.ageHeader, '7200');
+      request.response.write('{"locations":[]}');
+      await request.response.close();
+    });
+    final now = DateTime.utc(2026, 12, 23, 12);
+    final api = ApiClient(
+      baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+      retryAfterClock: () => now,
+    );
+    addTearDown(api.close);
+    await api.locations();
+    expect(api.serverClockOffset, isNull);
+    date = now.subtract(const Duration(hours: 2));
+    await api.locations();
+    expect(api.serverClockOffset, const Duration(hours: -2));
+    // An answer kept by a cache says when it was made, not what time it is.
+    date = now;
+    age = true;
+    await api.locations();
+    expect(api.serverClockOffset, const Duration(hours: -2));
+    age = false;
+    await api.locations();
+    expect(api.serverClockOffset, Duration.zero);
+  });
+
+  test('a request already sent is answered after a reset', () async {
+    final asked = Completer<void>();
+    final answer = Completer<void>();
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) async {
+      await request.drain<void>();
+      asked.complete();
+      await answer.future;
+      request.response
+        ..headers.contentType = ContentType.json
+        ..write(_sessionBody);
+      await request.response.close();
+    });
+    final api = ApiClient(
+      baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+      requestTimeout: const Duration(seconds: 5),
+    );
+    addTearDown(api.close);
+    final login = api.login(email: 'synthetic@example.invalid', password: 's');
+    await asked.future;
+    api.resetConnections();
+    answer.complete();
+    expect((await login).accessToken, 'synthetic');
+  });
+}
+
+const _sessionBody =
+    '{"access_token":"synthetic","expires_at":"2030-01-01T00:00:00Z"}';
+
+/// Answers every request until [silence] is called, after which the
+/// connections open at that moment read without ever replying or closing.
+Future<
+  ({
+    ApiClient api,
+    void Function() silence,
+    int Function() connections,
+    int Function() swallowed,
+    Future<void> Function() close,
+  })
+>
+_silencedServer() async {
+  final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  final sockets = <Socket>[];
+  final silent = <Socket>{};
+  var swallowed = 0;
+  server.listen((socket) {
+    sockets.add(socket);
+    socket.listen((data) {
+      if (silent.contains(socket)) {
+        swallowed++;
+        return;
+      }
+      if (!latin1.decode(data).contains('"password"')) return;
+      socket.write(
+        'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n'
+        'Content-Length: ${_sessionBody.length}\r\n\r\n$_sessionBody',
+      );
+    }, onError: (Object _) {});
+  });
+  final api = ApiClient(
+    baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+    requestTimeout: const Duration(seconds: 2),
+  );
+  return (
+    api: api,
+    silence: () => silent.addAll(sockets),
+    connections: () => sockets.length,
+    swallowed: () => swallowed,
+    close: () async {
+      api.close();
+      for (final socket in sockets) {
+        socket.destroy();
+      }
+      await server.close();
+    },
+  );
 }
 
 /// Every connection answers its first request and keeps the connection, then

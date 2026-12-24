@@ -32,6 +32,25 @@ abstract final class AppTheme {
   static ThemeData light({Locale? locale}) => _build(Brightness.light, locale);
   static ThemeData dark({Locale? locale}) => _build(Brightness.dark, locale);
 
+  /// [theme] with the strong boundaries that "Increase contrast" asks for.
+  static ThemeData highContrast(ThemeData theme) {
+    final border = theme.colorScheme.onSurface;
+    return theme.copyWith(
+      colorScheme: theme.colorScheme.copyWith(
+        outline: border,
+        outlineVariant: border,
+      ),
+      dividerColor: border,
+      focusColor: theme.colorScheme.primary.withValues(alpha: 0.24),
+      cardTheme: theme.cardTheme.copyWith(
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(6),
+          side: BorderSide(color: border, width: 1.5),
+        ),
+      ),
+    );
+  }
+
   static bool _needsNaturalSpacing(Locale? locale) => const {
     'ar',
     'fa',

@@ -4,10 +4,10 @@
 # Verifies a built FuzeVPN.app: bundle identifiers, the embedded packet tunnel
 # system extension (provider class, Mach service name, same version and build
 # as the application), universal architectures, the macOS 13.0 deployment
-# target and, for a signed build, the Developer ID signatures of the
-# application, the extension and every nested framework (secure timestamp,
-# same team), the hardened runtime, the entitlements, the application group
-# and the provisioning profiles.
+# target and, for a signed build, OpenVPN in the extension, the Developer ID
+# signatures of the application, the extension and every nested framework
+# (secure timestamp, same team), the hardened runtime, the entitlements, the
+# application group and the provisioning profiles.
 #
 # Usage: tools/check-bundle.sh <FuzeVPN.app> [--signed] [--team <team id>]
 #                              [--notarized]
@@ -76,8 +76,12 @@ for binary in "${binaries[@]}"; do
   [[ -f "$binary" ]] || fuze_die "missing executable $binary"
   archs="$(lipo -archs "$binary" | tr ' ' '\n' | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ $//')"
   [[ "$archs" == "$expected_archs" ]] || fuze_die "$binary has architectures '$archs', expected '$expected_archs'"
-  minos="$(otool -l "$binary" | awk '/LC_BUILD_VERSION/{found=1} found && $1=="minos"{print $2; exit}')"
-  [[ "$minos" == "$deployment_target" ]] || fuze_die "$binary has deployment target '$minos', expected $deployment_target"
+  # Each slice has its own deployment target.
+  for arch in $expected_archs; do
+    minos="$(otool -arch "$arch" -l "$binary" | awk '/LC_BUILD_VERSION/{found=1} found && $1=="minos"{print $2; found=0}')"
+    [[ "$minos" == "$deployment_target" ]] \
+      || fuze_die "the $arch slice of $binary has deployment target '$minos', expected $deployment_target"
+  done
 done
 fuze_log "Bundle layout, architectures ($expected_archs) and deployment target $deployment_target verified"
 
@@ -89,6 +93,10 @@ if [[ "$signed" != "1" ]]; then
   fi
   exit 0
 fi
+
+# Building without OpenVPN is a development option.
+[[ "$(plist_value "$extension" FuzeOpenVpnEnabled)" == "YES" ]] \
+  || fuze_die "signed builds include OpenVPN: remove FUZE_OPENVPN from macos/Configs/Signing.local.xcconfig and build again"
 
 codesign --verify --deep --strict --verbose=2 "$app" || fuze_die "the application signature is invalid"
 for bundle in "$app" "$extension"; do

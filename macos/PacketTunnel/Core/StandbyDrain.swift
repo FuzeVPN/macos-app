@@ -20,6 +20,8 @@ final class StandbyDrain {
     private let buffer: UnsafeMutableRawPointer
     private var source: DispatchSourceRead?
     private var descriptor: Int32 = -1
+    /// The session stopped: nothing starts again before `reopen`.
+    private var closed = false
 
     init() {
         buffer = UnsafeMutableRawPointer.allocate(byteCount: StandbyDrain.bufferSize, alignment: 16)
@@ -31,10 +33,11 @@ final class StandbyDrain {
         buffer.deallocate()
     }
 
-    /// Starts draining `fd` (idempotent for the same descriptor).
+    /// Starts draining `fd` (idempotent for the same descriptor, nothing
+    /// once closed).
     func start(fileDescriptor fd: Int32) {
         queue.sync {
-            if source != nil && descriptor == fd { return }
+            if closed || (source != nil && descriptor == fd) { return }
             cancelSource()
             let reader = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
             reader.setEventHandler { [weak self] in
@@ -49,6 +52,20 @@ final class StandbyDrain {
     /// Stops draining. Returns once no read can happen any more.
     func stop() {
         queue.sync { cancelSource() }
+    }
+
+    /// Stops draining for good: a connection of the stopped session that
+    /// ends later must not read the utun of the next one.
+    func close() {
+        queue.sync {
+            closed = true
+            cancelSource()
+        }
+    }
+
+    /// A new session starts.
+    func reopen() {
+        queue.sync { closed = false }
     }
 
     var isRunning: Bool {

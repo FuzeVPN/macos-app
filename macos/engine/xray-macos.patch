@@ -8,7 +8,8 @@ git apply --unidiff-zero. The build script checks the SHA-256 of every
 patched file and refuses to build if one differs.
 
 - app/proxyman/inbound/worker.go: larger UDP queue and hub for WireGuard
-  bursts (same as the Windows and Android clients).
+  bursts (same as the Windows and Android clients); a session that ends
+  leaves the entry of the one that has replaced it already.
 - transport/internet/reality/reality.go: close the entry connection when a
   REALITY handshake fails; abort on a genuine certificate when SpiderX is
   empty (no page is fetched over the entry).
@@ -22,7 +23,21 @@ patched file and refuses to build if one differs.
 @@ -289 +289 @@
 -	pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(16*1024))
 +	pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(1024*1024))
-@@ -416 +416 @@
+@@ -368 +368 @@
+-				w.removeConn(id)
++				w.removeConn(id, conn)
+@@ -374 +374,4 @@
+-func (w *udpWorker) removeConn(id connID) {
++// FuzeVPN: a packet may have opened the next session since conn closed.
++// Without its entry, every packet after it would open one more, or the start
++// of the checker would find no connection and panic.
++func (w *udpWorker) removeConn(id connID, conn *udpConn) {
+@@ -376 +379,3 @@
+-	delete(w.activeConn, id)
++	if w.activeConn[id] == conn {
++		delete(w.activeConn, id)
++	}
+@@ -416 +421 @@
 -	h, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, udp.HubCapacity(256))
 +	h, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, udp.HubCapacity(2048))
 --- a/transport/internet/reality/reality.go

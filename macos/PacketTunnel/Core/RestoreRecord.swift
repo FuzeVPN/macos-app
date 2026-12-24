@@ -3,11 +3,16 @@
 // Restore record (DESIGN.md 2.6): the last successful connect request,
 // secret included, kept in the extension's own container so that a session
 // restarted without the application (on demand after a crash, a restart, a
-// logout or a user switch) can reconnect by itself. Written only while the
-// kill switch is on. Deleted on an explicit Disconnect, a stop made outside
-// the application (decided at the next start without a request, see
+// logout or a user switch), or whose engine stopped by itself, can reconnect
+// without it. Written only while the kill switch is on, replaced by the next
+// connection that succeeds: a failed attempt keeps it, whatever its
+// protocol. Deleted on an explicit Disconnect, a stop made outside the
+// application (once it cannot be that of a restart of the Mac, see
 // RestorePolicy), a disabled or removed configuration, an identity reset, a
-// profile deletion and an owner change. Its companion session-end.json
+// profile deletion, a connection of another account, and a prepare or a
+// connection without the kill switch. What the application ends while no
+// session runs is deleted by the next start, before anything uses it
+// (RestorePolicy.isCurrent). Its companion session-end.json
 // (SessionLedger) records how the last session ended, without any secret.
 //
 // Both files are created 0600 in a 0700 directory of a root-only system
@@ -204,11 +209,17 @@ final class RestoreRecord {
 final class SessionLedger {
     private static let fileName = "session-end.json"
     private static let maximumBytes = 1024
-    private let lock = NSLock()
+    /// One for the process: a stop confirmed late (confirmRelease) never
+    /// crosses the start of the next session, which has its own ledger.
+    private static let processLock = NSLock()
+    private let lock = SessionLedger.processLock
     private let path: String?
     private var sealed = false
     /// This provider wrote `running` last.
     private var running = false
+    /// A Disconnect released the session, which the application has not
+    /// used since.
+    private var released = false
 
     init(directory: URL?) {
         path = directory?.appendingPathComponent(SessionLedger.fileName).path
@@ -226,8 +237,12 @@ final class SessionLedger {
     func markRunning() {
         lock.lock()
         defer { lock.unlock() }
+        released = false
         guard !sealed, !running else { return }
         running = writeLocked(SessionEnd(state: .running, stop: nil, boot: BootSession.current()))
+        // No ledger restores at the next start. The release of an earlier
+        // session, left in place, would refuse it.
+        if !running, let path = path { _ = unlink(path) }
     }
 
     /// Released: only the application starts a session again.
@@ -235,7 +250,29 @@ final class SessionLedger {
         lock.lock()
         defer { lock.unlock() }
         running = false
+        released = true
         writeLocked(SessionEnd(state: .released, stop: nil, boot: BootSession.current()))
+    }
+
+    /// Makes a stop of the user, or the application's release marker
+    /// (`marked`), a release that outlives a restart and deletes `record`,
+    /// unless that stop may still be that of a restart
+    /// (RestorePolicy.isFinalRelease) or a session runs again.
+    func confirmRelease(marked: Bool, deleting record: RestoreRecord, nowMs: UInt64 = MonotonicClock.nowMs()) {
+        lock.lock()
+        defer { lock.unlock() }
+        let boot = BootSession.current()
+        guard RestorePolicy.isFinalRelease(loadLocked(), boot: boot, released: marked, nowMs: nowMs) else { return }
+        record.delete()
+        writeLocked(SessionEnd(state: .released, stop: nil, boot: boot))
+    }
+
+    /// Whether the last Disconnect still holds (markReleased, and nothing
+    /// used the session since).
+    var isReleased: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return released
     }
 
     /// The session stops with `kind`; never undoes a release.
@@ -245,7 +282,8 @@ final class SessionLedger {
         sealed = true
         running = false
         writeLocked(RestorePolicy.sessionEnd(
-            stoppedBy: kind, released: released, previous: loadLocked(), boot: BootSession.current()))
+            stoppedBy: kind, released: released, previous: loadLocked(), boot: BootSession.current(),
+            nowMs: MonotonicClock.nowMs()))
     }
 
     /// A new session starts.
@@ -253,6 +291,7 @@ final class SessionLedger {
         lock.lock()
         sealed = false
         running = false
+        released = false
         lock.unlock()
     }
 

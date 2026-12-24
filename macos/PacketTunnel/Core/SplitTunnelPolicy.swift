@@ -256,6 +256,43 @@ struct SessionProtection: Equatable {
         result.split = split
         return result
     }
+
+    /// The options of a connection resumed without its own, by a reconnect
+    /// with `arguments`: those the session holds, set by the prepare that
+    /// came before, with the IPv4-only choice of the request. The ones saved
+    /// with the connection may be older than the user's last change.
+    func resumed(by arguments: ArgumentMap?) -> SessionProtection {
+        var result = self
+        result.ipv4Only = arguments?.bool("ipv4Only", default: ipv4Only) ?? ipv4Only
+        return result
+    }
+
+    /// These options with every protection of `saved` that they leave out.
+    /// Two split policies that differ leave none: neither may open what the
+    /// other keeps in the tunnel.
+    func atLeast(_ saved: SessionProtection) -> SessionProtection {
+        var result = self
+        result.killSwitch = killSwitch || saved.killSwitch
+        result.dnsProtection = dnsProtection || saved.dnsProtection
+        result.webRtcProtection = webRtcProtection || saved.webRtcProtection
+        result.ipv4Only = ipv4Only || saved.ipv4Only
+        if split != saved.split { result.split = SplitTunnelPolicy() }
+        return result
+    }
+
+    /// The options as arguments of a request: the inverse of `decode`.
+    var arguments: [String: JSONValue] {
+        [
+            "killSwitch": .bool(killSwitch),
+            "dnsProtection": .bool(dnsProtection),
+            "webRtcProtection": .bool(webRtcProtection),
+            "ipv4Only": .bool(ipv4Only),
+            "splitTunnelMode": .string(split.mode.rawValue),
+            "splitTunnelRoutes": .array(split.prefixes.map { .string($0.text) }),
+            "splitTunnelDomains": .array(split.domains.map { .string($0) }),
+            "splitTunnelLan": .bool(split.allowLan),
+        ]
+    }
 }
 
 /// Thread-safe holder of the session protection options, shared by the

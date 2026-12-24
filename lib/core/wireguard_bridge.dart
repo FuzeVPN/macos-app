@@ -40,7 +40,9 @@ class WireGuardBridge {
 
   /// Ensures the device identity is permanently bound to [accountId]. The
   /// native runner deletes a previous account's identity before making a new
-  /// one; no key material crosses this call.
+  /// one, or on macOS keeps it for that account
+  /// ([PlatformFeatures.identityPerAccount]); no key material crosses this
+  /// call.
   Future<void> prepareIdentityForAccount(String accountId) => _channel
       .invokeMethod('prepareIdentityForAccount', {'accountId': accountId});
 
@@ -110,9 +112,10 @@ class WireGuardBridge {
   /// be used before login without starting a service. Unknown state or DNS
   /// failure with a runtime present MUST be an exception, never an empty list.
   ///
-  /// The macOS network extension answers `127.0.0.1:<port>` while its kill
-  /// switch blocks this application: a loopback relay to the API addresses it
-  /// resolved itself (TLS stays end to end, see ApiClient).
+  /// The macOS network extension answers `127.0.0.1:<port>/<token>` while its
+  /// kill switch blocks this application: a loopback relay to the API
+  /// addresses it resolved itself (TLS stays end to end, see ApiClient). The
+  /// token, sent first on each connection, is a secret.
   Future<List<String>> resolveApiAddresses() async {
     final addresses = await _channel.invokeListMethod<String>(
       'resolveApiAddresses',
@@ -210,18 +213,38 @@ class WireGuardBridge {
     unroutedSplitTunnelRanges = unroutedSplitTunnelRangesFromReply(result);
   }
 
+  /// Hands the entries of a renewed Stealth access to the extension, for the
+  /// connection it may start again without the interface. The running tunnel
+  /// does not change ([PlatformFeatures.extensionKeepsConnection]).
+  Future<void> renewStealth(
+    DeviceConfiguration configuration, {
+    required String accountId,
+    required String clientPublicKey,
+    required List<Map<String, Object>> entries,
+  }) => _channel.invokeMethod<void>('renewStealth', {
+    'accountId': accountId,
+    'clientPublicKey': clientPublicKey,
+    'deviceId': configuration.deviceId,
+    'serverPublicKey': configuration.serverPublicKey,
+    'entries': entries,
+  });
+
   Future<void> connectAmneziaWg(
     AmneziaWgConfiguration configuration, {
     required String accountId,
-  }) => _channel.invokeMethod<void>('connectAmneziaWg', {
-    ...configuration.channelArguments,
-    'accountId': accountId,
-    'killSwitch': _killSwitch,
-    'dnsProtection': _dnsProtection,
-    'webRtcProtection': _webRtcProtection,
-    'ipv4Only': _ipv4Only,
-    if (automaticResume) 'automaticResume': true,
-  });
+  }) {
+    // AmneziaWG has no split tunnel.
+    unroutedSplitTunnelRanges = const [];
+    return _channel.invokeMethod<void>('connectAmneziaWg', {
+      ...configuration.channelArguments,
+      'accountId': accountId,
+      'killSwitch': _killSwitch,
+      'dnsProtection': _dnsProtection,
+      'webRtcProtection': _webRtcProtection,
+      'ipv4Only': _ipv4Only,
+      if (automaticResume) 'automaticResume': true,
+    });
+  }
 
   Future<void> disconnect() => _channel.invokeMethod('disconnect');
 

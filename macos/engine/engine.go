@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json/v2"
 	"math"
 	"net/netip"
@@ -32,13 +33,17 @@ var engine struct {
 
 	split       splitGate
 	splitHandle int32
+	// The last include gate and its configuration: opened again with the
+	// same one, it keeps its substitutes. fuze_stop_all forgets it.
+	splitMap       *splitMap
+	splitMapConfig []byte
 }
 
 // Versions reported by fuze_engine_info. go.mod pins the same modules
 // (engine_test.go checks it).
 const (
 	engineName        = "fuzeengine"
-	amneziaWGVersion  = "3.1.20260814"
+	amneziaWGVersion  = "3.1.20261116"
 	amneziaWGProtocol = "3.1"
 )
 
@@ -58,8 +63,9 @@ func registerLocked() int32 {
 }
 
 // tunnelStart validates the profile, then opens the utun and starts the
-// device. It clears data before returning.
-func tunnelStart(kind tunnelKind, fd int32, data []byte) int32 {
+// device. boundIf is the physical interface, 0 when none is known. It clears
+// data before returning.
+func tunnelStart(kind tunnelKind, fd int32, data []byte, boundIf uint32) int32 {
 	defer clear(data)
 	invalidLog := logWGInvalidConfig
 	if kind == kindAmneziaWG {
@@ -86,9 +92,9 @@ func tunnelStart(kind tunnelKind, fd int32, data []byte) int32 {
 		return codeBusy
 	}
 	// Only the live Stealth relay produces a loopback endpoint.
+	var relay *stealthInstance
 	if config.endpoint.Addr() == stealthRelayAddress {
-		relay := engine.stealth
-		if relay == nil || relay.port != config.endpoint.Port() || !relay.alive() {
+		if relay = engine.stealth; relay == nil || relay.port != config.endpoint.Port() || !relay.alive() {
 			engine.Unlock()
 			logCode(logWarn, invalidLog)
 			return codeInvalidConfig
@@ -111,7 +117,7 @@ func tunnelStart(kind tunnelKind, fd int32, data []byte) int32 {
 	epoch := engine.epoch
 	engine.Unlock()
 
-	t, code := openTunnel(config, fd, gate)
+	t, code := openTunnel(config, fd, gate, relay, boundIf)
 
 	engine.Lock()
 	engine.tunnelStarting = false
@@ -177,12 +183,14 @@ func tunnelDNSExchange(handle int32, resolverText string, query []byte, timeout 
 	return t.dnsExchange(resolver, query, timeout)
 }
 
-func tunnelPathChanged(handle int32) int32 {
+// tunnelPathChanged is fuze_tunnel_path_changed, and fuze_tunnel_woke when
+// woke is set.
+func tunnelPathChanged(handle int32, boundIf uint32, woke bool) int32 {
 	t := lookupTunnel(handle)
 	if t == nil {
 		return codeUnknownHandle
 	}
-	t.pathChanged()
+	t.pathChanged(boundIf, woke)
 	return codeOK
 }
 
@@ -283,6 +291,15 @@ func splitOpen(data []byte) int32 {
 	engine.Lock()
 	handle, previous := registerLocked(), engine.split
 	if handle >= 0 {
+		include, _ := gate.(*splitMap)
+		if include != nil && engine.splitMap != nil && bytes.Equal(data, engine.splitMapConfig) {
+			// A tunnel built again (wake, reconnection): connections still
+			// open and caches use the substitutes of the previous one.
+			include = engine.splitMap
+			include.reopen()
+			gate = include
+		}
+		engine.splitMap, engine.splitMapConfig = include, bytes.Clone(data)
 		engine.split, engine.splitHandle = gate, handle
 	}
 	engine.Unlock()
@@ -325,7 +342,7 @@ func splitInbound(handle int32, packet []byte) int32 {
 	if hold, ok := gate.(*splitHold); ok {
 		later = hold.release
 	}
-	return int32(gate.inbound(packet, later))
+	return int32(gateInbound(gate, packet, later))
 }
 
 func splitOutbound(handle int32, packet []byte) int32 {
@@ -333,7 +350,7 @@ func splitOutbound(handle int32, packet []byte) int32 {
 	if gate == nil {
 		return codeUnknownHandle
 	}
-	return int32(gate.outbound(packet))
+	return int32(gateOutbound(gate, packet))
 }
 
 func splitNext(handle int32, timeout time.Duration) (string, int32) {
@@ -374,12 +391,14 @@ func splitClose(handle int32) {
 }
 
 // stopAll stops the tunnel, then the relay, closes the split-tunnel gate,
-// and makes any start in progress stop what it opens.
+// forgets its substitutes, and makes any start in progress stop what it
+// opens.
 func stopAll() {
 	engine.Lock()
 	engine.epoch++
 	t, instance, gate := engine.tunnel, engine.stealth, engine.split
 	engine.tunnel, engine.stealth, engine.split = nil, nil, nil
+	engine.splitMap, engine.splitMapConfig = nil, nil
 	engine.Unlock()
 	if gate != nil {
 		gate.close()

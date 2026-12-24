@@ -114,8 +114,8 @@ func TestHeaderPrototypesMatchTheExports(t *testing.T) {
 		declared[match[2]] = normalizeC(match[1], false) + " " + match[2] + "(" + strings.Join(params, ", ") + ")"
 	}
 	exported, _ := exportedSignatures(t)
-	if len(exported) != 24 {
-		t.Fatalf("expected 24 exports, found %d", len(exported))
+	if len(exported) != 25 {
+		t.Fatalf("expected 25 exports, found %d", len(exported))
 	}
 	if !maps.Equal(declared, exported) {
 		for name, signature := range exported {
@@ -172,7 +172,7 @@ func TestHeaderStatusMatchesTheExport(t *testing.T) {
 		}
 	}
 	want := []string{"int64_t last_handshake_unix_sec", "uint64_t rx_bytes", "uint64_t tx_bytes",
-		"int32_t probe_passed", "int32_t stopped_code"}
+		"int32_t probe_passed", "int32_t stopped_code", "uint64_t refused_sends"}
 	if !slices.Equal(fields, want) {
 		t.Fatalf("status fields %q", fields)
 	}

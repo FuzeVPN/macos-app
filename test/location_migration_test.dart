@@ -969,10 +969,19 @@ void main() {
   );
 
   test('les exceptions de migration ne contiennent aucun secret de tunnel', () {
-    const exception = ApiException(
+    final exception = ApiException.fromResponse(
       statusCode: 503,
-      errorCode: 'target_unavailable',
+      body: jsonEncode({
+        'error': 'target_unavailable',
+        'message': 'private key of 198.51.100.1 refused',
+        'access_token': 'token-of-the-session',
+        'configuration': {
+          'private_key': 'private-key-of-the-device',
+          'endpoint': '198.51.100.1:51820',
+        },
+      }),
     );
+    expect(exception.errorCode, 'target_unavailable');
     expect(exception.toString(), isNot(contains('private')));
     expect(exception.toString(), isNot(contains('198.51.100.1')));
     expect(exception.toString(), isNot(contains('token')));

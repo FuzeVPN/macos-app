@@ -5,6 +5,7 @@ import '../core/browser_auth.dart' show BrowserAuthPageTexts;
 import '../core/platform_features.dart';
 import 'date_time_format.dart';
 import 'generated_catalogs.dart';
+import 'text_folding.dart';
 
 /// Persist stable locale identifiers; `system` follows the system language.
 enum AppLanguage {
@@ -336,30 +337,7 @@ extension AppLanguageLocale on AppLanguage {
   };
 
   /// Latin accents do not move endonyms after Z; other scripts use Unicode order.
-  String get nativeSortKey {
-    var key = nativeName.toLowerCase();
-    const groups = {
-      'a': 'áàâäãåāăą',
-      'c': 'çćč',
-      'd': 'ďđ',
-      'e': 'éèêëēĕėęěếềểễệ',
-      'i': 'íìîïīĭįı',
-      'n': 'ñńň',
-      'o': 'óòôöõøōŏő',
-      'r': 'řŕ',
-      's': 'śšş',
-      't': 'ťţ',
-      'u': 'úùûüūŭůűų',
-      'y': 'ýÿ',
-      'z': 'źżž',
-    };
-    for (final group in groups.entries) {
-      for (final rune in group.value.runes) {
-        key = key.replaceAll(String.fromCharCode(rune), group.key);
-      }
-    }
-    return key;
-  }
+  String get nativeSortKey => foldForSearch(nativeName);
 
   String? get flagCountryCode => switch (this) {
     AppLanguage.system => null,
@@ -472,8 +450,21 @@ extension AppLanguageLocale on AppLanguage {
     return AppLanguage.system;
   }
 
-  static AppLanguage fromLocale(Locale? locale) {
-    if (locale == null) return AppLanguage.french;
+  /// This language or, for [AppLanguage.system], the one the system asks for.
+  /// The window, the menu bar, the notifications and the browser page share
+  /// it, so that they never speak two languages.
+  AppLanguage get resolved => this == AppLanguage.system
+      ? fromLocales(WidgetsBinding.instance.platformDispatcher.locales)
+      : this;
+
+  /// The first of the preferred languages of the user that has a catalogue,
+  /// French when none has.
+  static AppLanguage fromLocales(Iterable<Locale>? locales) =>
+      locales?.map(_supported).nonNulls.firstOrNull ?? AppLanguage.french;
+
+  static AppLanguage fromLocale(Locale? locale) => fromLocales([?locale]);
+
+  static AppLanguage? _supported(Locale locale) {
     final code = locale.languageCode.toLowerCase();
     if (code == 'zh') {
       final script = locale.scriptCode?.toLowerCase();
@@ -492,16 +483,16 @@ extension AppLanguageLocale on AppLanguage {
     if (requiredScript != null &&
         locale.scriptCode != null &&
         locale.scriptCode!.toLowerCase() != requiredScript.toLowerCase()) {
-      return AppLanguage.french;
+      return null;
     }
     if (locale.scriptCode == null &&
         ((selected == AppLanguage.punjabi && locale.countryCode == 'PK') ||
             (selected == AppLanguage.azerbaijani &&
                 locale.countryCode == 'IR') ||
             (selected == AppLanguage.uzbek && locale.countryCode == 'AF'))) {
-      return AppLanguage.french;
+      return null;
     }
-    return selected == AppLanguage.system ? AppLanguage.french : selected;
+    return selected == AppLanguage.system ? null : selected;
   }
 }
 
@@ -664,16 +655,27 @@ class AppStrings {
         normalized;
   }
 
+  // The folded names of a country in every language, kept from one keystroke
+  // to the next.
+  static final _countrySearchNames = <String, Set<String>>{};
+
+  /// Whether [query] is part of the code of a country or of its name in any
+  /// language, whatever the case and the accents.
   bool countryMatches(String code, String query) {
     final normalized = code.trim().toUpperCase();
-    final search = query.trim().toLowerCase();
-    return normalized.toLowerCase().contains(search) ||
-        translationCatalogs.values.any(
-          (catalog) =>
-              catalog['@country:$normalized']?.toLowerCase().contains(search) ??
-              false,
-        );
+    final search = foldForSearch(query.trim());
+    final names = _countrySearchNames[normalized] ??= {
+      normalized.toLowerCase(),
+      for (final catalog in translationCatalogs.values)
+        if (catalog['@country:$normalized'] case final name?)
+          foldForSearch(name),
+    };
+    return names.any((name) => name.contains(search));
   }
+
+  /// Orders names (countries, cities) for a list in this language.
+  int compareNames(String a, String b) =>
+      compareLocalizedNames(a, b, _catalogCode);
 
   static bool hasCompleteCatalog(AppLanguage language) {
     final code = language == AppLanguage.system ? 'fr' : language.storageValue;

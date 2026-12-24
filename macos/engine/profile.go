@@ -238,9 +238,11 @@ func decodeAmneziaWG(data []byte) (*tunnelConfig, error) {
 		}
 		resolvers = append(resolvers, resolver)
 	}
-	// The endpoint stays IPv4 in both shapes, on the AmneziaWG port.
+	// The API gives an IPv4 endpoint in both shapes, on the AmneziaWG port.
+	// It is IPv6 when the extension reaches it through a NAT64.
 	endpoint, err := netip.ParseAddrPort(p.Endpoint)
-	if err != nil || !usableIPv4(endpoint.Addr()) || endpoint.Port() != amneziaWGPort {
+	if err != nil || !endpoint.Addr().IsGlobalUnicast() || endpoint.Addr().Is4In6() ||
+		endpoint.Addr().Zone() != "" || endpoint.Port() != amneziaWGPort {
 		return nil, errInvalidConfig
 	}
 	config := &tunnelConfig{

@@ -17,19 +17,22 @@ protocol TunnelHost: AnyObject {
     var packetFlow: NEPacketTunnelFlow { get }
 
     /// Descriptor of the session's utun interface (WireGuardKit-style scan),
-    /// or nil when none is found. The descriptor stays owned by the system.
+    /// or nil when none is found or once the session stops. The descriptor
+    /// stays owned by the system.
     func utunFileDescriptor() -> Int32?
 
     /// Name of the utun interface ("utunN") once settings are applied.
     func utunInterfaceName() -> String?
 
-    /// Applies tunnel network settings; nil removes them. Settings are
-    /// applied one after the other: `isCurrent` is asked when their turn
-    /// comes, on another queue, and settings that a change of the session
-    /// overtook are not applied (ECANCELED). The completion runs on an
-    /// arbitrary queue.
+    /// Applies tunnel network settings. Settings are applied one after the
+    /// other: `isCurrent` is asked when their turn comes, on another queue,
+    /// and settings that a change of the session overtook are not applied
+    /// (ECANCELED). A plan already in force is accepted without applying it
+    /// again: macOS can break the connections that send while it does. The
+    /// completion runs once, on an arbitrary queue, with ETIMEDOUT when the
+    /// system does not answer in time; it must not wait for other settings.
     func applyNetworkSettings(
-        _ settings: NEPacketTunnelNetworkSettings?,
+        _ plan: RoutePlan,
         ifCurrent isCurrent: @escaping () -> Bool,
         completion: @escaping (Error?) -> Void
     )
@@ -50,17 +53,31 @@ protocol TunnelHost: AnyObject {
     /// Peer health of the running engine (nil = unknown), for `session.status`.
     func updatePeerHealth(_ healthy: Bool?)
 
+    /// Whether included split-tunnel ranges are of a family that the tunnel
+    /// does not carry and stay blocked, for `session.status`. Set just before
+    /// the tunnel phase, forgotten with the engine.
+    func updateUnroutedRanges(_ unrouted: Bool)
+
     /// Appends a fixed-vocabulary event to the native local trace. Never pass
     /// addresses, keys, profile text or system error strings.
     func trace(area: String, event: String, code: String?)
 
     /// An engine stopped without being asked to (peer loss is not a stop).
-    /// The provider keeps the session in standby when the kill switch or
-    /// IPv4-only is on, and otherwise cancels the session with `error`.
-    func engineDidStopUnexpectedly(owner: TunnelOwner, error: TunnelError)
+    /// The provider keeps the session in standby when the kill switch is on,
+    /// and otherwise cancels it with `error`. It acts later, on its work
+    /// queue, between two requests: `isCurrent` is asked there, and false
+    /// (another tunnel or a stop came since) leaves the session alone.
+    func engineDidStopUnexpectedly(
+        owner: TunnelOwner,
+        error: TunnelError,
+        ifCurrent isCurrent: @escaping () -> Bool
+    )
 
     /// Physical interface to bind outer sockets to (IP_BOUND_IF), 0 = none.
     func physicalInterfaceIndex() -> UInt32
+
+    /// Whether a physical network is available, whatever it can reach.
+    func isPhysicalNetworkAvailable() -> Bool
 }
 
 /// One engine family inside the provider. The provider routes requests whose
@@ -73,8 +90,12 @@ protocol EngineController: AnyObject {
     /// connect), for example "wireguard.cancelConnect".
     var concurrentMethods: Set<String> { get }
 
-    /// Handles one request. `reply` must be called exactly once.
-    func handle(_ request: TunnelRequest, reply: @escaping (TunnelReply) -> Void)
+    /// Serves one request on the calling thread and returns its reply: the
+    /// work queue starts nothing else meanwhile. The waits inside have their
+    /// own limits (settings, lookups, connection attempts, the stop of
+    /// OpenVPN and of the Stealth relay). The whole call has none: giving it
+    /// up would let the next request meet an engine that is still changing.
+    func handle(_ request: TunnelRequest) -> TunnelReply
 
     /// Stops this controller's engine (no-op when none runs), keeping the
     /// session. Called before another family takes the session and from
@@ -88,7 +109,7 @@ protocol EngineController: AnyObject {
     func systemWillSleep(completion: @escaping () -> Void)
     func systemDidWake()
 
-    /// The default network path changed (interface switch, wake).
+    /// The physical network changed (interface, availability, addresses).
     func defaultPathDidChange()
 
     /// Diagnostic fragment for `session.snapshot` (no secrets).

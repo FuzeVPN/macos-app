@@ -572,28 +572,34 @@
     }
   },
   "macos": {
-    "description": "The macOS half of the contract (DESIGN.md section 2): the same Dart bridges resolve their channel through PlatformFeatures.nativeChannel, so com.fuzevpn/windows_<area> becomes com.fuzevpn/<area>; fuzevpn/* names are unchanged. 'methods' are what Dart may call in macOS mode and what the Swift handler dispatches; 'windowsOnly' are Windows methods Dart never calls in macOS mode (the Swift side may still answer them as unsupported); 'macOSOnly' are calls Dart never makes in Windows mode. 'native' names the Swift sources (globs allowed) that register and serve each channel; test/native_channel_contract_test.dart checks the Dart side, and the Swift side is checked by the macOS contract test against these paths. 'errorCodes' are the macOS-only codes of a channel, on top of the Windows codes the Swift side keeps.",
+    "description": "The macOS half of the contract (DESIGN.md section 2): the same Dart bridges resolve their channel through PlatformFeatures.nativeChannel, so com.fuzevpn/windows_<area> becomes com.fuzevpn/<area>; fuzevpn/* names are unchanged. 'methods' are what Dart may call in macOS mode and what the Swift handler dispatches; 'windowsOnly' are Windows methods Dart never calls in macOS mode (the Swift side may still answer them as unsupported); 'macOSOnly' are calls Dart never makes in Windows mode; 'nativeToDartWindowsOnly' are the native-to-Dart calls the Swift side never sends, with the reason. 'native' names the Swift sources (globs allowed) that register and serve each channel; test/native_channel_contract_test.dart checks the Dart side, and the Swift side is checked by the macOS contract test against these paths. 'errorCodes' are the macOS-only codes of a channel, on top of the Windows codes the Swift side keeps.",
     "windowsOnlyChannels": {
       "com.fuzevpn/windows_tls_trust": "no TLS trust recovery on macOS: Dart's HttpClient uses the system trust evaluation, and no Swift handler is registered"
     },
     "networkProtectionStatus": {
-      "comment": "Keys of the networkProtectionStatus reply of the wireguard and openvpn channels (TunnelController.networkProtectionStatus, read by NetworkProtectionStatus.fromMap). 'macOSOnlyKeys' are never sent by Windows: Dart reads them with a false default. stoppedOutsideApp is true while no session runs after a stop made outside the application (System Settings, the VPN menu, scutil, a removed configuration): Dart must then not resume the connection by itself. It is false whenever a session runs.",
+      "comment": "Keys of the networkProtectionStatus reply of the wireguard and openvpn channels (TunnelController.networkProtectionStatus, read by NetworkProtectionStatus.fromMap). 'macOSOnlyKeys' are never sent by Windows: Dart reads them with a false default. stoppedOutsideApp is true while no session runs after a stop made outside the application (System Settings, the VPN menu, scutil, a removed configuration): Dart must then not resume the connection by itself. It is false whenever a session runs. It is also true from the removal of the network extension in Settings until the user connects again. onDemandArmed is true while no session runs and nothing blocks, but the on-demand rule of this macOS account's last connection is still on: macOS may start that session by itself, with its settings, so Dart offers Disconnect, which turns the rule off, and keeps the protection settings as they are. It is reported by the channel of the family that connected last, never with active nor stoppedOutsideApp, and never for the rule of another account. configurationRequestOpen is true, on both channels, while the operation under way waits for the user to answer the request of macOS to add the VPN configuration, at the first connection: Dart then says so. ownedByAnotherUser is true while a session connected from another macOS account runs: any account may disconnect it, a prepare or connect of the user replaces it, and Dart does nothing to it by itself (PlatformFeatures.sharedVpnConfiguration). splitTunnelRangesUnrouted is true while a tunnel runs that has no route for some of the included split-tunnel ranges: what the connect reply says with split_tunnel_ranges_unrouted, for a tunnel that came up without one.",
       "native": "macos/Runner/VPN/TunnelController.swift",
       "dart": "lib/core/models.dart",
       "keys": [
         "active",
+        "configurationRequestOpen",
         "killSwitch",
+        "onDemandArmed",
         "ownedByAnotherUser",
         "phase",
         "runtimeAbsent",
+        "splitTunnelRangesUnrouted",
         "stoppedOutsideApp"
       ],
       "macOSOnlyKeys": [
+        "configurationRequestOpen",
+        "onDemandArmed",
+        "splitTunnelRangesUnrouted",
         "stoppedOutsideApp"
       ]
     },
     "automaticResume": {
-      "comment": "Optional bool argument of these prepare and connect methods in macOS mode (absent or not a bool: false). true marks a request of a connection command that Dart makes by itself (the automatic reconnect after a drop, a wake or a network change, the launch connection, a server-side location migration): while a stop made outside the application holds, when the configuration was disabled outside it, or when the extension refuses a start made without the application while the request waits, the Swift side answers connection_cancelled and starts nothing. A prepare or connect without it is the user's and clears that stop. The extension never receives the argument.",
+      "comment": "Optional bool argument of these prepare and connect methods in macOS mode (absent or not a bool: false). true marks a request of a connection command that Dart makes by itself (the automatic reconnect after a drop, a wake or a network change, the launch connection, a server-side location migration): while a stop made outside the application holds, when the configuration was disabled outside it, or when the extension refuses a start made without the application while the request waits, the Swift side answers connection_cancelled and starts nothing. So it does when the session it would resume was replaced or disconnected from another macOS account, and it answers runtime_owned_by_another_user while a session of another account runs, to a reconnect as well. A prepare or connect without it is the user's and clears that stop. The extension does not receive the argument, but a start that resumes a session seen before carries TunnelIPC.startResumeKey, which lets it refuse one that would undo a stop the application was not told of.",
       "methods": {
         "com.fuzevpn/wireguard": [
           "connect",
@@ -633,6 +639,7 @@
           "prepareIdentityForAccount",
           "reconnect",
           "recreateIdentityForAccount",
+          "renewStealth",
           "resetAmneziaWgIdentity",
           "resetIdentity",
           "resolveApiAddresses",
@@ -643,15 +650,20 @@
         "windowsOnly": [
           "releaseRuntimeAsAdministrator"
         ],
-        "macOSOnly": [],
+        "macOSOnly": [
+          "renewStealth"
+        ],
         "nativeToDart": [],
         "errorCodes": [
           "application_location_required",
           "extension_approval_required",
+          "extension_blocked_by_policy",
           "extension_install_failed",
+          "extension_restart_required",
           "vpn_permission_denied"
         ],
-        "dartErrorMapping": "wireguard"
+        "dartErrorMapping": "wireguard",
+        "comment": "renewStealth hands the entries of a Stealth access renewed while its tunnel runs to the extension, for the connection it starts again without the interface: {accountId, clientPublicKey, deviceId, serverPublicKey, entries}, each entry as the stealth argument of connectStealth. It answers null and does nothing to the tunnel; Dart ignores a failure."
       },
       {
         "name": "com.fuzevpn/openvpn",
@@ -681,7 +693,11 @@
         "errorCodes": [
           "application_location_required",
           "extension_approval_required",
+          "extension_blocked_by_policy",
           "extension_install_failed",
+          "extension_restart_required",
+          "openvpn_auth_failed",
+          "openvpn_client_halted",
           "vpn_permission_denied"
         ],
         "dartErrorMapping": "openvpn"
@@ -694,10 +710,13 @@
         ],
         "methods": [
           "collectLocalDiagnostics",
-          "collectSnapshot"
+          "collectSnapshot",
+          "copyDiagnostic"
         ],
         "windowsOnly": [],
-        "macOSOnly": [],
+        "macOSOnly": [
+          "copyDiagnostic"
+        ],
         "nativeToDart": [],
         "errorCodes": []
       },
@@ -772,15 +791,21 @@
           "macos/Runner/Platform/*.swift"
         ],
         "methods": [
+          "clearNotification",
           "getDeviceName",
           "isLaunchAtStartupEnabled",
+          "networkExtensionError",
+          "notificationAuthorization",
           "physicalNetworkId",
           "quit",
+          "requestNotificationAuthorization",
           "setLaunchAtStartup",
+          "setMenuTitles",
           "setTrayAvailable",
           "show",
           "showNotification",
-          "uninstallNetworkExtension"
+          "uninstallNetworkExtension",
+          "windowPresentation"
         ],
         "windowsOnly": [
           "beginSessionEndCleanup",
@@ -788,20 +813,34 @@
           "releaseRuntimeAsAdministrator"
         ],
         "macOSOnly": [
-          "uninstallNetworkExtension"
+          "clearNotification",
+          "networkExtensionError",
+          "notificationAuthorization",
+          "requestNotificationAuthorization",
+          "setMenuTitles",
+          "uninstallNetworkExtension",
+          "windowPresentation"
         ],
         "nativeToDart": [
           "closeRequested",
           "networkAvailable",
+          "openSettings",
           "sessionEnding",
-          "systemResumed"
+          "systemResumed",
+          "windowPresentation"
         ],
-        "errorCodes": [],
-        "comment": "macOS ends the interface at logout and leaves the VPN to the network extension: no session-end cleanup is registered. uninstallNetworkExtension disables on-demand, removes the VPN configuration and requests the system extension deactivation (any error: failed).",
-        "nativeOnly": {
-          "notificationAuthorization": "reports the notification permission for local diagnostics; Dart does not call it yet",
-          "requestNotificationAuthorization": "asks for the notification permission ahead of the first notification; Dart does not call it yet"
-        }
+        "macOSOnlyNativeToDart": [
+          "openSettings",
+          "windowPresentation"
+        ],
+        "nativeToDartWindowsOnly": {
+          "sessionEnding": "the macOS interface is never a portable copy whose VPN stops before a logout"
+        },
+        "errorCodes": [
+          "extension_uninstall_failed",
+          "startup_approval_required"
+        ],
+        "comment": "macOS ends the interface at logout and leaves the VPN to the network extension: no session-end cleanup is registered. setLaunchAtStartup answers startup_approval_required when the user turned the login item off in System Settings, and startup_update_failed for any other failure. quit takes an optional bool finishingDisconnect: true hides the window and keeps the process until the next quit, for a minute at most, so that Dart finishes a Disconnect. networkExtensionError answers the error code of the activation submitted at launch once macOS has settled it, else null, and submits nothing. uninstallNetworkExtension disables on-demand, removes the VPN configuration and requests the system extension deactivation: null once it is done, \"restart_required\" when macOS finishes it at the next restart, extension_uninstall_failed when the configuration is gone but the extension stays (any other error: failed). windowPresentation answers {visible, increaseContrast, reduceMotion} and is then sent to Dart with the same map at every change; openSettings is the Settings item of the application menu; setMenuTitles names the items of the menu bar, from a map of the keys of MenuTitles (AppLifecycle.swift) to their titles. notificationAuthorization answers granted, denied or not_determined; requestNotificationAuthorization asks the user once and answers the same, and after an earlier refusal opens the Notifications pane of System Settings; clearNotification removes the last delivered notification."
       }
     ]
   }

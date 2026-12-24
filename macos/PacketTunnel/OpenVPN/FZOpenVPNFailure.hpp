@@ -24,11 +24,21 @@ namespace fuzevpn::ovpn {
 
 // Map a Core event name (or terminal status name) to a public failure code.
 // The detail text is only searched, never retained. Rule order and strings
-// are those of the Windows ClassifyOpenVpnCoreEvent.
+// are those of the Windows ClassifyOpenVpnCoreEvent, after the refusal of a
+// data channel cipher (DataCipherFilters) and the server's own refusals.
 inline const char *ClassifyOpenVpnCoreEvent(std::string_view name, std::string_view detail = {}) {
     const auto contains = [](std::string_view text, std::string_view part) {
         return text.find(part) != std::string_view::npos;
     };
+    if (contains(detail, "rejected pushed option: cipher"))
+        return "openvpn_profile_crypto_failed";
+    // Sent inside the secure session, which is therefore established. The
+    // detail is the server's text: the rules below would read it as a local
+    // error.
+    if (name == "AUTH_FAILED")
+        return "openvpn_auth_failed";
+    if (name == "CLIENT_HALT" || name == "CLIENT_RESTART")
+        return "openvpn_client_halted";
     if (contains(detail, "dco_compatibility"))
         return "openvpn_dco_profile_incompatible";
     if (contains(detail, "cannot acquire TAP handle") || contains(detail, "DeviceIoControl(") ||
@@ -90,12 +100,21 @@ inline const char *ClassifyOpenVpnAttemptFailure(std::string_view progress, TunA
     return nullptr;
 }
 
+// Core starts a new session by itself after this error. It does so after
+// other errors too (TRANSPORT_ERROR, TUN_ERROR), but those are local: a first
+// attempt reports them at once. A pushed option that the profile refuses
+// arrives under the same name, and would be refused again.
+inline bool OpenVpnServerRestart(std::string_view name, std::string_view detail) {
+    return name == "CLIENT_RESTART" && detail.find("rejected pushed option") == std::string_view::npos;
+}
+
 // Caller provides synchronization. CONNECTED counts only once the tunnel
 // settings of the attempt are applied (protection_ready).
 struct OpenVpnConnectionState {
     bool connected = false;
     bool terminal = false;
-    void Event(std::string_view name, bool error, bool fatal, bool protection_ready = true) {
+    void Event(std::string_view name, bool error, bool fatal, bool protection_ready = true,
+               bool server_restart = false) {
         if (name == "CONNECTED") {
             connected = protection_ready && !error && !fatal;
             terminal = !connected;
@@ -103,7 +122,7 @@ struct OpenVpnConnectionState {
                    name == "RESUME" || error || fatal) {
             connected = false;
         }
-        if (name == "DISCONNECTED" || error || fatal) terminal = true;
+        if (name == "DISCONNECTED" || (error && !server_restart) || fatal) terminal = true;
     }
     void Complete() {
         connected = false;
@@ -156,7 +175,8 @@ inline const char *SafeOpenVpnFailure(std::string_view value) {
              "openvpn_adapter_failed", "openvpn_transport_failed", "openvpn_profile_crypto_failed",
              "openvpn_local_identity_mismatch", "openvpn_local_identity_failed",
              "openvpn_certificate_validation_failed", "openvpn_certificate_expired",
-             "certificate_invalid", "openvpn_tls_handshake_failed", "openvpn_client_config_failed",
+             "certificate_invalid", "openvpn_tls_handshake_failed", "openvpn_auth_failed",
+             "openvpn_client_halted", "openvpn_client_config_failed",
              "openvpn_dns_configuration_failed", "openvpn_network_configuration_failed",
              "openvpn_dco_profile_incompatible", "network_protection_failed",
              "openvpn_stop_timeout", "openvpn_cleanup_failed"}) {

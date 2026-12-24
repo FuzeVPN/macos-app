@@ -4,10 +4,10 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'diagnostic_log.dart';
+import 'diagnostic_trace_vocabulary.dart';
 import 'diagnostics_models.dart';
+import 'platform_features.dart';
 import 'runtime_storage_diagnostics.dart';
-import 'windows_update_models.dart';
-import 'windows_update_trace_codes.dart';
 
 /// Reads the two fixed application trace files for a local diagnostic export.
 /// File contents are untrusted: only the application's closed trace vocabulary
@@ -166,78 +166,129 @@ class LocalDiagnosticTrace {
       final key = part.substring(0, separator);
       final value = part.substring(separator + 1);
       if (values.containsKey(key)) return null;
-      final allowed = _identifiers[key];
-      if (allowed != null) {
-        if (!allowed.contains(value)) return null;
+      if (DiagnosticTraceVocabulary.identifiers.containsKey(key)) {
+        if (!DiagnosticTraceVocabulary.accepts(key, value)) return null;
+        values[key] = value;
+      } else if (key == DiagnosticTraceVocabulary.serverRequestIdField) {
+        if (!DiagnosticTraceVocabulary.serverRequestId.hasMatch(value)) {
+          return null;
+        }
         values[key] = value;
       } else {
-        final range = _numbers[key];
-        if (range == null || !RegExp(r'^-?\d{1,11}$').hasMatch(value)) {
-          return null;
-        }
-        final number = int.tryParse(value);
-        if (number == null || number < range.$1 || number > range.$2) {
-          return null;
-        }
+        if (!RegExp(r'^-?\d{1,11}$').hasMatch(value)) return null;
+        final number = int.parse(value);
+        if (!DiagnosticTraceVocabulary.inRange(key, number)) return null;
         values[key] = number;
       }
     }
+    // Free of any closed list, the reference stays in the trace file.
+    values.remove(DiagnosticTraceVocabulary.serverRequestIdField);
     return sanitizeEvent(values);
   }
 
-  /// Convert validated local references to the closed Windows support v1
-  /// vocabulary. The original trace is kept on the device.
+  /// The event as the complete diagnostic carries it, or null when it stays in
+  /// the local trace. A report that can be sent keeps to the closed version-1
+  /// support vocabulary: its server refuses a whole report for one other word.
+  /// Without delivery ([PlatformFeatures.diagnosticReports]), the document is
+  /// read as it is and keeps the exact local words.
   static Map<String, Object?>? supportEvent(Map<Object?, Object?> input) {
     final event = sanitizeEvent(input);
     if (event == null || event['area'] == 'amneziawg') return null;
-    final stage = event['stage'];
-    if (runtimeStorageStages.contains(stage) ||
-        secureStoreStages.contains(stage)) {
-      event['stage'] = 'storage';
-    } else if (stage == 'device_binding_storage') {
-      event['stage'] = 'stored_device_binding';
+    if (!PlatformFeatures.diagnosticReports) return event;
+    event.updateAll((field, value) => _reportWords[field]?[value] ?? value);
+    if (event['event'] == DiagnosticTraceVocabulary.redacted ||
+        event['area'] == DiagnosticTraceVocabulary.redacted ||
+        _unreportedEvents.contains(event['event'])) {
+      return null;
     }
-    switch (event['event']) {
-      case 'device_binding_failed':
-      case 'openvpn_profile_release_failed':
-      case 'profile_pending_exhausted':
-        event['event'] = 'failed';
-      case 'native_connect_cancelled':
-        event['event'] = 'cancelled';
-      case 'openvpn_profile_release_started':
-        event['event'] = 'started';
-      case 'openvpn_profile_release_completed':
-        event['event'] = 'completed';
-      case 'openvpn_profile_release_required':
-      case 'profile_pending_wait':
-        return null;
-    }
-    final code = event['code'];
-    if (code == 'connection_cancelled') {
-      event['code'] = 'cancelled';
-    } else if (deviceEnrollmentTraceCodes.contains(code) ||
-        _localUpdateCodes.contains(code)) {
-      event.remove('code');
-    }
+    event.removeWhere(
+      (field, value) =>
+          field == 'os_error' ||
+          (_unreportedWords[field]?.contains(value) ?? false),
+    );
     return event;
   }
 
-  static const _localUpdateCodes = {
-    'check',
-    'prepare',
-    'install',
-    'discard',
-    'installed',
-    'portable',
-    'idle',
-    'checking',
-    'downloading',
-    'installing',
-    'launched',
-    'error',
-    'disabled_for_testing',
-    'noupdate',
-    'disabledfortesting',
+  /// Local words that have an equivalent in the version-1 vocabulary.
+  static final _reportWords = <String, Map<String, String>>{
+    'area': {'app': 'runtime_state'},
+    'event': {
+      'device_binding_failed': 'failed',
+      'discarded': 'skipped',
+      'finished': 'completed',
+      'native_connect_cancelled': 'cancelled',
+      'openvpn_profile_release_completed': 'completed',
+      'openvpn_profile_release_failed': 'failed',
+      'openvpn_profile_release_started': 'started',
+      'profile_pending_exhausted': 'failed',
+      'profile_read_failed': 'failed',
+      'profile_revocation_failed': 'failed',
+      'uncaught_error': 'error',
+    },
+    'stage': {
+      for (final stage in runtimeStorageStages) stage: 'storage',
+      for (final stage in secureStoreStages) stage: 'storage',
+      for (final stage in DiagnosticTraceVocabulary.firewallStages)
+        stage: 'guard_verify',
+      'device_binding_storage': 'stored_device_binding',
+      'openvpn_native_exception': 'tunnel_start',
+      'preferences_ipv4_only': 'preferences_security',
+    },
+    'code': {
+      for (final code in [
+        'tunnel_active',
+        ...macOSExtensionTraceCodes,
+        ...nativeTunnelTraceCodes,
+      ])
+        code: diagnosticCode(code),
+      'connection_cancelled': 'cancelled',
+      'diagnostic_cancelled': 'cancelled',
+    },
+  };
+
+  /// Steps that no version-1 event describes.
+  static const _unreportedEvents = {
+    'openvpn_profile_release_required',
+    'profile_pending_wait',
+    'stopped_outside_app',
+  };
+
+  /// Local words without a version-1 equivalent: the event goes without them.
+  static final _unreportedWords = <String, Set<String>>{
+    'stage': {
+      DiagnosticTraceVocabulary.redacted,
+      ...DiagnosticTraceVocabulary.macOSFailureStages,
+      'amneziawg_profile_refresh',
+      'extension_uninstall',
+      'flutter_framework',
+      'platform_dispatcher',
+      'preferences_menu_bar_icon',
+      'server_authorization',
+    },
+    'code': {
+      DiagnosticTraceVocabulary.redacted,
+      ...deviceEnrollmentTraceCodes,
+      'check',
+      'prepare',
+      'install',
+      'discard',
+      'installed',
+      'portable',
+      'idle',
+      'checking',
+      'downloading',
+      'installing',
+      'launched',
+      'error',
+      'disabled_for_testing',
+      'noupdate',
+      'disabledfortesting',
+    },
+    'error_kind': {DiagnosticTraceVocabulary.redacted},
+    'reason': {
+      DiagnosticTraceVocabulary.redacted,
+      ...DiagnosticLog.serverAuthorizationReasons,
+    },
   };
 
   /// Revalidate events including queued reports read from disk.
@@ -258,352 +309,23 @@ class LocalDiagnosticTrace {
       final key = entry.key;
       final value = entry.value;
       if (key == 'timestamp') continue;
-      final identifiers = _identifiers[key];
-      if (identifiers != null) {
-        if (value is! String || !identifiers.contains(value)) return null;
-      } else {
-        final range = _numbers[key];
-        if (range == null ||
-            value is! int ||
-            value < range.$1 ||
-            value > range.$2) {
-          return null;
-        }
-      }
+      if (key is! String) return null;
+      final accepted = switch (value) {
+        String() => DiagnosticTraceVocabulary.accepts(key, value),
+        int() => DiagnosticTraceVocabulary.inRange(key, value),
+        _ => false,
+      };
+      if (!accepted) return null;
     }
     // Fixed insertion order deduplicates the same event even when an injected
     // file has reordered its fields.
     return {
       'timestamp': timestamp.toIso8601String(),
-      for (final key in [..._identifiers.keys, ..._numbers.keys])
+      for (final key in [
+        ...DiagnosticTraceVocabulary.identifiers.keys,
+        ...DiagnosticTraceVocabulary.numbers.keys,
+      ])
         if (input.containsKey(key)) key: input[key],
     };
   }
-
-  static const _numbers = <String, (int, int)>{
-    'duration_ms': (0, 86400000),
-    'windows_error': (-0x80000000, 0xffffffff),
-    'tls_error': (-0x80000000, 0x7fffffff),
-    'trust_status': (0, 0xffffffff),
-    'http_status': (100, 599),
-    'request_id': (1, 0x7fffffff),
-    'connection_id': (1, 0x7fffffff),
-    'attempt': (1, 32),
-    'count': (0, 1000000),
-    'bytes': (0, 0x7fffffff),
-  };
-
-  // Inventory of literal identifiers emitted by DiagnosticLog.record,
-  // AppController's phase helpers and WindowsUpdateController's phase helpers.
-  // Do not replace these sets with a character-pattern check: even a
-  // syntactically valid identifier can contain a credential or account name.
-  static final _identifiers = <String, Set<String>>{
-    'area': {
-      'account',
-      'amneziawg',
-      'api_request',
-      'api_transport',
-      'devices',
-      'locations',
-      'network',
-      'openvpn',
-      'runtime_state',
-      'startup',
-      'storage',
-      'tls_trust',
-      'update',
-      'wireguard',
-    },
-    'event': {
-      'manual_installation_required',
-      'api_activation_received',
-      'api_configuration_received',
-      'api_enrollment_failed',
-      'attempt_failed',
-      'begin',
-      'body_completed',
-      'body_failed',
-      'body_started',
-      'cancelled',
-      'certificate_renewal_failed',
-      'check_succeeded',
-      'completed',
-      'connection_failed',
-      'connection_started',
-      'deferred',
-      'device_binding_failed',
-      'device_enrollment_started',
-      'disconnect_acknowledged',
-      'disconnect_failed',
-      'disconnect_started',
-      'disconnect_state_recovered',
-      'error',
-      'failed',
-      'fallback',
-      'headers_completed',
-      'identity_reset_completed',
-      'identity_reset_failed',
-      'identity_reset_started',
-      'ipv6_enrollment_fallback',
-      'ipv6_profile_fallback',
-      'json_completed',
-      'json_failed',
-      'json_started',
-      'local_identity_ready',
-      'migration_tunnel_suspend_started',
-      'migration_tunnel_suspend_succeeded',
-      'native_connect_acknowledged',
-      'native_connect_cancelled',
-      'native_connect_failed',
-      'native_connect_started',
-      'native_resolution_completed',
-      'native_resolution_failed',
-      'native_resolution_started',
-      'native_state_recovered',
-      'network_protection_prepare_failed',
-      'network_protection_prepare_started',
-      'network_protection_prepare_succeeded',
-      'open_completed',
-      'open_started',
-      'openvpn_profile_release_completed',
-      'openvpn_profile_release_failed',
-      'openvpn_profile_release_required',
-      'openvpn_profile_release_started',
-      'profile_enrollment_started',
-      'profile_pending_exhausted',
-      'profile_pending_wait',
-      'rejected',
-      'resolution_completed',
-      'resolver_cache_hit',
-      'response_received',
-      'send_started',
-      'skipped',
-      'socket_failed',
-      'started',
-      'tcp_completed',
-      'tcp_started',
-      'tls_completed',
-      'tls_retry_started',
-      'tls_started',
-      'trusted',
-      'windows_trust_completed',
-      'windows_trust_failed',
-      'windows_trust_rejected',
-      'windows_trust_started',
-      'artifact_comparison_completed',
-      'artifact_comparison_started',
-      'compatibility_completed',
-      'compatibility_started',
-      'discard_skipped',
-      'distribution_completed',
-      'distribution_failed',
-      'distribution_started',
-      'environment_architecture',
-      'environment_cached',
-      'environment_distribution',
-      'operation_coalesced',
-      'operation_completed',
-      'operation_failed',
-      'operation_skipped',
-      'operation_started',
-      'package_comparison_completed',
-      'package_comparison_failed',
-      'package_comparison_started',
-      'package_support_completed',
-      'package_support_started',
-      'preinstall_skipped',
-      'prepared_environment_completed',
-      'prepared_environment_started',
-      'saved_session_storage_unavailable',
-      'saved_session_verification_pending',
-      'saved_session_verification_rejected',
-      'saved_session_verification_succeeded',
-      'version_comparison_completed',
-      'version_comparison_started',
-      for (final phase in _updatePhases)
-        for (final suffix in ['started', 'completed', 'failed'])
-          '${phase}_$suffix',
-      ..._runtimeStages,
-      for (final stage in _runtimeStages) '${stage}_failed',
-    },
-    'stage': {
-      ...runtimeStorageStages,
-      ...secureStoreStages,
-      'browser_auth_listener',
-      'browser_auth_open',
-      'browser_auth_callback',
-      'browser_auth_exchange',
-      'location_migration',
-      'resolution',
-      'tcp_connect',
-      'system_dns_and_tcp',
-      'account_authentication',
-      'local_identity',
-      'device_catalogue',
-      'native_snapshot',
-      'diagnostic_environment',
-      ...diagnosticStages,
-      ...WindowsUpdateFailure.diagnosticStages,
-      'certificate_renewal',
-      'catalogue_refresh',
-      'connectivity_listener',
-      'decode_response',
-      'device_binding_storage',
-      'extension_uninstall',
-      'device_catalogue_refresh',
-      'device_catalogue_session_storage',
-      'enrollment',
-      'initial_remote_data',
-      'initialize',
-      'native_preferences',
-      'native_resolution',
-      'network_check',
-      'network_protection_prepare',
-      'open_connection',
-      'openvpn_availability',
-      'preferences_auto_connect',
-      'preferences_favorites',
-      'preferences_language',
-      'preferences_menu_bar_icon',
-      'preferences_notifications',
-      'preferences_protocol',
-      'preferences_recent_locations',
-      'preferences_security',
-      'preferences_selected_location',
-      'preferences_theme',
-      'read_response',
-      'request',
-      'response_headers',
-      'runtime_observation',
-      'saved_session_recovery',
-      'saved_session_storage',
-      'send_request',
-      'session_validation',
-      'socket_read',
-      'socket_write',
-      'stored_device_binding',
-      'subscription_preflight',
-      'subscription_refresh',
-      'tls_handshake',
-      'windows_certificate_verification',
-      'windows_startup_preference',
-      'broker_connection',
-      'broker_write',
-      'broker_response',
-      ..._runtimeStages,
-    },
-    'code': {
-      ...diagnosticCodes,
-      ...browserAuthTraceCodes,
-      ...deviceEnrollmentTraceCodes,
-      'browser_auth_token',
-      'operation_cancelled',
-      'connection_cancelled',
-      ...WindowsUpdateTraceCodes.values,
-      'manual_installation',
-      'ready',
-      'api_resolver_invalid_response',
-      'runtime_detection_failed',
-      'runtime_owned_by_another_user',
-      'maintenance_in_progress',
-      'invalid_argument',
-      'unexpected_error',
-      'absent',
-      'access_allowed',
-      'access_denied',
-      'access_unknown',
-      'account',
-      'already_launched',
-      'arm64',
-      'automatic',
-      'automatic_revocation_recovery',
-      'available',
-      'cancelled',
-      'ca_chain',
-      'changed',
-      'checked',
-      'current_session',
-      'devices',
-      'device_operation',
-      'diagnostic_report',
-      'discarded',
-      'disposed',
-      'false',
-      'finished',
-      'initialized',
-      'ipv6_unavailable',
-      'locations',
-      'login',
-      'matched',
-      'newer',
-      'no_callback',
-      'no_release',
-      'no_saved_session',
-      'no_update',
-      'not_newer',
-      'not_prepared',
-      'observed',
-      'operation_in_progress',
-      'other',
-      'present',
-      'retained_protection',
-      'revalidated',
-      'runtime_not_ready',
-      'runtime_verification_pending',
-      'secure_defaults',
-      'server_certificate',
-      'session_unavailable',
-      'settled',
-      'subscription',
-      'superseded',
-      'supported',
-      'true',
-      'unavailable',
-      'unknown',
-      'unsupported',
-      'update_available',
-      'update_manifest',
-      'verification_pending',
-      'x64',
-    },
-    'family': {'ipv4', 'ipv6', 'system'},
-    'error_kind': {
-      'unexpected',
-      'structured',
-      'tls',
-      'socket',
-      'timeout',
-      'http_transport',
-      'native_bridge',
-      'format',
-      'storage',
-    },
-    'reason': DiagnosticLog.tlsFailureReasons,
-  };
-
-  static const _updatePhases = {
-    'environment',
-    'manifest',
-    'discard',
-    'download_prepare',
-    'preinstall',
-    'install_launch',
-  };
-  static const _runtimeStages = {
-    'startup_wireguard_connected',
-    'startup_openvpn_connected',
-    'startup_duplicate_openvpn_disconnect',
-    'startup_protection_owner',
-    'startup_state_commit',
-    'startup_wireguard_protection_snapshot',
-    'startup_openvpn_protection_snapshot',
-    'startup_wireguard_protection_fallback',
-    'startup_openvpn_protection_fallback',
-    'recovery_wireguard_connected',
-    'recovery_openvpn_connected',
-    'recovery_wireguard_protection_snapshot',
-    'recovery_openvpn_protection_snapshot',
-    'recovery_wireguard_protection_fallback',
-    'recovery_openvpn_protection_fallback',
-  };
 }

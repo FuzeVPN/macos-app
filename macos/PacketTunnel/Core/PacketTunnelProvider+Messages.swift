@@ -15,10 +15,6 @@ import os
 extension PacketTunnelProvider {
     /// Requests waiting on the work queue before `broker_busy` (as PB).
     static let maximumQueuedRequests = 64
-    /// Upper bound of one engine call; the application gives up after 80 s.
-    static let engineCallTimeout: TimeInterval = 150
-    /// Provider-resolved API addresses are reused for this long.
-    static let apiAddressLifetimeMs: UInt64 = 300_000
     /// The encoded `session.trace` reply must fit in one message.
     static let maximumTraceLogBytes = 60 * 1024
 
@@ -28,7 +24,6 @@ extension PacketTunnelProvider {
         TunnelMethod.wireguard("prepareConnection"),
         TunnelMethod.wireguard("prepareAmneziaWgConnection"),
         TunnelMethod.openvpn("prepareConnection"),
-        TunnelMethod.sessionStandby,
     ]
 
     /// IsCancellableConnectMethod.
@@ -43,24 +38,29 @@ extension PacketTunnelProvider {
         "openvpn.importAndConnect",
     ]
 
-    /// Requests after which no restore record may survive: an explicit
-    /// disconnect, an engine stop for an identity change, or an identity or
-    /// profile removal.
-    static let recordClearingMethods: Set<String> = [
+    /// Requests that end a connection or remove its identity: an explicit
+    /// disconnect, an engine stop before another connection, an identity or
+    /// profile removal. RestorePolicy.clearsRecord names the restore record
+    /// each one ends.
+    static let endingMethods: Set<String> = [
         "wireguard.disconnect", "openvpn.disconnect",
         "wireguard.suspendForMigration", "openvpn.suspendForMigration",
         "wireguard.resetIdentity", "wireguard.recreateIdentityForAccount",
         "wireguard.resetAmneziaWgIdentity", "openvpn.deleteProfile",
     ]
 
+    /// How long a released session waits for the application's stop.
+    static let releasedSessionGrace: TimeInterval = 5
+
     /// The application's explicit Disconnect: a release (RestorePolicy).
     static let releasingMethods: Set<String> = ["wireguard.disconnect", "openvpn.disconnect"]
 
     /// Requests after which the application drives the recovery, or no
-    /// record remains: a pending replay of the restore record stops.
+    /// record may remain: a pending replay of the restore record stops, also
+    /// while it runs.
     static func takesOverRecovery(_ method: String) -> Bool {
         prepareMethods.contains(method) || cancellableMethods.contains(method) ||
-            recordClearingMethods.contains(method)
+            endingMethods.contains(method)
     }
 
     /// Refused while AmneziaWG runs (PB Dispatch).
@@ -71,8 +71,7 @@ extension PacketTunnelProvider {
     /// Requests that write no broker stage (status reads and counters are
     /// polled; Windows answers them outside Dispatch or quietly).
     static func isQuiet(_ method: String) -> Bool {
-        (method.hasPrefix("session.") && method != TunnelMethod.sessionStandby) ||
-            method.hasSuffix(".trafficStatistics") || method.hasSuffix(".cancelConnect")
+        method.hasPrefix("session.") || method.hasSuffix(".trafficStatistics") || method.hasSuffix(".cancelConnect")
     }
 
     static func unknownMethod(_ id: String) -> TunnelReply {
@@ -98,7 +97,7 @@ extension PacketTunnelProvider {
     func isConcurrent(_ method: String) -> Bool {
         switch method {
         case TunnelMethod.sessionStatus, TunnelMethod.sessionSnapshot, TunnelMethod.sessionTrace,
-             TunnelMethod.wireguard("resolveApiAddresses"):
+             TunnelMethod.sessionRestarting, TunnelMethod.wireguard("resolveApiAddresses"):
             return true
         default:
             if method.hasSuffix(".cancelConnect") || method.hasSuffix(".trafficStatistics") { return true }
@@ -119,6 +118,7 @@ extension PacketTunnelProvider {
             }
             return
         }
+        noteApplicationRequest()
         if isConcurrent(request.method) {
             statusQueue.async { [weak self] in
                 guard let self = self else {
@@ -129,10 +129,22 @@ extension PacketTunnelProvider {
             }
             return
         }
+        let takesOver = PacketTunnelProvider.takesOverRecovery(request.method)
         stateLock.lock()
         let accepted = pendingSerial < PacketTunnelProvider.maximumQueuedRequests
         if accepted { pendingSerial += 1 }
-        if accepted && PacketTunnelProvider.takesOverRecovery(request.method) { replayPending = false }
+        if accepted && takesOver {
+            pendingTakeovers += 1
+            replayPending = false
+            if replayInFlight {
+                // The replay ahead of this request ends at once, whatever
+                // its family. Under `stateLock`: the token is the replay's
+                // for as long as `replayInFlight` holds, and a replay that
+                // has not armed it yet reads `replayInterrupted`.
+                replayInterrupted = true
+                cancellation.request()
+            }
+        }
         stateLock.unlock()
         guard accepted else {
             DispatchQueue.global(qos: .userInitiated).async {
@@ -148,21 +160,25 @@ extension PacketTunnelProvider {
             self.processSerial(request) { reply in
                 self.stateLock.lock()
                 self.pendingSerial -= 1
+                if takesOver { self.pendingTakeovers -= 1 }
                 self.stateLock.unlock()
                 completion(reply)
             }
+            if takesOver { self.followStandby() }
         }
     }
 
     /// Serves one request on the work queue (application messages, the
     /// start request and the restore record). Returns once it is complete,
     /// so the queue serializes engine operations like Windows' tunnel_mutex.
-    func processSerial(_ request: TunnelRequest, completion: (TunnelReply) -> Void) {
+    /// `acceptedBefore`: the restore record, a request that the server
+    /// authorization gate accepted when it connected.
+    func processSerial(_ request: TunnelRequest, acceptedBefore: Bool = false, completion: (TunnelReply) -> Void) {
         if isStopping {
             // Nothing starts once the session stops; a Disconnect still
             // releases.
-            if PacketTunnelProvider.recordClearingMethods.contains(request.method) {
-                restoreRecord.delete()
+            if PacketTunnelProvider.endingMethods.contains(request.method) {
+                clearRestoreRecord(after: request.method)
                 if PacketTunnelProvider.releasingMethods.contains(request.method) { ledger.markReleased() }
                 completion(.success(request.id))
             } else {
@@ -175,39 +191,31 @@ extension PacketTunnelProvider {
         let method = request.method
         let quiet = PacketTunnelProvider.isQuiet(method)
         if !quiet { localTrace.stage("request_decoded") }
-        localTrace.operation(method, state: "started")
-        let reply = route(request)
-        if !reply.ok, let error = reply.error { localTrace.diagnostic(method, code: error.code) }
-        localTrace.operation(method, state: reply.ok ? "succeeded" : "failed")
-        completion(reply)
-    }
-
-    /// Calls one controller and waits for its reply (bounded).
-    func call(_ controller: EngineController, _ request: TunnelRequest,
-              timeout: TimeInterval = PacketTunnelProvider.engineCallTimeout) -> TunnelReply {
-        let slot = WireGuardWaitSlot<TunnelReply>()
-        controller.handle(request) { reply in
-            slot.fill(reply)
-        }
-        if let answered = slot.wait(timeout: timeout), let reply = answered {
-            return reply
-        }
-        TunnelLog.provider.error("provider engine_call_timeout")
-        return .failure(request.id, TunnelError("tunnel_failure", details: ["stage": .string("provider_timeout")]))
+        completion(routeTraced(request, acceptedBefore: acceptedBefore))
     }
 
     // MARK: Serial requests (PB Dispatch)
 
-    private func route(_ original: TunnelRequest) -> TunnelReply {
+    /// `route`, with the operation and its failure in the native trace.
+    private func routeTraced(_ request: TunnelRequest, acceptedBefore: Bool) -> TunnelReply {
+        localTrace.operation(request.method, state: "started")
+        let reply = route(request, acceptedBefore: acceptedBefore)
+        if !reply.ok, let error = reply.error { localTrace.diagnostic(request.method, error: error) }
+        localTrace.operation(request.method, state: reply.ok ? "succeeded" : "failed")
+        return reply
+    }
+
+    private func route(_ original: TunnelRequest, acceptedBefore: Bool) -> TunnelReply {
         var request = original
         let method = request.method
-        if method == TunnelMethod.sessionStandby { return standby(request) }
+        if method == TunnelMethod.sessionRenewStealth { return renewStealth(request) }
         if method.hasPrefix("session.") { return answerConcurrent(request) }
         guard let controller = controller(for: method) else { return PacketTunnelProvider.unknownMethod(request.id) }
 
         // Audit M4: the provider, not only the application, decides whether
         // a connect request names an acceptable server configuration.
-        switch ServerAuthorization.gate(method: method, arguments: request.args) {
+        let policy = ServerAuthorization.productionPolicy(acceptedBefore: acceptedBefore)
+        switch ServerAuthorization.gate(method: method, arguments: request.args, policy: policy) {
         case .rejected(let error):
             return .failure(request.id, error)
         case .sanitized(let arguments):
@@ -221,20 +229,21 @@ extension PacketTunnelProvider {
                 "tunnel_active", message: "Stop the AmneziaWG tunnel before connecting OpenVPN."))
         }
 
-        let ownerBefore = currentOwner
         if let reply = prepareSession(for: request) { return reply }
 
         let family = method.hasPrefix(TunnelMethod.wireguardPrefix) ? "wireguard" : "openvpn"
         let cancellable = PacketTunnelProvider.cancellableMethods.contains(method)
         if cancellable {
+            forgetRecordOfAnotherAccount(than: request)
             cancellation.begin()
             stateLock.lock()
             cancellableFamily = family
             connectInFlight = true
+            if replayInFlight && replayInterrupted { cancellation.request() }
             stateLock.unlock()
         }
         localTrace.stage("\(family)_dispatch")
-        let reply = call(controller, request)
+        let reply = controller.handle(request)
         localTrace.stage("\(family)_complete")
         if cancellable {
             stateLock.lock()
@@ -243,7 +252,7 @@ extension PacketTunnelProvider {
             stateLock.unlock()
             cancellation.end()
         }
-        updateRestoreRecord(after: request, reply: reply, ownerBefore: ownerBefore)
+        updateRestoreRecord(after: request, reply: reply)
         if method.hasSuffix(".reconnect"), reply.ok, reply.result?.boolValue == false, !isStopping,
            let replay = restoreFallback(for: request) {
             // A session restarted without the application has no reconnect
@@ -252,7 +261,8 @@ extension PacketTunnelProvider {
             // connect; a cancellation or a stop of the session is answered
             // as such, never as nothing to resume.
             TunnelLog.provider.info("provider reconnect_from_record")
-            let replayed = route(replay)
+            localTrace.record(area: "broker", event: "restore_started")
+            let replayed = routeTraced(replay, acceptedBefore: true)
             if replayed.ok { return .success(request.id, .bool(true)) }
             TunnelLog.provider.error(
                 "provider reconnect_from_record_failed \(replayed.error?.code ?? "unknown", privacy: .public)")
@@ -268,9 +278,11 @@ extension PacketTunnelProvider {
     /// The restore record, when a reconnect behind the kill switch names the
     /// identity it was saved for. Only WireGuard and OpenVPN: Stealth
     /// resumes through the application's full connect, AmneziaWG from its
-    /// saved profile. The reconnect's IPv4-only choice applies.
+    /// saved profile. The protection is that of the prepare that came
+    /// before, with the reconnect's IPv4-only choice.
     private func restoreFallback(for request: TunnelRequest) -> TunnelRequest? {
-        guard options.current.killSwitch, var record = restoreRecord.load() else { return nil }
+        let protection = options.current.resumed(by: ArgumentMap(request.args))
+        guard protection.killSwitch, let record = restoreRecord.load() else { return nil }
         var sameIdentity = false
         switch (request.method, record.method) {
         case ("wireguard.reconnect", "wireguard.connect"):
@@ -293,12 +305,18 @@ extension PacketTunnelProvider {
             break
         }
         guard sameIdentity else { return nil }
-        if let ipv4Only = ArgumentMap(request.args)?.values["ipv4Only"]?.boolValue,
-           var arguments = record.args?.objectValue {
-            arguments["ipv4Only"] = .bool(ipv4Only)
-            record.args = .object(arguments)
+        return RestorePolicy.replay(of: record, protection: protection.arguments)
+    }
+
+    /// The record outlives the attempts of its own account only: when those
+    /// of another account fail, the Mac must not return to the connection of
+    /// the first one.
+    private func forgetRecordOfAnotherAccount(than request: TunnelRequest) {
+        guard let account = RestorePolicy.account(of: request),
+              let kept = restoreRecord.load().flatMap({ RestorePolicy.account(of: $0) }), kept != account else {
+            return
         }
-        return record
+        restoreRecord.delete()
     }
 
     /// Session-level part of a request before its controller sees it. A
@@ -341,15 +359,11 @@ extension PacketTunnelProvider {
         }
         let newOwner: TunnelOwner = openVpnOwner ? .openvpn : amneziaWg ? .amneziawg : stealth ? .stealth : .wireguard
         stateLock.lock()
-        let inStandby = phase == .standby && !engineRunning
-        let previousOwner = owner
+        let running = engineRunning
         stateLock.unlock()
-        guard inStandby else { return nil }
+        guard !running else { return nil }
         options.current = protection
-        if newOwner != previousOwner {
-            restoreRecord.delete()
-            setOwner(newOwner)
-        }
+        setOwner(newOwner)
         if let error = enterStandbyAndWait() {
             if openVpnOwner {
                 return .failure(request.id, TunnelError(
@@ -380,52 +394,29 @@ extension PacketTunnelProvider {
         return nil
     }
 
-    /// session.standby: enters standby without a connection. Arguments are
-    /// the protection options (plus an optional `owner`); without arguments
-    /// the options saved in providerConfiguration are used. Running engines
-    /// are stopped, the session is kept.
-    private func standby(_ request: TunnelRequest) -> TunnelReply {
-        let newOwner: TunnelOwner
-        let protection: SessionProtection
-        if let map = ArgumentMap(request.args) {
-            guard let decoded = SessionProtection.decode(map) else {
-                return .failure(request.id, WireGuardFailure.invalidConfiguration.error())
-            }
-            protection = decoded
-            if map.has("owner") {
-                guard let text = map.string("owner"), let parsed = TunnelOwner(rawValue: text) else {
-                    return .failure(request.id, WireGuardFailure.invalidConfiguration.error())
-                }
-                newOwner = parsed
-            } else {
-                newOwner = currentOwner
-            }
-        } else if request.args == nil || request.args?.isNull == true {
-            let persisted = persistedConfiguration()
-            newOwner = persisted.0
-            protection = persisted.1
-        } else {
-            return .failure(request.id, WireGuardFailure.invalidConfiguration.error())
-        }
-        for controller in controllers where controller.isEngineRunning {
-            stopController(controller)
-        }
-        options.current = protection
-        if newOwner != currentOwner {
-            restoreRecord.delete()
-            setOwner(newOwner)
-        }
-        if let error = enterStandbyAndWait() { return .failure(request.id, error) }
-        return .success(request.id)
-    }
-
     // MARK: Restore record (DESIGN.md 2.6)
 
-    private func updateRestoreRecord(after request: TunnelRequest, reply: TunnelReply, ownerBefore: TunnelOwner) {
-        let method = request.method
-        if PacketTunnelProvider.recordClearingMethods.contains(method) {
+    /// Deletes the record when `method`, one of `endingMethods`, ends the
+    /// connection it holds. A Disconnect does not have to read it.
+    private func clearRestoreRecord(after method: String) {
+        if PacketTunnelProvider.releasingMethods.contains(method) {
             restoreRecord.delete()
-            if PacketTunnelProvider.releasingMethods.contains(method) { ledger.markReleased() }
+        } else if let record = restoreRecord.load(), RestorePolicy.clearsRecord(method, of: record.method) {
+            restoreRecord.delete()
+        }
+    }
+
+    /// The record is the last connection that succeeded: only the next one
+    /// replaces it. An attempt that fails, also with another protocol or
+    /// another server, keeps it.
+    private func updateRestoreRecord(after request: TunnelRequest, reply: TunnelReply) {
+        let method = request.method
+        if PacketTunnelProvider.endingMethods.contains(method) {
+            clearRestoreRecord(after: method)
+            if PacketTunnelProvider.releasingMethods.contains(method) {
+                ledger.markReleased()
+                endReleasedSession()
+            }
             return
         }
         // A request that ends after the stop began leaves the record to the
@@ -446,21 +437,52 @@ extension PacketTunnelProvider {
             }
             return
         }
-        if reply.ok && method.hasSuffix(".reconnect") && reply.result?.boolValue == true,
-           let ipv4Only = ArgumentMap(request.args)?.values["ipv4Only"]?.boolValue {
-            // The record follows the IPv4-only choice of the reconnect.
-            if var record = restoreRecord.load(), var arguments = record.args?.objectValue,
-               arguments["ipv4Only"]?.boolValue != ipv4Only {
-                arguments["ipv4Only"] = .bool(ipv4Only)
-                record.args = .object(arguments)
-                if !restoreRecord.save(record) && !isStopping { restoreRecord.delete() }
+        if reply.ok && method.hasSuffix(".reconnect") {
+            // WireGuard and OpenVPN resume the connection of their record,
+            // or answer false. AmneziaWG also resumes from the application's
+            // saved profile, without any record or behind that of another
+            // protocol.
+            if reply.result?.boolValue == true, options.current.killSwitch, wireGuard.isAmneziaWgRunning,
+               let record = RestorePolicy.amneziaWgRecord(from: request, protection: options.current.arguments),
+               !restoreRecord.save(record) && !isStopping {
+                restoreRecord.delete()
             }
             return
         }
-        let ownerAfter = currentOwner
-        if ownerAfter != ownerBefore && ownerAfter != .none {
-            // Another engine family took the session.
+        // Turned off by a prepare, or by a connection that failed: no key
+        // is kept at rest without the kill switch.
+        if let map = ArgumentMap(request.args), !map.bool("killSwitch", default: true),
+           currentPhase != .tunnel {
             restoreRecord.delete()
+        }
+    }
+
+    /// The application renewed the access of the running Stealth tunnel: the
+    /// restore record takes its entry, for a replay without the application.
+    /// The tunnel keeps the one it connected with. A record that cannot be
+    /// written stays as it was.
+    private func renewStealth(_ request: TunnelRequest) -> TunnelReply {
+        guard let entries = request.args?["entries"]?.arrayValue, !entries.isEmpty,
+              entries.allSatisfy({ $0.objectValue.flatMap(StealthProfile.decode) != nil }) else {
+            return .failure(request.id, WireGuardFailure.invalidConfiguration.error())
+        }
+        if options.current.killSwitch, let record = restoreRecord.load(),
+           let renewed = RestorePolicy.renewStealth(record, with: request), restoreRecord.save(renewed) {
+            TunnelLog.provider.info("provider restore_record_renewed")
+        }
+        return .success(request.id)
+    }
+
+    /// The application stops the session as soon as its Disconnect is
+    /// answered. When it ended in between (a crash, a forced quit), nothing
+    /// else would lift the blocking standby: the session ends by itself
+    /// then, unless the application uses it again. On-demand's starts are
+    /// refused after a release, should macOS have refused to save it off.
+    private func endReleasedSession() {
+        workQueue.asyncAfter(deadline: .now() + PacketTunnelProvider.releasedSessionGrace) { [weak self] in
+            guard let self = self, self.ledger.isReleased, !self.isStopping else { return }
+            TunnelLog.provider.info("provider released_session_ended")
+            self.cancelTunnelWithError(nil)
         }
     }
 
@@ -477,12 +499,18 @@ extension PacketTunnelProvider {
             return .success(request.id, sessionSnapshot())
         case TunnelMethod.sessionTrace:
             return .success(request.id, traceReply(request.args))
+        case TunnelMethod.sessionRestarting:
+            stateLock.lock()
+            restartAnnouncedAtMs = MonotonicClock.nowMs()
+            stateLock.unlock()
+            TunnelLog.provider.info("provider restart_announced")
+            return .success(request.id)
         case TunnelMethod.wireguard("resolveApiAddresses"):
             return resolveApiAddresses(request)
         default:
             if method.hasSuffix(".cancelConnect") { return cancelConnect(request) }
             guard let controller = controller(for: method) else { return PacketTunnelProvider.unknownMethod(request.id) }
-            return call(controller, request, timeout: 10)
+            return controller.handle(request)
         }
     }
 
@@ -494,11 +522,11 @@ extension PacketTunnelProvider {
         let currentPhase = phase
         let running = engineRunning
         var healthy = peerHealthy
+        let unrouted = splitRangesUnrouted
         let inFlight = connectInFlight
         stateLock.unlock()
         if currentOwner.isWireGuardFamily && currentPhase == .tunnel && running,
            let observed = wireGuard.observePeerHealth() {
-            updatePeerHealth(observed)
             healthy = observed
         }
         let protection = options.current
@@ -510,7 +538,8 @@ extension PacketTunnelProvider {
             engineRunning: running,
             peerHealthy: running ? healthy : nil,
             connectInFlight: inFlight || cancellation.isInFlight,
-            relayPort: relay.activePort
+            relayPort: relay.activePort,
+            splitTunnelRangesUnrouted: currentPhase == .tunnel && running ? unrouted : nil
         )
         return PacketTunnelProvider.jsonValue(status) ?? .null
     }
@@ -525,7 +554,7 @@ extension PacketTunnelProvider {
         stateLock.unlock()
         var cancelled = matches && cancellation.request()
         if let controller = controller(for: request.method), controller.concurrentMethods.contains(request.method) {
-            let reply = call(controller, request, timeout: 2)
+            let reply = controller.handle(request)
             if reply.ok, reply.result?["cancelled"]?.boolValue == true { cancelled = true }
         }
         return .success(request.id, .object(["cancelled": .bool(cancelled)]))
@@ -555,27 +584,20 @@ extension PacketTunnelProvider {
 
     /// wireguard.resolveApiAddresses (spec 14.5 #21, 14.11): while the kill
     /// switch blocks the session, the provider resolves the API host through
-    /// the physical network and offers the loopback relay.
+    /// the physical network and offers the loopback relay. Every request asks
+    /// the resolvers: the application keeps the answer for 30 s, and asks
+    /// again when no connection worked with it.
     private func resolveApiAddresses(_ request: TunnelRequest) -> TunnelReply {
         if currentPhase == .tunnel { return .success(request.id, .array([])) }
-        let now = MonotonicClock.nowMs()
-        stateLock.lock()
-        var addresses: [String]?
-        if let cached = apiAddresses, now &- cached.at < PacketTunnelProvider.apiAddressLifetimeMs {
-            addresses = cached.addresses
+        guard let addresses = resolver.resolveApiAddresses(ipv4Only: options.current.ipv4Only) else {
+            return .failure(request.id, TunnelError.stage("api_bootstrap_unavailable", "resolution"))
         }
-        stateLock.unlock()
-        if addresses == nil {
-            guard let resolved = resolver.resolveApiAddresses(ipv4Only: options.current.ipv4Only),
-                  !resolved.isEmpty else {
-                return .failure(request.id, TunnelError.stage("api_bootstrap_unavailable", "resolution"))
-            }
-            stateLock.lock()
-            apiAddresses = (addresses: resolved, at: MonotonicClock.nowMs())
-            stateLock.unlock()
-            addresses = resolved
+        guard let endpoint = relay.activate(addresses: addresses) else {
+            return .failure(request.id, TunnelError.stage("api_bootstrap_unavailable", "relay"))
         }
-        guard let port = relay.activate(addresses: addresses ?? []) else {
+        // The stop that began meanwhile may have released the relay already.
+        if isStopping {
+            relay.deactivate(release: true)
             return .failure(request.id, TunnelError.stage("api_bootstrap_unavailable", "relay"))
         }
         // A tunnel that came up meanwhile carries the API itself.
@@ -583,6 +605,6 @@ extension PacketTunnelProvider {
             relay.deactivate()
             return .success(request.id, .array([]))
         }
-        return .success(request.id, .array([.string("127.0.0.1:\(port)")]))
+        return .success(request.id, .array([.string(endpoint)]))
     }
 }

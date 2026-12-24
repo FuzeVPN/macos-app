@@ -3,8 +3,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/platform_features.dart';
+import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/main.dart';
+
+import 'support/desktop_platforms.dart';
 
 const preparationMessage =
     'La préparation OpenVPN continue. Le kill switch bloque le trafic jusqu’à la connexion ou une déconnexion explicite.';
@@ -178,6 +182,51 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
     app.dispose();
+  });
+
+  testWidgets('inclusion mode never claims to protect everything', (
+    tester,
+  ) async {
+    withHostPlatform(HostPlatform.macos);
+    final range = SplitTunnelRange.tryParse('198.51.100.0/24')!;
+    final inclusion = SplitTunnelSettings.disabled.copyWith(
+      enabled: true,
+      mode: SplitTunnelMode.include,
+      includedRanges: [range],
+    );
+    for (final (settings, partial) in [
+      (inclusion, true),
+      (inclusion.copyWith(includedRanges: const []), false),
+      (inclusion.copyWith(enabled: false), false),
+      (
+        inclusion.copyWith(
+          mode: SplitTunnelMode.exclude,
+          excludedRanges: [range],
+        ),
+        false,
+      ),
+    ]) {
+      final app = ConnectionUxController()
+        ..splitTunnel = settings
+        ..vpnStatus = VpnStatus.connected;
+      await tester.pumpWidget(FuzeVpnApp(controller: app));
+      await tester.pump();
+      expect(
+        find.text('Protection partielle'),
+        partial ? findsOneWidget : findsNothing,
+      );
+      expect(
+        find.text('Seules les adresses de votre liste passent par le VPN.'),
+        partial ? findsOneWidget : findsNothing,
+      );
+      expect(find.text('Protégé'), partial ? findsNothing : findsOneWidget);
+      expect(
+        find.text('Votre connexion est protégée par FuzeVPN.'),
+        partial ? findsNothing : findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      app.dispose();
+    }
   });
 
   testWidgets('the same migration message is shown only once', (tester) async {

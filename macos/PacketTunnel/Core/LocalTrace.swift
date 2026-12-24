@@ -2,9 +2,9 @@
 //
 // Native local trace of the extension, the macOS counterpart of the Windows
 // broker files native_diagnostic.log, native_last_error.txt,
-// native_last_operation.txt and native_stage.txt. Fixed vocabulary only:
-// identifiers are restricted to [A-Za-z0-9_.-] and numeric fields, so an
-// address, a key, a profile or a system error string can never be written.
+// native_last_operation.txt and native_stage.txt. Its words are those of
+// NativeTraceVocabulary, which the application's reader shares, and numbers:
+// an address, a key, a profile or a system error string can never be written.
 //
 // Lines use the Windows format so the Dart parser reads them unchanged:
 //   YYYY-MM-DDTHH:MM:SS.mmmZ area=<id> event=<id>[ code=<id>][ key=value...]\r\n
@@ -18,30 +18,6 @@ final class LocalTrace {
     static let maximumLineBytes = 4096
     static let maximumIdentifier = 80
     private static let rotateBytes: off_t = 256 * 1024
-
-    /// Broker stages written as area=broker (Windows WriteSafeStage).
-    static let stages: Set<String> = [
-        "broker_ready", "client_connected", "request_read", "client_authenticated",
-        "request_decoded", "wireguard_dispatch", "wireguard_complete", "openvpn_dispatch",
-        "openvpn_complete", "response_acknowledged", "shutdown_pending",
-        "shutdown_unconfirmed", "shutdown_complete",
-    ]
-
-    /// Operations recorded as <op>_started|succeeded|failed (WriteSafeOperation).
-    static let tracedOperations: Set<String> = [
-        "wireguard.connect", "wireguard.prepareConnection", "wireguard.disconnect",
-        "wireguard.prepareIdentityForAccount", "wireguard.recreateIdentityForAccount",
-        "wireguard.resetIdentity", "openvpn.importAndConnect", "openvpn.prepareConnection",
-        "openvpn.suspendForMigration", "openvpn.disconnect",
-    ]
-
-    /// Operations whose failure code is recorded (WriteSafeDiagnostic).
-    static let diagnosedOperations: Set<String> = [
-        "wireguard.connect", "wireguard.prepareConnection",
-        "wireguard.prepareIdentityForAccount", "wireguard.recreateIdentityForAccount",
-        "wireguard.resetIdentity", "openvpn.importAndConnect", "openvpn.prepareConnection",
-        "openvpn.suspendForMigration",
-    ]
 
     private let lock = NSLock()
     private var lines: [String] = []
@@ -80,59 +56,21 @@ final class LocalTrace {
         }
     }
 
-    /// Broker events of the closed vocabulary (diagnostics_local.cpp Event).
-    private static let brokerEvents: Set<String> = stages.union([
-        "service_install_failed", "connection_failed", "request_write_failed",
-        "response_unavailable", "response_ack_failed",
-    ])
-
-    private static let engineOperations = [
-        "connect", "prepareConnection", "disconnect", "prepareIdentityForAccount",
-        "recreateIdentityForAccount", "resetIdentity", "importAndConnect", "suspendForMigration",
-    ]
-
-    /// Whether `event` belongs to the contract's nativeTrace vocabulary for
-    /// `area`; anything else is never written.
-    static func isContractEvent(area: String, event: String) -> Bool {
-        switch area {
-        case "broker":
-            return brokerEvents.contains(event)
-        case "runtime":
-            return event == "runtime_detection_failed" || event == "runtime_status_unavailable"
-        case "wireguard", "openvpn":
-            if event == "native_error" || event == "connection_attempt_snapshot" { return true }
-            if area == "openvpn" && event == "cleanup_snapshot" { return true }
-            if area == "wireguard" && event == "config_removal_failed" { return true }
-            for operation in engineOperations {
-                for suffix in ["started", "succeeded", "failed"] where event == "\(operation)_\(suffix)" {
-                    return true
-                }
-            }
-            return false
-        default:
-            return false
-        }
-    }
-
-    private static func isErrorCode(_ code: String) -> Bool {
-        guard !code.isEmpty, code.utf8.count <= maximumIdentifier else { return false }
-        return code.utf8.allSatisfy { ($0 >= 0x61 && $0 <= 0x7a) || $0 == 0x5f }
-    }
-
     // MARK: Recording
 
-    /// One event. Invalid identifiers drop the event entirely.
-    func record(area: String, event: String, code: String? = nil) {
-        guard LocalTrace.isContractEvent(area: area, event: event) else { return }
-        if let code = code, !LocalTrace.isIdentifier(code) { return }
+    /// One event, with the code and the step of its failure. `once` does not
+    /// repeat the last line: macOS can ask for a session again and again.
+    func record(area: String, event: String, code: String? = nil, stage: String? = nil, once: Bool = false) {
+        guard NativeTraceVocabulary.isEvent(area: area, event) else { return }
         var text = "area=\(area) event=\(event)"
-        if let code = code { text += " code=\(code)" }
-        append(text)
+        if let code = code { text += " code=\(NativeTraceVocabulary.code(code))" }
+        if let stage = stage, NativeTraceVocabulary.isStage(stage) { text += " stage=\(stage)" }
+        append(text, once: once)
     }
 
     /// One event with numeric or identifier fields (attempt snapshots).
     func record(area: String, event: String, fields: [(String, String)]) {
-        guard LocalTrace.isContractEvent(area: area, event: event) else { return }
+        guard NativeTraceVocabulary.isEvent(area: area, event) else { return }
         var text = "area=\(area) event=\(event)"
         for (key, value) in fields {
             guard LocalTrace.isIdentifier(key), LocalTrace.isIdentifier(value) else { return }
@@ -143,40 +81,50 @@ final class LocalTrace {
 
     /// Broker stage (area=broker).
     func stage(_ name: String) {
-        guard LocalTrace.stages.contains(name) else { return }
+        guard NativeTraceVocabulary.brokerStages.contains(name) else { return }
         lock.lock()
         lastStage = name
         lock.unlock()
         record(area: "broker", event: name)
     }
 
-    /// Operation state for the traced operations.
+    /// Area and name of the methods whose operations are recorded, nil for
+    /// the others: session requests, and the status reads that are polled.
+    private static func operation(of method: String) -> (area: String, name: String)? {
+        guard let dot = method.firstIndex(of: ".") else { return nil }
+        let area = String(method[..<dot])
+        let name = String(method[method.index(after: dot)...])
+        guard area == "wireguard" || area == "openvpn",
+              NativeTraceVocabulary.engineOperations.contains(name) else { return nil }
+        return (area, name)
+    }
+
+    /// Operation state: started, succeeded or failed.
     func operation(_ method: String, state: String) {
-        guard LocalTrace.tracedOperations.contains(method),
-              ["started", "succeeded", "failed"].contains(state),
-              let dot = method.firstIndex(of: ".") else { return }
+        guard let operation = LocalTrace.operation(of: method),
+              NativeTraceVocabulary.operationStates.contains(state) else { return }
         lock.lock()
         lastOperation = "\(method)=\(state)"
         lock.unlock()
-        let area = String(method[method.startIndex..<dot])
-        let name = String(method[method.index(after: dot)...])
-        record(area: area, event: "\(name)_\(state)")
+        record(area: operation.area, event: "\(operation.name)_\(state)")
     }
 
-    /// Failure code of a diagnosed operation.
-    func diagnostic(_ method: String, code: String) {
-        guard LocalTrace.diagnosedOperations.contains(method), LocalTrace.isErrorCode(code),
-              let dot = method.firstIndex(of: ".") else { return }
+    /// Failure of an operation, with its code and its step.
+    func diagnostic(_ method: String, error: TunnelError) {
+        guard let operation = LocalTrace.operation(of: method) else { return }
         lock.lock()
-        lastError = "\(method)=\(code)"
+        lastError = "\(method)=\(NativeTraceVocabulary.code(error.code))"
         lock.unlock()
-        record(area: String(method[method.startIndex..<dot]), event: "native_error", code: code)
+        record(area: operation.area, event: "native_error", code: error.code,
+               stage: error.details?["stage"]?.stringValue)
     }
 
-    private func append(_ body: String) {
+    private func append(_ body: String, once: Bool = false) {
         let line = "\(formatter.string(from: Date())) \(body)\r\n"
         guard line.utf8.count <= LocalTrace.maximumLineBytes else { return }
         lock.lock()
+        defer { lock.unlock() }
+        if once, let last = lines.last, last.hasSuffix(" \(body)\r\n") { return }
         lines.append(line)
         lineBytes += line.utf8.count
         while lines.count > LocalTrace.maximumEvents || lineBytes > LocalTrace.maximumReplyBytes {
@@ -184,7 +132,6 @@ final class LocalTrace {
             truncated = true
         }
         writeToFile(line)
-        lock.unlock()
     }
 
     // MARK: Persistence (caller holds the lock)
@@ -207,6 +154,9 @@ final class LocalTrace {
 
     private func seedFromFile() {
         guard let url = fileURL else { return }
+        var previous = stat()
+        // The lines before a rotation are not read again.
+        truncated = lstat(url.path + ".previous", &previous) == 0
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return }
         defer { close(fd) }

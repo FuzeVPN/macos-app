@@ -60,7 +60,7 @@ jobs:
   scripts:
     name: Build scripts, pins and Xcode project
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,7 +70,7 @@ jobs:
       - name: Check shell syntax
         run: |
           set -euo pipefail
-          for script in tools/*.sh tools/lib/*.sh; do
+          for script in tools/*.sh tools/lib/*.sh tools/tests/*.sh; do
             bash -n "$script"
           done
 
@@ -79,9 +79,20 @@ jobs:
           set -euo pipefail
           python3 -I -m json.tool tools/dependency-pins.json > /dev/null
           python3 -I -m json.tool tools/engine-notices/review.json > /dev/null
-          python3 -I -m py_compile tools/engine-notices.py
-          # macOS runs it with its system python3, 3.9.
-          python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), feature_version=(3, 9))' tools/engine-notices.py
+          # macOS runs them with its system python3, 3.9.
+          for script in tools/engine-notices.py tools/signing-profile.py; do
+            python3 -I -m py_compile "$script"
+            python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), feature_version=(3, 9))' "$script"
+          done
+
+      # With stand-ins for the Apple tools: what the scripts ask of them, and
+      # when they stop.
+      - name: Test the signing and notarization scripts
+        run: bash tools/tests/release-scripts-test.sh
+
+      - name: Compare the vendored OpenVPN 3 Core with its upstream
+        shell: pwsh
+        run: ./third_party/openvpn3-core/fuzevpn-patches/verify.ps1
 
       - name: Check the generated Xcode project
         run: python3 tools/xcode/generate_project.py --check
@@ -121,6 +132,11 @@ jobs:
           bash tools/bootstrap-macos.sh --flutter-only --skip-xcode-check --no-pub-get
           echo "$sdk/bin" >> "$GITHUB_PATH"
           echo "PUB_CACHE=$GITHUB_WORKSPACE/.toolchain/pub-cache" >> "$GITHUB_ENV"
+
+      # The archive that the bootstrap downloaded and verified.
+      - name: Compare the tray_manager fork with its upstream
+        shell: pwsh
+        run: ./third_party/tray_manager/fuzevpn-verify-upstream.ps1 -Archive .toolchain/downloads/tray_manager-0.5.3.tar.gz
 
       - name: Resolve locked dependencies
         run: flutter pub get --enforce-lockfile
@@ -265,18 +281,22 @@ jobs:
       - name: Check the built native dependency versions
         run: |
           set -euo pipefail
-          if [ -d third_party/openvpn3-core/vcpkg_installed/arm64-osx-fuzevpn ]; then
-            export FUZEVPN_REQUIRE_NATIVE_DEPENDENCIES=arm64-osx-fuzevpn
-          fi
-          flutter test --no-pub test/dependency_lock_test.dart
+          for triplet in arm64-osx-fuzevpn x64-osx-fuzevpn; do
+            FUZEVPN_REQUIRE_NATIVE_DEPENDENCIES="$triplet" flutter test --no-pub test/dependency_lock_test.dart
+          done
+
+      - name: Test the server certificate checks of the OpenVPN 3 Core
+        run: bash tools/test-openvpn-core.sh
 
       - name: Build, verify and package the unsigned application
         run: bash tools/build-macos.sh --unsigned --exact-xcode
 
-      # Unsigned Debug build hosting the tests. Both architectures keep the
-      # native engines built above (no rebuild for the active one only), and
-      # a single test process avoids clones of the single-instance host.
-      - name: Run the Swift unit tests (RunnerTests)
+      # RunnerTests run in an unsigned Debug build of the application,
+      # TunnelTests (the code of the network extension) without a host. Both
+      # architectures keep the native engines built above (no rebuild for the
+      # active one only), and a single test process avoids clones of the
+      # single-instance host.
+      - name: Run the native unit tests (RunnerTests and TunnelTests)
         run: |
           set -euo pipefail
           flutter build macos --config-only --debug --no-pub

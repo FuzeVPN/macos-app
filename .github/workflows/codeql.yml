@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: MPL-2.0
 name: CodeQL
 
+# C code and workflows on every event, on Linux and without a build. The Go
+# engine and the Swift code need a macOS build: Go runs on every event in a
+# public repository, Swift, whose build is long, every week and on manual
+# runs. In a private repository, where macOS minutes are billed, both run
+# every week and on manual runs only (docs/ci-costs.md).
 on:
   push:
     branches: [main]
@@ -25,15 +30,18 @@ on:
 permissions:
   contents: read
 
+# A newer run of the same event on the same ref cancels the older one. The
+# event is part of the group so that a push to main, which leaves out the
+# Swift code, never cancels a weekly or manual run.
 concurrency:
-  group: codeql-${{ github.workflow }}-${{ github.ref }}
+  group: codeql-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   analyze:
     name: CodeQL (${{ matrix.language }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    runs-on: ${{ contains(fromJSON('["go", "swift"]'), matrix.language) && 'macos-15' || 'ubuntu-latest' }}
+    timeout-minutes: ${{ matrix.language == 'swift' && 120 || 60 }}
     # Read-only source access; results are uploaded to code scanning when
     # the repository has it (see "Choose where the results go").
     permissions:
@@ -43,29 +51,69 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # First-party C and C++ (tunnel support shims) without a build: the
-          # vendored OpenVPN 3, OpenSSL and Flutter toolchains are not needed
-          # for source extraction.
-          - language: c-cpp
-          - language: actions
+        language: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["c-cpp", "actions", "go", "swift"]' || github.event.repository.private && '["c-cpp", "actions"]' || '["c-cpp", "actions", "go"]') }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Prepare pinned Go toolchain
+        if: matrix.language == 'go'
+        run: |
+          set -euo pipefail
+          bash tools/bootstrap-macos.sh --skip-flutter --skip-xcode-check
+          version="$(python3 -I -c 'import json;print(json.load(open("tools/dependency-pins.json"))["go"]["version"])')"
+          echo "$GITHUB_WORKSPACE/.toolchain/go$version/bin" >> "$GITHUB_PATH"
+
+      # Everything that is not Swift is built before the analysis starts to
+      # follow the compilers.
+      - name: Prepare the Swift build
+        if: matrix.language == 'swift'
+        run: |
+          set -euo pipefail
+          bash tools/check-xcode.sh --select --exact
+          sdk="$GITHUB_WORKSPACE/.toolchain/flutter"
+          mkdir -p "$(dirname "$sdk")"
+          git clone --depth 1 --branch 3.47.9 https://github.com/flutter/flutter.git "$sdk"
+          test "$(git -C "$sdk" rev-parse HEAD)" = 'c197ca5199e9ee5661e865596c9c07294dfab51c'
+          bash tools/bootstrap-macos.sh --exact-xcode
+          source .toolchain/env.sh
+          ARCHS=arm64 bash tools/build-native.sh
+          flutter build macos --config-only --debug --no-pub
+
+      # C and C++ without a build: the vendored OpenVPN 3, OpenSSL and Flutter
+      # toolchains are not needed for source extraction.
       - name: Initialize CodeQL
         uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}
-          build-mode: none
+          build-mode: ${{ contains(fromJSON('["go", "swift"]'), matrix.language) && 'manual' || 'none' }}
           queries: security-extended
           config: |
             paths-ignore:
               - third_party
               - .toolchain
               - build
+
+      - name: Build the engine
+        if: matrix.language == 'go'
+        working-directory: macos/engine
+        env:
+          GOFLAGS: -mod=readonly
+          GOTOOLCHAIN: local
+          CGO_ENABLED: '1'
+        run: go build ./...
+
+      - name: Build the application and its network extension
+        if: matrix.language == 'swift'
+        run: |
+          set -euo pipefail
+          source .toolchain/env.sh
+          xcodebuild build -workspace macos/Runner.xcworkspace -scheme Runner \
+            -configuration Debug -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath build/macos/codeql \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO
 
       # Code scanning is not available to a private repository without
       # GitHub Advanced Security: there the analysis still runs and its SARIF

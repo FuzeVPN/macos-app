@@ -73,9 +73,7 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
     if (reportId == null) return;
     var failed = false;
     try {
-      await Clipboard.setData(
-        ClipboardData(text: controller.diagnosticLocalExport),
-      );
+      await controller.copyDiagnostic();
     } catch (_) {
       failed = true;
     }
@@ -87,6 +85,9 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
   }
 
   Future<void> _repair() async {
+    // The menu bar can replace this page behind the dialog: the confirmed
+    // stop must not be lost with it.
+    final controller = this.controller;
     final accepted = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -111,9 +112,7 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
         ],
       ),
     );
-    if (accepted == true && mounted) {
-      await controller.repairDiagnosticCleanup();
-    }
+    if (accepted == true) await controller.repairDiagnosticCleanup();
   }
 
   @override
@@ -153,7 +152,7 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
                 context.tr(
                   reports
                       ? 'Le bouton Diagnostic collecte les vérifications, l’état du service, les compteurs de trafic et les journaux techniques sur cet appareil. Ils ne sont transmis à l’assistance FuzeVPN que lorsque vous appuyez sur « Envoyer ». Les secrets et l’historique de navigation sont exclus. Conservation sur le serveur : 30 jours.'
-                      : 'Les rapports de diagnostic ne peuvent pas encore être envoyés depuis macOS. Exportez-les pour les joindre à votre demande.',
+                      : 'Les rapports de diagnostic ne peuvent pas encore être envoyés depuis macOS. Copiez-les pour les joindre à votre demande.',
                 ),
                 style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                   color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -203,7 +202,8 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
                 const SizedBox(height: 20),
                 const LinearProgressIndicator(),
               ],
-              if (controller.diagnosticMessage case final message?) ...[
+              if (controller.diagnosticMessage case final message?
+                  when message != controller.diagnosticDeliveryError) ...[
                 const SizedBox(height: 16),
                 Semantics(
                   liveRegion: true,
@@ -800,6 +800,7 @@ String? _diagnosticGuidance(DiagnosticCheckView check) {
     'Configuration du tunnel' ||
     'État du tunnel' ||
     'Échange avec le serveur VPN' ||
+    'Interface réseau du VPN' ||
     'Routes du tunnel' ||
     'Configuration DNS' ||
     'Configuration IPv4' ||

@@ -15,8 +15,8 @@ import (
 // The AmneziaWG tunnel check: one DNS question to a tunnel resolver, asked
 // through the tunnel itself (dnstap.go). The Windows helper (probe_windows.go)
 // also accepts an HTTPS request to the API; on macOS that request would need
-// a provider socket inside the provider's own tunnel, which NECP refuses, so
-// only the DNS question remains. Every application resolves through these
+// a provider socket inside the provider's own tunnel, which macOS is expected
+// to refuse, so only the DNS question remains. Every application resolves through these
 // resolvers, so a tunnel that cannot reach them is not usable anyway.
 
 var probeDNSLog rateLimit

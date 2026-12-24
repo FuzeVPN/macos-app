@@ -4,6 +4,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'diagnostics_support.dart';
+import 'platform_features.dart';
 
 /// Local complete-report trace references. These do not expand the version-1
 /// error/event catalogue sent outside windows.support.
@@ -37,9 +38,20 @@ const openVpnClientCertificateTraceCodes = <String>{
 /// and `permission_denied` categories (see [diagnosticCode]).
 const macOSExtensionTraceCodes = <String>{
   'extension_approval_required',
+  'extension_restart_required',
   'extension_install_failed',
+  'extension_blocked_by_policy',
+  'extension_uninstall_failed',
   'application_location_required',
   'vpn_permission_denied',
+};
+
+/// Local trace references for the refusals of the tunnel engines that have no
+/// category of their own. Reports keep version 1's `native_operation_failed`.
+const nativeTunnelTraceCodes = <String>{
+  'invalid_request',
+  'stealth_transport_failed',
+  'wireguard_ipv4_unavailable',
 };
 
 /// Version 1 of client-diagnostics-20260916. Never expand this from error text.
@@ -264,9 +276,16 @@ String diagnosticCode(String value) {
     'tunnel_active' => 'login_requires_disconnect',
     // macOS network extension lifecycle (macOSExtensionTraceCodes).
     'extension_approval_required' ||
+    'extension_restart_required' ||
     'extension_install_failed' ||
+    'extension_blocked_by_policy' ||
+    'extension_uninstall_failed' ||
     'application_location_required' => 'installation_required',
     'vpn_permission_denied' => 'permission_denied',
+    // nativeTunnelTraceCodes.
+    'invalid_request' ||
+    'stealth_transport_failed' ||
+    'wireguard_ipv4_unavailable' => 'native_operation_failed',
     _ => value,
   };
   return diagnosticCodes.contains(canonical) ? canonical : 'unknown_error';
@@ -502,6 +521,10 @@ class DiagnosticSnapshot {
   Map<String, Object?> get reportFragments => _fragments;
 }
 
+/// The host that makes the report and reads it again: version 1 of the report
+/// API knows `windows`; a macOS document stays on the Mac and says so.
+String get _reportPlatform => PlatformFeatures.isMacOS ? 'macos' : 'windows';
+
 class FrozenDiagnosticReport {
   FrozenDiagnosticReport._(this._json, this.bytes);
 
@@ -525,7 +548,7 @@ class FrozenDiagnosticReport {
       'schema_version': 1,
       'report_id': reportId ?? newDiagnosticId(),
       'report_type': full ? 'full' : 'simple',
-      'platform': 'windows',
+      'platform': _reportPlatform,
       'app_version': appVersion,
       if (appBuild != null) 'app_build': appBuild,
       'created_at': createdAt.toUtc().toIso8601String(),
@@ -667,7 +690,7 @@ void validateDiagnosticReport(Map<String, Object?> value) {
   });
   if (value['schema_version'] != 1 ||
       !isDiagnosticId(value['report_id']) ||
-      value['platform'] != 'windows') {
+      value['platform'] != _reportPlatform) {
     _invalid();
   }
   _enum(value, 'report_type', {'simple', 'full'}, required: true);

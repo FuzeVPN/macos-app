@@ -4,7 +4,8 @@
 // IsAccountID, IsAmneziaWgKey) and the account binding carried in the
 // request secret. The application owns the identities (Keychain); the
 // provider only verifies that the private key it receives matches the bound
-// public key before handing it to the engine, then wipes it.
+// public key before handing it to the engine. It then wipes its copies in
+// bytes; the strings of the request and the engine's own copy remain.
 
 import CryptoKit
 import Foundation
@@ -82,8 +83,9 @@ struct IdentityBinding: Equatable {
     }
 }
 
-/// Private key and binding from a request secret. The private key is held
-/// as bytes so that it can be wiped.
+/// Private key and binding from a request secret. This copy of the private
+/// key is held as bytes so that it can be wiped; the string it comes from
+/// cannot.
 struct SecretKey {
     private(set) var privateKey: [UInt8]
     var binding: IdentityBinding?

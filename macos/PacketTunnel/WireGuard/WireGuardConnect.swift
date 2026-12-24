@@ -73,7 +73,9 @@ extension WireGuardController {
         }
         let failure = runTunnel(configuration, secret: secret, stealth: attempt)
         if failure != .none { return .failure(request.id, failure.error()) }
-        // Included ranges of a family the tunnel does not carry get no route.
+        // Included ranges of a family the tunnel does not carry are reported:
+        // their routes enter the tunnel, which drops their traffic
+        // (RoutePlanner.tunnelPlan).
         let halves = configuration.allowedIps.flatMap { route -> [String] in
             route == "0.0.0.0/0" ? ["0.0.0.0/1", "128.0.0.0/1"] : route == "::/0" ? ["::/1", "8000::/1"] : [route]
         }
@@ -99,9 +101,10 @@ extension WireGuardController {
     }
 
     /// Reconnect from the in-memory caches (WT reconnect): AmneziaWG first,
-    /// then WireGuard; `false` when no binding matches.
+    /// then WireGuard; `false` when no binding matches. The protection is
+    /// the session's (SessionProtection.resumed), not the cached one.
     func reconnect(_ request: TunnelRequest) -> TunnelReply {
-        let arguments = ArgumentMap(request.args)
+        let protection = services.options.current.resumed(by: ArgumentMap(request.args))
         let secretMap = request.secret?.objectValue
         let user = IdentityBinding(secretMap?["binding"])?.user ?? ""
 
@@ -137,11 +140,11 @@ extension WireGuardController {
                 return .success(request.id, .bool(false))
             }
             defer { key.wipe() }
-            let ipv4Only = arguments?.bool("ipv4Only", default: cached.configuration.protection.ipv4Only)
-                ?? cached.configuration.protection.ipv4Only
-            let failure = runAmneziaWg(cached.configuration, ipv4Only: ipv4Only, secret: key)
+            cached.configuration.protection = protection
+            // AmneziaWG has no split tunnel.
+            cached.configuration.protection.split = SplitTunnelPolicy()
+            let failure = runAmneziaWg(cached.configuration, ipv4Only: protection.ipv4Only, secret: key)
             if failure != .none { return .failure(request.id, failure.error(amneziaWg: true)) }
-            cached.configuration.protection.ipv4Only = ipv4Only
             lock.lock()
             amneziaWgCache = cached
             reconnectCount += 1
@@ -161,10 +164,7 @@ extension WireGuardController {
             return .success(request.id, .bool(false))
         }
         defer { secret.wipe() }
-        if let arguments = arguments {
-            cached.configuration.protection.ipv4Only = arguments.bool(
-                "ipv4Only", default: cached.configuration.protection.ipv4Only)
-        }
+        cached.configuration.protection = protection
         let failure = runTunnel(cached.configuration, secret: secret, stealth: nil)
         if failure != .none { return .failure(request.id, failure.error()) }
         lock.lock()
@@ -193,8 +193,8 @@ extension WireGuardController {
         lock.lock()
         diagnosticPhase = "unknown"
         lock.unlock()
-        // The protection prepared for the attempt is kept (G-8: without kill
-        // switch or IPv4 only the application then stops the session).
+        // The protection prepared for the attempt is kept (G-8: without the
+        // kill switch the application then stops the session).
         host.updateSession(owner: services.sessionOwner(), phase: .standby, engineRunning: false)
         if let error = enterStandbyAndWait() {
             return .networkProtectionFailure(osError: WireGuardController.osError(of: error))
@@ -239,8 +239,16 @@ extension WireGuardController {
 
         // Endpoint candidates (PrepareWireGuardEndpoints) or the Stealth relay.
         var candidates: [String] = []
+        var endpointHosts: [String] = []
         if let stealth = stealth {
-            switch startStealthRelay(stealth.transport, endpoint: configuration.endpoint, deadline: connectionDeadline) {
+            var transport = stealth.transport
+            endpointHosts = [transport.address]
+            if let address = nat64Addresses(of: transport.address, ipv4Only: protection.ipv4Only,
+                                            deadline: connectionDeadline).first {
+                transport.address = address
+                endpointHosts.append(address)
+            }
+            switch startStealthRelay(transport, endpoint: configuration.endpoint, deadline: connectionDeadline) {
             case .failure(let failure):
                 return failure
             case .success(let started):
@@ -254,7 +262,9 @@ extension WireGuardController {
             }
         } else if endpoint.numeric {
             if protection.ipv4Only && endpoint.ipv6 { return .ipv4Unavailable }
-            candidates = [configuration.endpoint]
+            candidates = nat64Addresses(of: endpoint.host, ipv4Only: protection.ipv4Only, deadline: connectionDeadline)
+                .map { "[\($0)]:" + endpoint.port }
+            candidates.append(configuration.endpoint)
         } else {
             // The bounded (6 s) lookup is not started for a cancelled connect.
             if cancellation.isRequested { return .connectionCancelled }
@@ -275,12 +285,13 @@ extension WireGuardController {
 
         // Split-tunnel domains: the engine's gate watches the answers of the
         // VPN resolvers from the first packet on, for every candidate.
-        if !services.domainRoutes.open(protection.split, resolvers: effectiveDns) { return .serviceFailure }
+        if !services.domainRoutes.open(protection.split, resolvers: effectiveDns) {
+            return .splitDomainsFailure
+        }
         // The listed names are asked to the VPN resolvers through the tunnel
         // once it is up: the provider's own sockets cannot enter it, so each
         // question goes through the engine of the current handle.
-        let endpointHosts = stealth.map { [$0.transport.address] } ??
-            candidates.compactMap { WireGuardEndpoint.parse($0)?.host }
+        if stealth == nil { endpointHosts = candidates.compactMap { WireGuardEndpoint.parse($0)?.host } }
         let domainContext = SplitDomainRoutes.Context(
             policy: protection.split, ipv4Only: protection.ipv4Only, vpnDns: effectiveDns,
             endpointHosts: endpointHosts,
@@ -291,20 +302,23 @@ extension WireGuardController {
                 self.lock.unlock()
                 guard handle >= 0 else { return nil }
                 return FuzeEngine.dnsExchange(handle, resolver: resolver, query: query, deadline: deadline)
-            },
-            workers: SplitDomainRoutes.maximumWorkers)
+            })
 
         // Tunnel settings, once for every candidate. Applying them stops the
         // standby drain before the engine takes the utun.
         let ipv6Address = configuration.carriesIpv6 ? IpPrefix.parseInterfaceAddress(configuration.addresses[1]) : nil
-        let addressing = TunnelAddressing(ipv4: ipv4Address, ipv6: ipv6Address, dns: effectiveDns,
-                                          mtu: RoutePlanner.wireGuardMtu)
-        let plan = RoutePlanner.tunnelPlan(protection, addressing: addressing, learned: services.domainRoutes.prefixes)
+        // The packets of Stealth only cross the loopback interface.
+        let addressing = TunnelAddressing(
+            ipv4: ipv4Address, ipv6: ipv6Address, dns: effectiveDns,
+            mtu: stealth != nil ? RoutePlanner.wireGuardMtu
+                : RoutePlanner.plainWireGuardMtu(interfaceMtu: fz_interface_mtu(host.physicalInterfaceIndex())))
+        let plan = RoutePlanner.tunnelPlan(protection, addressing: addressing,
+                                           learned: services.domainRoutes.prefixes, connecting: true)
         host.updateSession(owner: owner, phase: .connecting, engineRunning: false)
         lock.lock()
         diagnosticPhase = "addresses_apply"
         lock.unlock()
-        if let code = applySettingsAndWait(RoutePlanner.networkSettings(plan)) {
+        if let code = applySettingsAndWait(plan) {
             return .networkProtectionFailure(osError: code)
         }
         guard let descriptor = host.utunFileDescriptor() else { return .serviceFailure }
@@ -339,23 +353,27 @@ extension WireGuardController {
         // The listed names, before the session is announced, for the
         // applications that do not ask the system's resolver. Best effort,
         // inside the connection budget less the cleanup reserve; a
-        // cancellation during the lookup ends the attempt.
+        // cancellation during the lookup ends the attempt. Settings that hold
+        // all the traffic are replaced even without time for a lookup.
         if !protection.split.domains.isEmpty {
             if cancellation.isRequested { return .connectionCancelled }
+            let holding = RoutePlanner.holdsUntilLookup(protection)
             let lookupDeadline = min(MonotonicClock.nowMs() + DirectResolver.lookupBudgetMs, attemptsDeadline)
-            if lookupDeadline > MonotonicClock.nowMs() {
-                let token = cancellation
-                var connecting = domainContext
-                connecting.cancelled = { token.isRequested }
-                services.domainRoutes.resolve(connecting, deadline: lookupDeadline, apply: {
-                    let domainPlan = RoutePlanner.tunnelPlan(protection, addressing: addressing,
-                                                             learned: services.domainRoutes.prefixes)
-                    guard applySettingsAndWait(RoutePlanner.networkSettings(domainPlan)) != nil else { return true }
-                    TunnelLog.wireguard.error("wireguard domain_routes_apply_failed")
-                    return false
-                })
-                if cancellation.isRequested { return .connectionCancelled }
-            }
+            let token = cancellation
+            var connecting = domainContext
+            connecting.cancelled = { token.isRequested }
+            var refusal = 0
+            let settled = services.domainRoutes.resolve(connecting, deadline: lookupDeadline, settle: holding, apply: {
+                let domainPlan = RoutePlanner.tunnelPlan(protection, addressing: addressing,
+                                                         learned: services.domainRoutes.prefixes)
+                guard let code = applySettingsAndWait(domainPlan) else { return true }
+                TunnelLog.wireguard.error("wireguard domain_routes_apply_failed")
+                services.trace.record(area: "wireguard", event: "domain_routes_failed")
+                refusal = code
+                return false
+            })
+            if cancellation.isRequested { return .connectionCancelled }
+            if holding && !settled { return .networkProtectionFailure(osError: refusal) }
         }
 
         // Connected: activate peer health and the runtime.
@@ -373,6 +391,7 @@ extension WireGuardController {
             reconnectCache = ReconnectCache(configuration: configuration, binding: secret.binding!)
         }
         lock.unlock()
+        host.updateUnroutedRanges(!protection.split.unroutedPrefixes(fullTunnel: configuration.fullTunnel).isEmpty)
         host.updateSession(owner: owner, phase: .tunnel, engineRunning: true)
         host.updatePeerHealth(true)
         startRuntime()
@@ -380,6 +399,14 @@ extension WireGuardController {
             self?.reapplyTunnelSettings(generation: expected) ?? false
         })
         return .none
+    }
+
+    /// The addresses of an IPv4 server behind the NAT64 of a network without
+    /// IPv4. None with IPv4 only, which allows no IPv6 to the server either.
+    private func nat64Addresses(of host: String, ipv4Only: Bool, deadline: UInt64) -> [String] {
+        // The bounded (3 s) lookup is not started for a cancelled connect.
+        if ipv4Only || cancellation.isRequested { return [] }
+        return services.resolver.nat64Addresses(of: host, connectionDeadline: deadline)
     }
 
     /// One candidate (the TryWireGuardEndpoints attempt of ConnectTunnel).
@@ -432,7 +459,7 @@ extension WireGuardController {
         // refuses one that was closed meanwhile.
         let gate = services.domainRoutes.gate
         if gate == nil && SplitDomainRoutes.needsGate(configuration.protection.split) {
-            failure = .serviceFailure
+            failure = .splitDomainsFailure
             return finish(.failed)
         }
         var profile = EngineProfile.wireGuard(
@@ -441,7 +468,9 @@ extension WireGuardController {
             allowedIps: configuration.engineAllowedIps, keepalive: keepalive,
             split: gate)
         let startBegan = MonotonicClock.nowMs()
-        let handle = FuzeEngine.startWireGuard(fileDescriptor: descriptor, profile: &profile)
+        let boundInterface = host.physicalInterfaceIndex()
+        let handle = FuzeEngine.startWireGuard(fileDescriptor: descriptor, profile: &profile,
+                                               boundInterface: boundInterface)
         serviceStartMs = MonotonicClock.nowMs() &- startBegan
         if handle < 0 {
             TunnelLog.wireguard.error("wireguard start_failed \(FuzeCode.name(handle), privacy: .public)")
@@ -453,6 +482,7 @@ extension WireGuardController {
         tunnelHandle = handle
         activeKind = owner
         lock.unlock()
+        renewPath(ifChangedFrom: boundInterface)
 
         // The utun was found before the start: the adapter is open.
         stage = "peer_ready"
@@ -642,6 +672,11 @@ extension WireGuardController {
             return .networkProtectionFailure(osError: WireGuardController.osError(of: error))
         }
         if cancellation.isRequested { return .connectionCancelled }
+        // The API gives an IPv4 endpoint only.
+        let endpointHost = String(configuration.endpoint.dropLast(AmneziaWgConfiguration.endpointPort.count))
+        let endpoint = nat64Addresses(of: endpointHost, ipv4Only: ipv4Only, deadline: deadline).first
+            .map { "[\($0)]" + AmneziaWgConfiguration.endpointPort } ?? configuration.endpoint
+        if cancellation.isRequested { return .connectionCancelled }
 
         let ipv6Address = configuration.isDualStack && !ipv4Only
             ? IpPrefix.parseInterfaceAddress(configuration.addressIpv6) : nil
@@ -652,13 +687,15 @@ extension WireGuardController {
         lock.lock()
         diagnosticPhase = "addresses_apply"
         lock.unlock()
-        if applySettingsAndWait(RoutePlanner.networkSettings(plan)) != nil { return .awgAdapterConfig }
+        if applySettingsAndWait(plan) != nil { return .awgAdapterConfig }
         guard let descriptor = host.utunFileDescriptor() else { return .awgAdapterCreate }
 
         var profile = EngineProfile.amneziaWg(privateKey: secret.privateKey, configuration: configuration,
-                                              ipv4Only: ipv4Only)
+                                              endpoint: endpoint, ipv4Only: ipv4Only)
         let startedAt = WireGuardController.unixSeconds()
-        let handle = FuzeEngine.startAmneziaWg(fileDescriptor: descriptor, profile: &profile)
+        let boundInterface = host.physicalInterfaceIndex()
+        let handle = FuzeEngine.startAmneziaWg(fileDescriptor: descriptor, profile: &profile,
+                                               boundInterface: boundInterface)
         if handle < 0 {
             TunnelLog.wireguard.error("amneziawg start_failed \(FuzeCode.name(handle), privacy: .public)")
             if cancellation.isRequested { return .connectionCancelled }
@@ -673,6 +710,7 @@ extension WireGuardController {
         activeKind = .amneziawg
         diagnosticPhase = "handshake"
         lock.unlock()
+        renewPath(ifChangedFrom: boundInterface)
 
         var initial: WireGuardPeerStats?
         var last: EngineStatus?
