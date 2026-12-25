@@ -85,7 +85,7 @@ jobs:
       # C and C++ without a build: the vendored OpenVPN 3, OpenSSL and Flutter
       # toolchains are not needed for source extraction.
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ contains(fromJSON('["go", "swift"]'), matrix.language) && 'manual' || 'none' }}
@@ -135,7 +135,7 @@ jobs:
           fi
 
       - name: Analyze
-        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: /language:${{ matrix.language }}
           upload: ${{ steps.results.outputs.upload }}
