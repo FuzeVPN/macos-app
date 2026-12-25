@@ -30,7 +30,7 @@ confirm the Dart, Swift, Go and Objective-C++ code changed since.
 | Xcode project | `generate_project.py --check` passes and the order of its entries does not depend on the host. |
 | Shell scripts | `bash -n` on every script, plus a review for the bash 3.2 that macOS ships. The build, signing and notarization scripts also run with stand-ins for Apple's tools (`tools/tests/release-scripts-test.sh`): no real certificate, profile or notarization has been used yet. |
 | Native build (CI, macos-15, Xcode 16.4) | `tools/build-native.sh` builds the universal Go engine and the OpenVPN 3 Core dependencies (vcpkg); `tools/build-macos.sh --unsigned` compiles and links the application and the network extension, verifies the bundle layout, both architectures (arm64, x86_64) and the macOS 13.0 deployment target, and produces the unsigned DMG. |
-| Native unit tests | The `RunnerTests` XCTest target (application, shared messages and policies) passes on the CI. The `TunnelTests` target, which compiles the code of the network extension, was added without a Mac: its first run on the CI has yet to confirm it. |
+| Native unit tests | Both XCTest targets pass on the CI: `RunnerTests` (application, shared messages and policies) and `TunnelTests`, which compiles the code of the network extension. They start no tunnel. |
 | Running on a Mac | **Not done yet.** Nothing has been launched: the system extension, the tunnels and the user interface on macOS are untested. |
 
 ## To validate on a Mac

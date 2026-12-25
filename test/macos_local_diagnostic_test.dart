@@ -119,7 +119,20 @@ void main() {
   });
 
   group('macOS', () {
-    setUp(() => withHostPlatform(HostPlatform.macos));
+    setUp(() async {
+      withHostPlatform(HostPlatform.macos);
+      // On a Mac the whole suite writes to one trace file. Past 1,024 events,
+      // the document drops the oldest ones and counts them.
+      await DiagnosticLog.flush();
+      final directory = await Directory.systemTemp.createTemp('fuzevpn-log-');
+      DiagnosticLog.debugFilePathOverride =
+          '${directory.path}${Platform.pathSeparator}diagnostic.log';
+      addTearDown(() async {
+        await DiagnosticLog.flush();
+        DiagnosticLog.debugFilePathOverride = null;
+        await directory.delete(recursive: true);
+      });
+    });
 
     for (final busy in [false, true]) {
       test('the document says macOS (${busy ? 'busy' : 'idle'})', () async {
