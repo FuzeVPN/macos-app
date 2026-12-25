@@ -57,7 +57,13 @@ func (b *recordingBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	if b.failing.Add(-1) >= 0 {
 		return nil, 0, syscall.EMFILE
 	}
-	return b.Bind.Open(port)
+	receive, actual, err := b.Bind.Open(port)
+	if port != 0 {
+		// Real sockets open again on the port they had; those of bindtest
+		// take one of two at random.
+		actual = port
+	}
+	return receive, actual, err
 }
 
 func (b *recordingBind) Send(buffers [][]byte, endpoint conn.Endpoint) error {
