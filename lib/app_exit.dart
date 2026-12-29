@@ -277,6 +277,16 @@ class _ExitDialogState extends State<_ExitDialog> {
       } else {
         message = 'FuzeVPN va se fermer. Le VPN peut rester actif si le service Windows est installé.';
       }
+      // macOS: the extension keeps the kill switch of a connection that runs
+      // or failed, and resumes nothing by itself before a first success.
+      // Nothing blocks yet while macOS asks to add the VPN configuration.
+      final leavesKillSwitch =
+          drivesDisconnect &&
+          controller.killSwitchEnabled &&
+          controller.vpnStatus != VpnStatus.connected &&
+          (controller.requiresExplicitDisconnect ||
+              (controller.canCancelConnection &&
+                  !controller.vpnConfigurationRequested));
       // The stop can release an IPv6-only block, a silent OpenVPN session
       // or an unverified policy. None proves the kill switch blocks all
       // traffic. Windows does not report the effective split exceptions.
@@ -286,6 +296,8 @@ class _ExitDialogState extends State<_ExitDialog> {
           !stopping &&
           !failed &&
           !otherBusy &&
+          // The last native state predates the attempt that runs.
+          !(leavesKillSwitch && controller.canCancelConnection) &&
           (controller.retainsBlockingProtection || unconfirmed || armed);
       String protectionStatus() {
         if (armed && !unconfirmed) return restartsOnDemandMessage;
@@ -329,7 +341,8 @@ class _ExitDialogState extends State<_ExitDialog> {
           releaseNotice == null &&
           !stopsBeforeQuit &&
           ((portable && (failed || stopping || engaged)) ||
-              (drivesDisconnect && (failed || stopping)));
+              (drivesDisconnect && (failed || stopping)) ||
+              leavesKillSwitch);
       return AlertDialog(
         scrollable: true,
         icon: Align(

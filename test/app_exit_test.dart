@@ -166,6 +166,41 @@ class _PreparedGuard extends ProbeWireGuard {
       protectionActive ? policy : super.networkProtectionStatus();
 }
 
+/// A connection held at its preparation, then at its tunnel, as the runner
+/// reports each step.
+class _HeldConnection extends ProbeWireGuard {
+  _HeldConnection({required this.killSwitch});
+
+  final bool killSwitch;
+  final prepared = Completer<void>();
+  bool asksUser = false;
+
+  @override
+  Future<void> prepareNetworkProtection() async {
+    await prepared.future;
+    asksUser = false;
+    await super.prepareNetworkProtection();
+  }
+
+  @override
+  Future<NetworkProtectionStatus> networkProtectionStatus() async =>
+      NetworkProtectionStatus(
+        active: protectionActive,
+        phase: connected
+            ? 'tunnel'
+            : protectionActive
+            ? 'prepared'
+            : 'inactive',
+        killSwitch: protectionActive && killSwitch,
+        killSwitchVerified: protectionActive && killSwitch,
+        sessionGeneration: 'first',
+        appliedSplitMode: 'off',
+        appliedIpv4Only: !killSwitch,
+        hasRouteExceptions: false,
+        configurationRequestOpen: asksUser,
+      );
+}
+
 class _Revocation extends ProbeApi {
   final deleting = Completer<void>();
   final permitted = Completer<void>();
@@ -712,6 +747,100 @@ void main() {
     }
   }
 
+  for (final killSwitch in [true, false]) {
+    testWidgets('macOS: Quit warns that the block of a connection that runs '
+        'or failed outlives it (kill switch $killSwitch)', (tester) async {
+      withHostPlatform(HostPlatform.macos);
+      final guard = _HeldConnection(killSwitch: killSwitch)
+        ..connectGate = Completer<void>()
+        ..failConnect = true;
+      final app = AppController(
+        api: ProbeApi(),
+        store: _ExitStore()..killSwitchSetting = killSwitch,
+        window: ProbeWindow(),
+        wireguard: guard,
+        openVpn: ProbeOpenVpn(),
+        updates: _Updates(false),
+      );
+      final warns = killSwitch ? findsOneWidget : findsNothing;
+      try {
+        await app.initialize();
+        await _open(tester, app);
+        expect(find.byKey(_persists), findsNothing);
+
+        unawaited(app.quickConnect());
+        await _advance(tester);
+        expect(app.vpnStatus, VpnStatus.preparing);
+        expect(find.byKey(_persists), warns);
+
+        guard.prepared.complete();
+        await _advance(tester);
+        expect(app.vpnStatus, VpnStatus.connecting);
+        expect(find.byKey(_persists), warns);
+        expect(
+          find.text(_unconfirmedText),
+          killSwitch ? findsNothing : findsOneWidget,
+        );
+
+        guard.connectGate!.complete();
+        await tester.pump(const Duration(seconds: 2));
+        await _advance(tester);
+        expect(app.isConnectionBusy, isFalse);
+        expect(app.vpnStatus, killSwitch ? VpnStatus.blocked : VpnStatus.error);
+        expect(find.byKey(_persists), warns);
+        expect(find.text(_killSwitchText), warns);
+        final stops = guard.disconnectCalls;
+        await tester.tap(_quit);
+        await tester.pumpAndSettle();
+        expect(quitCalls, 1);
+        expect(guard.disconnectCalls, stops);
+      } finally {
+        await _close(tester, app);
+      }
+    });
+  }
+
+  testWidgets('macOS: Quit warns neither while macOS asks for the VPN '
+      'configuration nor over a healthy tunnel', (tester) async {
+    withHostPlatform(HostPlatform.macos);
+    final guard = _HeldConnection(killSwitch: true)
+      ..asksUser = true
+      ..connectGate = Completer<void>();
+    final app = AppController(
+      api: ProbeApi(),
+      store: _ExitStore(),
+      window: ProbeWindow(),
+      wireguard: guard,
+      openVpn: ProbeOpenVpn(),
+      updates: _Updates(false),
+    );
+    try {
+      await app.initialize();
+      unawaited(app.quickConnect());
+      await _open(tester, app);
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pump();
+      expect(app.vpnConfigurationRequested, isTrue);
+      expect(find.byKey(_persists), findsNothing);
+
+      // The answer of the user is only read at the next observation: the
+      // block of the preparation counts before it.
+      guard.prepared.complete();
+      await _advance(tester);
+      expect(app.vpnStatus, VpnStatus.connecting);
+      expect(app.vpnConfigurationRequested, isTrue);
+      expect(find.byKey(_persists), findsOneWidget);
+
+      guard.connectGate!.complete();
+      await tester.pump(const Duration(seconds: 2));
+      await _advance(tester);
+      expect(app.vpnStatus, VpnStatus.connected);
+      expect(find.byKey(_persists), findsNothing);
+    } finally {
+      await _close(tester, app);
+    }
+  });
+
   for (final timing in ['during Quit', 'before Quit', 'from dialog']) {
     testWidgets('macOS: Quit shows an unsaved release ($timing)', (
       tester,
@@ -917,10 +1046,8 @@ void main() {
         expect(app.retainedProtectionIsPartial, partial);
         await _open(tester, app);
         expect(find.text(_killSwitchText), confirmed ? findsOne : findsNothing);
-        expect(
-          find.textContaining('kill switch'),
-          confirmed ? findsOne : findsNothing,
-        );
+        // The extension keeps a kill switch, whatever its plan covers.
+        expect(find.byKey(_persists), killSwitch ? findsOne : findsNothing);
         expect(
           find.text(_unconfirmedText),
           !confirmed && !partial ? findsOne : findsNothing,

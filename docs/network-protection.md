@@ -39,7 +39,10 @@ In both routing modes:
   except the excluded address ranges and **Local network access** of exclude
   mode, which stay reachable, as on Windows;
 - quitting the application does not lift the block: the extension runs
-  independently of the interface;
+  independently of the interface. It resumes by itself only a connection that
+  succeeded since the last **Disconnect**. Without one, the block stays until
+  FuzeVPN is opened again, even after a restart of the Mac. The Quit dialog
+  warns of a block that can remain, during a connection and after its failure;
 - if the extension stops unexpectedly, macOS normally starts it again on
   demand, which Apple does not guarantee. It then restores the block and
   reconnects by itself, trying again until it succeeds (see
