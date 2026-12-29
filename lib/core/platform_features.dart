@@ -164,6 +164,13 @@ abstract final class PlatformFeatures {
   /// Windows service has a limit for each field only.
   static int? get openVpnProfileMessageBytes => isMacOS ? 48 * 1024 : null;
 
+  /// The macOS OpenVPN profile parser accepts at most sixteen cipher names.
+  static int? get openVpnMaximumCiphers => isMacOS ? 16 : null;
+
+  /// Windows historically caps a profile readiness wait at ten seconds.
+  /// On macOS the server's full delay applies, even across commands.
+  static int? get openVpnPendingRetryCapSeconds => isWindows ? 10 : null;
+
   /// The tunnel uses a network driver (OpenVPN DCO, Wintun). On macOS it uses
   /// the network interface that the system gives the network extension.
   static bool get networkDriver => isWindows;

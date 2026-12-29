@@ -50,6 +50,13 @@ import (
 // Tests replace it.
 var openTunnelDevice = openUtun
 
+// Darwin attaches to an existing interface. The route listener of the pinned
+// engine starts with statusUp=false even when this interface is already up.
+type attachedUtun struct {
+	tun.Device
+	up bool
+}
+
 // runProbe is the AmneziaWG tunnel check. Tests replace it.
 var runProbe = probeTunnel
 
@@ -57,37 +64,56 @@ var runProbe = probeTunnel
 // handshake leaves the machine.
 var newTunnelBind = conn.NewStdNetBind
 
+// A new handshake can complete within the same second as the previous one.
+type handshakeTime struct {
+	lastHandshake     int64 // Unix seconds, 0 if no usable session
+	lastHandshakeNsec uint32
+}
+
+func (h handshakeTime) age() time.Duration {
+	if h.lastHandshake == 0 {
+		return 0
+	}
+	return wallClock().Sub(time.Unix(h.lastHandshake, int64(h.lastHandshakeNsec)))
+}
+
 // tunnelStatus is the Go side of fuze_tunnel_status.
 type tunnelStatus struct {
-	lastHandshake int64  // Unix seconds, 0 before the first handshake
-	received      uint64 // bytes received from the configured peer
-	sent          uint64 // bytes sent to the configured peer
-	probePassed   int32  // AmneziaWG: 1 once the tunnel check passed (sticky)
-	stoppedCode   int32  // 0 while running, else codeEngineStopped
-	refused       uint64 // sends the system refused, which sent does not count
+	handshakeTime
+	received    uint64 // bytes received from the configured peer
+	receivedIP  uint64 // decrypted packets before DNS and split handling
+	sent        uint64 // bytes sent to the configured peer
+	probePassed int32  // AmneziaWG: 1 once the check passed on this link
+	stoppedCode int32  // 0 while running, else codeEngineStopped
+	refused     uint64 // sends the system refused, which sent does not count
 }
 
 type tunnel struct {
-	kind      tunnelKind
-	dev       *device.Device
-	bind      *endpointBind
-	tap       *dnsTap
-	peerKey   string // hex, to filter the statistics
-	addresses []netip.Prefix
-	resolvers []netip.Addr
+	kind       tunnelKind
+	dev        *device.Device
+	bind       *endpointBind
+	tap        *dnsTap
+	receivedIP *atomic.Uint64
+	peerKey    string // hex, to filter the statistics
+	addresses  []netip.Prefix
+	resolvers  []netip.Addr
 
 	probeCancel context.CancelFunc
 	probeDone   chan struct{}
+	probeStart  chan struct{}
 	probePassed atomic.Bool
 
 	stopping    atomic.Bool // fuze_tunnel_stop or fuze_stop_all took it
 	selfStopped atomic.Bool // the device closed without being asked to
 
-	lastMu sync.Mutex
-	last   tunnelStatus // last complete statistics
+	lastMu      sync.Mutex
+	last        tunnelStatus  // last complete statistics
+	down        bool          // the utun reported Down
+	invalidated handshakeTime // the handshake that survived Down or expiry in the UAPI
+	roundCancel context.CancelFunc
 
-	path chan struct{} // the sockets are to be opened again (followPath)
-	woke atomic.Bool   // the Mac woke since they were
+	path    chan struct{} // the sockets are to be opened again (followPath)
+	pending atomic.Uint32 // path and wake notifications pending a successful rebind
 }
 
 // openTunnel runs steps 2 to 7 of the start sequence for a validated
@@ -100,6 +126,11 @@ func openTunnel(config *tunnelConfig, fd int32, gate splitGate, relay *stealthIn
 	if err != nil {
 		logCode(logError, logTunOpenFailed)
 		return nil, codeTun
+	}
+	utun, attached := adapter.(*attachedUtun)
+	initiallyDown := attached && !utun.up
+	if attached {
+		adapter = utun.Device
 	}
 	bind := &endpointBind{Bind: newTunnelBind(), endpoint: config.endpoint.String(), address: config.endpoint}
 	if relay != nil {
@@ -122,33 +153,38 @@ func openTunnel(config *tunnelConfig, fd int32, gate splitGate, relay *stealthIn
 		return true
 	}
 	uapi := config.uapi()
-	dev, err := newConfiguredDevice(tapped, bind, uapi, newDeviceLogger())
+	monitored := &monitoredTUN{Device: tapped, changes: make(chan tun.Event), firstRoute: attached}
+	dev, err := newConfiguredDevice(monitored, bind, uapi, newDeviceLogger())
 	clear(uapi)
 	if err != nil {
+		close(monitored.changes)
 		dev.Close()
 		return nil, codeEngineConfig
 	}
-	if err := dev.Up(); err != nil {
-		dev.Close()
-		return nil, codeEngineStart
+	if !initiallyDown {
+		if err := dev.Up(); err != nil {
+			close(monitored.changes)
+			dev.Close()
+			return nil, codeEngineStart
+		}
 	}
 	t := &tunnel{
 		kind: config.kind, dev: dev, bind: bind, tap: tapped.tap, peerKey: config.peerHex(),
-		addresses: config.addresses, resolvers: config.resolvers, path: path,
+		addresses: config.addresses, resolvers: config.resolvers, path: path, receivedIP: &tapped.receivedIP,
+		down: initiallyDown,
 	}
 	if config.kind == kindAmneziaWG {
 		// The tunnel's IPv4 host and resolvers: a profile always carries
 		// that family, and the resolvers are IPv4 in both shapes.
-		ctx, cancel := context.WithCancel(context.Background())
+		// WireGuardController.amneziaWgBudgetMs bounds the entire startup.
+		// A link recovery can restart the check within this same window.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		t.probeCancel, t.probeDone = cancel, make(chan struct{})
-		addresses, resolvers := config.ipv4Addresses(), config.ipv4Resolvers()
-		go func() {
-			defer close(t.probeDone)
-			if runProbe(ctx, t.tap, addresses, resolvers) {
-				t.probePassed.Store(true)
-				logCode(logInfo, logProbePassed)
-			}
-		}()
+		t.probeStart = make(chan struct{}, 1)
+		if !initiallyDown {
+			signal(t.probeStart)
+		}
+		go t.checkLink(ctx, config.ipv4Addresses(), config.ipv4Resolvers())
 	}
 	go func() {
 		<-dev.Wait()
@@ -161,8 +197,155 @@ func openTunnel(config *tunnelConfig, fd int32, gate splitGate, relay *stealthIn
 			}
 		}
 	}()
+	go monitored.follow(t, interfaceDownGrace)
 	go t.followPath()
 	return t, codeOK
+}
+
+// Keep at most one check running. A response racing with Down belongs to
+// the previous link, even when Up arrived before the worker returned.
+func (t *tunnel) checkLink(ctx context.Context, addresses, resolvers []netip.Addr) {
+	defer close(t.probeDone)
+	defer t.probeCancel()
+	logged := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.probeStart:
+		}
+		t.lastMu.Lock()
+		if t.down || t.probePassed.Load() || ctx.Err() != nil {
+			t.lastMu.Unlock()
+			continue
+		}
+		round, cancel := context.WithCancel(ctx)
+		t.roundCancel = cancel
+		t.lastMu.Unlock()
+
+		passed := runProbe(round, t.tap, addresses, resolvers)
+		t.lastMu.Lock()
+		if passed && round.Err() == nil {
+			t.probePassed.Store(true)
+			if !logged {
+				logCode(logInfo, logProbePassed)
+				logged = true
+			}
+		}
+		t.roundCancel = nil
+		cancel()
+		t.lastMu.Unlock()
+	}
+}
+
+// RoutineTUNEventReader in amneziawg-go ignores errors from Up. On error
+// the device is Down, with no sockets, and BindUpdate succeeds without
+// opening any. Observe both state changes in order here, leaving MTU
+// updates to the device.
+type monitoredTUN struct {
+	tun.Device
+	changes    chan tun.Event
+	firstRoute bool
+}
+
+func (m *monitoredTUN) Events() <-chan tun.Event { return m.changes }
+
+// Allow a transient interface change. An interface that stays down cannot
+// be revived by path changes, so let the controller replace the device.
+var interfaceDownGrace = 15 * time.Second
+
+func (m *monitoredTUN) follow(t *tunnel, grace time.Duration) {
+	defer close(m.changes)
+	dev := t.dev
+	events := m.Device.Events()
+	var deadline <-chan time.Time
+	if t.down {
+		deadline = time.After(grace)
+	}
+	for {
+		select {
+		case <-dev.Wait():
+			return
+		case <-deadline:
+			dev.Close()
+			return
+		case event, ok := <-events:
+			if !ok {
+				if deadline != nil {
+					dev.Close()
+				}
+				return
+			}
+			if m.firstRoute {
+				m.firstRoute = false
+				// For the first RTM_IFINFO the Darwin listener emits Up
+				// before MTU if IFF_UP is set, and only MTU otherwise.
+				if event == tun.EventMTUUpdate {
+					event |= tun.EventDown
+				}
+			}
+			if event&tun.EventUp != 0 && deadline != nil {
+				if !t.restoreLink() {
+					dev.Close()
+					return
+				}
+				deadline = nil
+			}
+			if event&tun.EventDown != 0 && deadline == nil {
+				deadline = time.After(grace)
+				t.lastMu.Lock()
+				t.down = true
+				t.invalidateSessionLocked()
+				t.lastMu.Unlock()
+				if err := dev.Down(); err != nil {
+					dev.Close()
+					return
+				}
+			}
+			if event&tun.EventMTUUpdate != 0 {
+				m.changes <- tun.EventMTUUpdate
+			}
+		}
+	}
+}
+
+// Neither the last sample nor a probe racing with a lost session can
+// establish that the next session works. The caller holds lastMu.
+func (t *tunnel) invalidateSessionLocked() {
+	t.last.handshakeTime = handshakeTime{}
+	t.last.probePassed = 0
+	t.probePassed.Store(false)
+	if t.roundCancel != nil {
+		t.roundCancel()
+	}
+}
+
+func (t *tunnel) restoreLink() bool {
+	// Stop clears keypairs but leaves the handshake timestamp intact.
+	// Capture it before reopening sockets so only a new one can qualify.
+	stale, ok := t.peerStatus()
+	if !ok {
+		return false
+	}
+	if err := t.dev.Up(); err != nil {
+		// A failed bind clears the previous port. Retry once on a fresh one.
+		if err := t.dev.Up(); err != nil {
+			return false
+		}
+	}
+	t.lastMu.Lock()
+	t.invalidated = stale.handshakeTime
+	t.down = false
+	t.lastMu.Unlock()
+	if t.probeStart != nil {
+		signal(t.probeStart)
+	}
+	// Profiles with keepalives disabled need an initiation too. The peer
+	// throttles a duplicate from Up.
+	if peer := t.peer(); peer != nil {
+		_ = peer.SendHandshakeInitiation(false)
+	}
+	return true
 }
 
 func newConfiguredDevice(adapter tun.Device, bind conn.Bind, uapi []byte, logger *device.Logger) (*device.Device, error) {
@@ -279,6 +462,12 @@ func (bind *endpointBind) Close() error {
 	return bind.Bind.Close()
 }
 
+func (bind *endpointBind) isOpen() bool {
+	bind.mu.RLock()
+	defer bind.mu.RUnlock()
+	return bind.opened
+}
+
 func (bind *endpointBind) Send(buffers [][]byte, endpoint conn.Endpoint) error {
 	err := bind.send(buffers, endpoint)
 	if err != nil {
@@ -299,23 +488,49 @@ func (bind *endpointBind) send(buffers [][]byte, endpoint conn.Endpoint) error {
 	return bind.Bind.Send(buffers, endpoint)
 }
 
-// status reads the configured peer's counters (one UAPI get, filtered).
+// peerStatus reads the configured peer's raw counters (one UAPI get, filtered).
+func (t *tunnel) peerStatus() (tunnelStatus, bool) {
+	// The peer credits the bytes before it passes a packet to the tap.
+	// Sample the tap first so an IP reply cannot be paired with older
+	// handshake and byte counters when it arrives during the UAPI read.
+	receivedIP := t.receivedIP.Load()
+	stats := peerStats{key: t.peerKey}
+	if t.dev.IpcGetOperation(&stats) != nil || !stats.complete() {
+		return tunnelStatus{}, false
+	}
+	current := tunnelStatus{
+		handshakeTime: handshakeTime{
+			lastHandshake:     int64(min(stats.handshake, math.MaxInt64)),
+			lastHandshakeNsec: uint32(stats.handshakeNsec),
+		},
+		received:   stats.received,
+		receivedIP: receivedIP,
+		sent:       stats.sent,
+		refused:    t.bind.refused.Load(),
+	}
+	if t.probePassed.Load() {
+		current.probePassed = 1
+	}
+	return current, true
+}
+
+// Serialize samples with link transitions so that a read started before
+// Down cannot republish the previous session when the interface comes up.
 func (t *tunnel) status() (tunnelStatus, int32) {
+	t.lastMu.Lock()
+	defer t.lastMu.Unlock()
 	if !t.selfStopped.Load() {
-		stats := peerStats{key: t.peerKey}
-		if t.dev.IpcGetOperation(&stats) == nil && stats.complete() {
-			current := tunnelStatus{
-				lastHandshake: int64(min(stats.handshake, math.MaxInt64)),
-				received:      stats.received,
-				sent:          stats.sent,
-				refused:       t.bind.refused.Load(),
+		if current, ok := t.peerStatus(); ok {
+			// pathChanged returns before followPath runs. Do not publish a
+			// session already due for expiry while the rebind is pending.
+			if t.pending.Load() != 0 && current.age() >= device.RejectAfterTime {
+				current.handshakeTime = handshakeTime{}
+				current.probePassed = 0
 			}
-			if t.probePassed.Load() {
-				current.probePassed = 1
+			if t.down || !t.bind.isOpen() || current.handshakeTime == t.invalidated {
+				current.handshakeTime = handshakeTime{}
 			}
-			t.lastMu.Lock()
 			t.last = current
-			t.lastMu.Unlock()
 			return current, codeOK
 		}
 		if !t.selfStopped.Load() {
@@ -324,9 +539,8 @@ func (t *tunnel) status() (tunnelStatus, int32) {
 	}
 	// A device that closed itself has no peer left: report its last
 	// counters with the stop code, the equivalent of "ERROR engine_stopped".
-	t.lastMu.Lock()
 	stopped := t.last
-	t.lastMu.Unlock()
+	stopped.handshakeTime = handshakeTime{}
 	if t.probePassed.Load() {
 		stopped.probePassed = 1
 	}
@@ -378,6 +592,11 @@ func signal(request chan<- struct{}) {
 	}
 }
 
+const (
+	pathRequested uint32 = 1 << iota
+	wakeRequested
+)
+
 // pathChanged opens the UDP sockets again and lets the peer hear of the new
 // path, in the background (wgBumpSockets of WireGuardKit). boundIf is the
 // physical interface, 0 when none is known; woke tells that the Mac slept.
@@ -385,7 +604,9 @@ func (t *tunnel) pathChanged(boundIf uint32, woke bool) {
 	t.bind.boundIf.Store(boundIf)
 	t.bind.looped.Store(false)
 	if woke {
-		t.woke.Store(true)
+		t.pending.Or(wakeRequested)
+	} else {
+		t.pending.Or(pathRequested)
 	}
 	signal(t.path)
 }
@@ -401,7 +622,7 @@ func (t *tunnel) followPath() {
 		case <-t.path:
 		}
 		delay := pathRetryFirst
-		for t.dev.BindUpdate() != nil {
+		for t.rebind() != nil {
 			logCode(logWarn, logWGBind)
 			select {
 			case <-closed:
@@ -412,41 +633,69 @@ func (t *tunnel) followPath() {
 				delay = min(2*delay, pathRetryLongest)
 			}
 		}
-		t.resume(t.woke.Swap(false))
 	}
 }
 
 // wallClock is the time the session's age is counted with. Tests advance it.
 var wallClock = time.Now
 
-// resume lets the peer hear of the new sockets at once. The device renews its
+func (t *tunnel) peer() *device.Peer {
+	var key device.NoisePublicKey
+	if key.FromHex(t.peerKey) != nil {
+		return nil
+	}
+	return t.dev.LookupPeer(key)
+}
+
+// rebind lets the peer hear of the new sockets at once. The device renews its
 // session after 120 s and drops it after 180 s, as the peer does, but by a
 // clock that stops while the Mac sleeps: it would go on with a session the
 // peer dropped until 15 s pass without an answer. The wall clock decides
 // here: a session the peer dropped is abandoned for a new handshake, and one
-// due for renewal, or that lived through a sleep, is renewed while it still
-// serves.
-func (t *tunnel) resume(woke bool) {
-	var key device.NoisePublicKey
-	if key.FromHex(t.peerKey) != nil {
-		return
+// due for renewal, or that lived through a sleep, is kept while we request
+// renewal. The device may suppress an initiation too close to the last one.
+func (t *tunnel) rebind() error {
+	// Serialize the whole attempt with status reads. A failed BindUpdate
+	// leaves the sockets closed. On success, expire any dropped session
+	// before a reader can see the new sockets with the old handshake.
+	t.lastMu.Lock()
+	if err := t.dev.BindUpdate(); err != nil {
+		t.lastMu.Unlock()
+		return err
 	}
-	peer := t.dev.LookupPeer(key)
-	if peer == nil {
-		return
+	woke := t.pending.Swap(0)&wakeRequested != 0
+	peer := t.peer()
+	if t.down || peer == nil {
+		t.lastMu.Unlock()
+		return nil
 	}
-	var age time.Duration
-	if status, code := t.status(); code == codeOK && status.lastHandshake != 0 {
-		age = wallClock().Sub(time.Unix(status.lastHandshake, 0))
+	status, ok := t.peerStatus()
+	if !ok {
+		t.lastMu.Unlock()
+		return nil
 	}
-	if age >= device.RejectAfterTime {
-		peer.ExpireCurrentKeypairs() // the next initiation is then not held back
-	} else {
+	age := status.age()
+	expired := status.lastHandshake != 0 && status.handshakeTime == t.invalidated
+	if !expired && age >= device.RejectAfterTime {
+		t.invalidated = status.handshakeTime
+		t.invalidateSessionLocked()
+		peer.ExpireCurrentKeypairs()
+		expired = true
+		if t.probeStart != nil {
+			signal(t.probeStart)
+		}
+	}
+	t.lastMu.Unlock()
+
+	// Do not hold the sample lock across network sends. A second change
+	// while awaiting a new handshake must respect the peer's retry timer.
+	if !expired {
 		t.dev.SendKeepalivesToPeersWithCurrentKeypair()
 	}
-	if woke || age >= device.RekeyAfterTime {
+	if woke || expired || age >= device.RekeyAfterTime {
 		_ = peer.SendHandshakeInitiation(false)
 	}
+	return nil
 }
 
 // stop is idempotent: cancel the probe, fail the pending questions, close

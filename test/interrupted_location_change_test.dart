@@ -64,6 +64,236 @@ const _down = ApiException(
 );
 
 void main() {
+  for (final launch in [true, false]) {
+    for (final protocol in ['openvpn', 'wireguard']) {
+      testWidgets('a failed migration GET keeps the plain destination '
+          'recovered on a second read ($protocol, launch $launch)', (
+        tester,
+      ) async {
+        withHostPlatform(HostPlatform.macos);
+        final server = _Server(at: frankfurt2)
+          ..listed = const [_paris, frankfurt1, frankfurt2]
+          ..followFailure = _down;
+        // The choice made to start the move has no later ordering tag.
+        final store = _Store()
+          ..owner = (accountId: testProfile.userId, deviceId: 'device-1')
+          ..marker = _marker
+          ..selected = frankfurt2.id
+          ..killSwitchSetting = false
+          ..autoConnect = launch
+          ..protocol = protocol
+          ..onReadChoice = () async => throw StateError('unreadable choice');
+        final app = _app(server, store, _OpenVpn());
+        try {
+          await app.initialize();
+          if (!launch) await app.quickConnect();
+          await tester.pump();
+          expect(server.polled, contains(_marker.migrationId));
+          expect(server.requests, isEmpty);
+          expect(server.at.id, frankfurt2.id);
+          expect(store.selected, frankfurt2.id);
+          expect(app.selectedLocation?.id, frankfurt2.id);
+          expect(app.tunnelLocationId, frankfurt2.id);
+        } finally {
+          app.dispose();
+        }
+      });
+    }
+  }
+
+  test('Connect can recover a saved OpenVPN server after the first '
+      'inventory failed', () async {
+    withHostPlatform(HostPlatform.macos);
+    final server = _Server(at: frankfurt1)
+      ..listed = const [_paris]
+      ..devicesFailure = _down;
+    final store = _Store()
+      ..owner = (accountId: testProfile.userId, deviceId: 'device-1');
+    final app = _app(server, store, _OpenVpn());
+    addTearDown(app.dispose);
+    await app.initialize();
+    expect(app.selectedLocation, isNull);
+    server.devicesFailure = null;
+    await app.quickConnect();
+    expect(app.tunnelLocationId, frankfurt1.id);
+    expect(server.requests, isEmpty);
+  });
+
+  for (final standby in [true, false]) {
+    testWidgets('OpenVPN retries a missing inventory for a saved server '
+        'outside discovery (standby $standby)', (tester) async {
+      withHostPlatform(HostPlatform.macos);
+      final server = _Server(at: frankfurt1)
+        ..listed = const [_paris]
+        ..devicesFailure = _down;
+      final store = _Store()
+        ..owner = (accountId: testProfile.userId, deviceId: 'device-1')
+        ..killSwitchSetting = standby;
+      final openVpn = _OpenVpn()
+        ..appliedKillSwitch = standby
+        ..protectionActive = standby
+        ..connected = true;
+      final app = _app(server, store, openVpn);
+      try {
+        await app.initialize();
+        await tester.pump(const Duration(seconds: 7));
+        expect(app.activeProtocol, VpnProtocol.openVpn);
+        openVpn.connected = false;
+        for (var i = 0; i < 17; i++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(app.selectedLocation, isNull);
+        final reads = server.deviceReads;
+        server.devicesFailure = null;
+        for (var i = 0; i < 120 && openVpn.importCalls == 0; i++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(server.deviceReads, greaterThan(reads));
+        expect(server.requests, isEmpty);
+        expect(openVpn.importCalls, 1);
+        expect(app.tunnelLocationId, frankfurt1.id);
+      } finally {
+        app.dispose();
+      }
+    });
+  }
+
+  for (final scenario in ['launch', 'manual', 'after disconnect', 'retry']) {
+    testWidgets('a failed protocol read cannot select Automatic ($scenario)', (
+      tester,
+    ) async {
+      withHostPlatform(HostPlatform.macos);
+      final store = _Store()
+        ..protocolFailures = scenario == 'retry' ? 2 : 1
+        ..autoConnect = scenario == 'launch'
+        ..killSwitchSetting = false;
+      final openVpn = _OpenVpn()
+        ..connected = scenario == 'after disconnect'
+        ..appliedKillSwitch = false;
+      final server = _Server(at: frankfurt1);
+      final app = _app(server, store, openVpn);
+      try {
+        await app.initialize();
+        if (scenario == 'after disconnect') {
+          expect(app.activeProtocol, VpnProtocol.openVpn);
+          await app.disconnectVpn();
+        }
+        if (scenario == 'retry') {
+          await app.quickConnect();
+          expect(app.errorMessage, contains('stockage'));
+          expect(app.activeProtocol, isNull);
+          expect(openVpn.importCalls, 0);
+        }
+        if (scenario == 'launch') {
+          await tester.pump(const Duration(seconds: 2));
+        } else {
+          await app.quickConnect();
+        }
+        expect(server.registerStarted.isCompleted, isFalse);
+        expect(store.protocolReads, scenario == 'retry' ? 3 : 2);
+        expect(openVpn.importCalls, 1);
+        expect(app.protocolPreference, VpnProtocolPreference.openVpn);
+        expect(app.vpnProtocol, VpnProtocol.openVpn);
+        expect(app.activeProtocol, VpnProtocol.openVpn);
+      } finally {
+        app.dispose();
+      }
+    });
+  }
+
+  testWidgets('a newer protocol write wins over the delayed launch read', (
+    tester,
+  ) async {
+    withHostPlatform(HostPlatform.macos);
+    final gate = Completer<void>();
+    final store = _Store()
+      ..protocolFailures = 1
+      ..protocolGate = gate
+      ..autoConnect = true;
+    final server = _Server(at: frankfurt1);
+    final openVpn = _OpenVpn();
+    final app = _app(server, store, openVpn);
+    try {
+      await app.initialize();
+      await tester.pump(const Duration(seconds: 2));
+      expect(store.protocolReads, 2);
+      expect(server.registerStarted.isCompleted, isFalse);
+      await app.setProtocolPreference(VpnProtocolPreference.wireGuard);
+      gate.complete();
+      await tester.pump();
+      expect(store.protocol, 'wireguard');
+      expect(app.protocolPreference, VpnProtocolPreference.wireGuard);
+      expect(app.activeProtocol, VpnProtocol.wireGuard);
+      expect(openVpn.importCalls, 0);
+    } finally {
+      if (!gate.isCompleted) gate.complete();
+      app.dispose();
+    }
+  });
+
+  testWidgets('an unknown protocol waits for an explicit replacement', (
+    tester,
+  ) async {
+    withHostPlatform(HostPlatform.macos);
+    final store = _Store()
+      ..protocol = 'unknown'
+      ..autoConnect = true;
+    final server = _Server(at: frankfurt1);
+    final openVpn = _OpenVpn();
+    final app = _app(server, store, openVpn);
+    try {
+      await app.initialize();
+      await tester.pump(const Duration(seconds: 3));
+      await app.quickConnect();
+      expect(app.errorMessage, contains('stockage'));
+      expect(server.registerStarted.isCompleted, isFalse);
+      expect(openVpn.importCalls, 0);
+      await app.setProtocolPreference(VpnProtocolPreference.openVpn);
+      await app.quickConnect();
+      expect(app.activeProtocol, VpnProtocol.openVpn);
+      expect(store.protocol, 'openvpn');
+    } finally {
+      app.dispose();
+    }
+  });
+
+  testWidgets('an unreadable protocol leaves Automatic available as a choice', (
+    tester,
+  ) async {
+    withHostPlatform(HostPlatform.macos);
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final store = _Store()..protocolFailures = 100;
+    final app = _app(_Server(at: frankfurt1), store, _OpenVpn());
+    try {
+      await app.initialize();
+      await tester.pumpWidget(FuzeVpnApp(controller: app));
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Protocole VPN : Statut indisponible'), findsOneWidget);
+      expect(find.textContaining('stockage protégé'), findsOneWidget);
+      app.selectSection(AppSection.settings);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('settings-category-connection')),
+      );
+      await tester.pumpAndSettle();
+      SegmentedButton<VpnProtocolPreference> selector() =>
+          tester.widget(find.byType(SegmentedButton<VpnProtocolPreference>));
+      expect(selector().selected, isEmpty);
+      expect(find.byKey(const ValueKey('protocol-notice')), findsOneWidget);
+      await tester.ensureVisible(find.text('Automatique'));
+      await tester.tap(find.text('Automatique'));
+      await tester.pumpAndSettle();
+      expect(store.protocol, 'auto');
+      expect(selector().selected, {VpnProtocolPreference.automatic});
+      expect(find.byKey(const ValueKey('protocol-notice')), findsNothing);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      app.dispose();
+    }
+  });
+
   group('reopened under the kill switch', () {
     for (final finished in [true, false]) {
       testWidgets('the automatic reconnection goes where the interrupted '
@@ -159,6 +389,809 @@ void main() {
   });
 
   group('a change overtaken by another connection', () {
+    for (final terminal in ['ready', 'missing']) {
+      for (final scenario in ['listed', 'unlisted', 'newer choice', 'retry']) {
+        testWidgets('a failed startup choice read preserves the newer server '
+            '($terminal, $scenario)', (tester) async {
+          withHostPlatform(HostPlatform.macos);
+          final server = _Server(at: frankfurt1)..followFailure = _down;
+          final store = _Store()..marker = _marker;
+          final first = _app(server, store, _OpenVpn());
+          await first.initialize();
+          await first.prepareLocationChange(_paris);
+          expect(store.selected, contains(_marker.migrationId));
+          first.dispose();
+
+          server
+            ..at = frankfurt2
+            ..followFailure = terminal == 'missing' ? _notFound : null
+            ..answers = ['ready']
+            ..nextMigrationId = 'migration-2';
+          if (scenario == 'unlisted') {
+            server.listed = const [frankfurt1, frankfurt2];
+          }
+          store.autoConnect = scenario == 'retry';
+          final app = _app(server, store, _OpenVpn());
+          try {
+            store.onReadChoice = () async {
+              if (scenario == 'retry') {
+                store.onReadChoice = () async =>
+                    throw PlatformException(code: 'storage_access_denied');
+              } else if (scenario == 'newer choice') {
+                store.onReadChoice = () async {
+                  await app.prepareLocationChange(frankfurt1);
+                };
+              }
+              throw PlatformException(code: 'storage_access_denied');
+            };
+            await app.initialize();
+            if (scenario == 'retry') {
+              expect(store.marker, _marker);
+              expect(server.requests, isEmpty);
+              expect(server.profileRequests, 0);
+              expect(store.selected, contains(_paris.id));
+              await tester.pump(const Duration(seconds: 2));
+              await tester.pump();
+              expect(server.requests, [_paris.id]);
+              expect(store.marker?.targetLocationId, _paris.id);
+            } else {
+              expect(store.marker, isNull);
+              expect(server.requests, isEmpty);
+              if (scenario == 'unlisted') {
+                expect(app.selectedLocation, isNull);
+                server.listed = const [frankfurt1, frankfurt2, _paris];
+                await app.refreshLocations();
+              }
+            }
+            final wanted = scenario == 'newer choice' ? frankfurt1 : _paris;
+            expect(app.realDeviceLocation, frankfurt2);
+            expect(app.selectedLocation, wanted);
+            expect(store.selected, contains(wanted.id));
+          } finally {
+            app.dispose();
+          }
+        });
+      }
+    }
+
+    for (final scenario in [
+      'same window',
+      'restart',
+      'newer choice',
+      'temporary storage failure',
+    ]) {
+      testWidgets('a later choice survives returning to the account '
+          '($scenario)', (tester) async {
+        withHostPlatform(HostPlatform.macos);
+        final server = _Server(at: frankfurt1)..followFailure = _down;
+        final store = _Store()..marker = _marker;
+        var app = _app(server, store, _OpenVpn());
+        await app.initialize();
+        await tester.pump();
+        expect(server.polled, [_marker.migrationId]);
+        await app.prepareLocationChange(_paris);
+        expect(app.selectedLocation, _paris);
+        expect(store.selected, contains(_marker.migrationId));
+        await app.signOut();
+        expect(app.profile, isNull);
+        if (scenario == 'restart') {
+          app.dispose();
+          app = _app(server, store, _OpenVpn());
+          await app.initialize();
+        }
+        var choseDuringRead = false;
+        if (scenario == 'newer choice') {
+          store.onReadChoice = () async {
+            await app.prepareLocationChange(frankfurt1);
+            choseDuringRead = true;
+          };
+        } else if (scenario == 'temporary storage failure') {
+          store.onReadChoice = () async => throw StateError('unreadable choice');
+        }
+        server
+          ..at = frankfurt2
+          ..followFailure = null
+          ..answers = ['ready', 'ready'];
+        bool? signedIn;
+        unawaited(
+          app
+              .signIn(email: testProfile.email, password: 'synthetic')
+              .then((value) => signedIn = value),
+        );
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+        expect(signedIn, isTrue, reason: app.errorMessage);
+        if (scenario == 'temporary storage failure') {
+          expect(store.marker, _marker);
+          expect(store.selected, contains(_paris.id));
+          expect(server.polled, [_marker.migrationId]);
+        }
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+        final wanted = scenario == 'newer choice' ? frankfurt1 : _paris;
+        expect(choseDuringRead, scenario == 'newer choice');
+        expect(app.realDeviceLocation, frankfurt2);
+        expect(app.selectedLocation, wanted);
+        expect(store.selected, wanted.id);
+        expect(store.marker, isNull);
+        expect(server.requests, isEmpty);
+        app.dispose();
+      });
+    }
+
+    test('audit migration - old target missing when resumed, and the listed '
+        'server stays', () async {
+      withHostPlatform(HostPlatform.macos);
+      final server = _Server(at: _paris)..answers = ['ready'];
+      final store = _Store()..marker = _marker;
+      final app = _ready(server, store, _OpenVpn(), selected: _paris)
+        ..locations = const [_paris, frankfurt1];
+      addTearDown(app.dispose);
+
+      await app.resumeLocationMigration();
+
+      expect(app.isLocationMigrationActive, isFalse);
+      expect(app.locationMigrationError, isNull);
+      expect(app.selectedLocation, _paris);
+      expect(app.realDeviceLocation, _paris);
+      expect(store.marker, isNull);
+      expect(store.selected, isNot(frankfurt2.id));
+      expect(
+        await app.prepareLocationChange(frankfurt1),
+        LocationChangePreparation.selectedLocally,
+      );
+      expect(app.selectedLocation, frankfurt1);
+    });
+
+    test('an old unlisted saved destination follows the authenticated device',
+        () async {
+      withHostPlatform(HostPlatform.macos);
+      final server = _Server(at: _paris)
+        ..listed = const [_paris, frankfurt1]
+        ..answers = ['ready'];
+      final store = _Store()
+        ..selected = frankfurt2.id
+        ..marker = _marker;
+      final app = _app(server, store, _OpenVpn());
+      addTearDown(app.dispose);
+      await app.initialize();
+      expect(app.isLocationMigrationActive, isFalse);
+      expect(app.selectedLocation, _paris);
+      expect(store.selected, _paris.id);
+      expect(store.marker, isNull);
+    });
+
+    for (final lateError in [false, true]) {
+      testWidgets('a late marker response never replaces the next migration '
+          '(not found: $lateError)', (tester) async {
+        withHostPlatform(HostPlatform.macos);
+        final server = _Server(at: frankfurt1)..followFailure = _down;
+        final store = _Store()..marker = _marker;
+        final app = _ready(server, store, _OpenVpn());
+        await app.resumeLocationMigration();
+        final old = Completer<LocationMigration>();
+        server
+          ..followFailure = null
+          ..nextMigrationId = 'migration-2'
+          ..oldResponse = old;
+        await tester.pump(const Duration(seconds: 2));
+        expect(server.polled, ['migration-1', 'migration-1']);
+        await app.prepareLocationChange(_paris);
+        await app.toggleConnection();
+        expect(store.marker?.migrationId, 'migration-2');
+        if (lateError) {
+          old.completeError(_notFound);
+        } else {
+          old.complete(server._change('ready', frankfurt2.id));
+        }
+        await tester.pump();
+        expect(app.locationMigration?.migrationId, 'migration-2');
+        expect(store.marker?.migrationId, 'migration-2');
+        server.at = _paris;
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+        expect(server.polled.last, 'migration-2');
+        expect(app.tunnelLocationId, _paris.id);
+        expect(store.marker, isNull);
+        app.dispose();
+      });
+    }
+
+    test('a later choice outlives a restart before the old marker is ready',
+        () async {
+      withHostPlatform(HostPlatform.macos);
+      final server = _Server(at: frankfurt1)..followFailure = _down;
+      final store = _Store()..marker = _marker;
+      final first = _ready(server, store, _OpenVpn());
+      await first.resumeLocationMigration();
+      await first.prepareLocationChange(_paris);
+      expect(first.selectedLocation, _paris);
+      first.dispose();
+
+      server
+        ..at = frankfurt2
+        ..followFailure = null
+        ..answers = ['ready'];
+      final second = _app(server, store, _OpenVpn());
+      addTearDown(second.dispose);
+      await second.initialize();
+      expect(second.realDeviceLocation, frankfurt2);
+      expect(second.selectedLocation, _paris);
+      expect(store.selected, _paris.id);
+      expect(store.marker, isNull);
+      await second.toggleConnection();
+      expect(server.requests, [_paris.id]);
+    });
+
+    for (final terminal in ['ready', 'missing']) {
+      test('an unlisted later choice survives a $terminal marker', () async {
+        withHostPlatform(HostPlatform.macos);
+        final server = _Server(at: frankfurt1)..followFailure = _down;
+        final store = _Store()..marker = _marker;
+        final first = _ready(server, store, _OpenVpn());
+        await first.resumeLocationMigration();
+        await first.prepareLocationChange(_paris);
+        first.dispose();
+        server
+          ..at = frankfurt2
+          ..followFailure = terminal == 'missing' ? _notFound : null
+          ..listed = const [frankfurt1, frankfurt2]
+          ..answers = ['ready'];
+        final second = _app(server, store, _OpenVpn());
+        addTearDown(second.dispose);
+        await second.initialize();
+        expect(second.realDeviceLocation, frankfurt2);
+        expect(second.selectedLocation, isNull);
+        expect(store.selected, contains(_paris.id));
+        expect(store.marker, isNull);
+        await second.quickConnect();
+        expect(server.requests, isEmpty);
+        expect(server.profileRequests, 0);
+        server.listed = const [frankfurt1, frankfurt2, _paris];
+        await second.refreshLocations();
+        expect(second.selectedLocation, _paris);
+        await second.quickConnect();
+        expect(server.requests, [_paris.id]);
+      });
+    }
+
+    for (final duringRead in [false, true]) {
+      test('a choice outlives a marker read or a failed replacement '
+          '(read pending: $duringRead)', () async {
+        withHostPlatform(HostPlatform.macos);
+        final server = _Server(at: frankfurt1)..followFailure = _down;
+        final store = _Store()..marker = _marker;
+        final first = _ready(server, store, _OpenVpn());
+        final chosen = duringRead ? _paris : frankfurt1;
+        if (duringRead) {
+          store.readGate = Completer<void>();
+          final reading = first.resumeLocationMigration();
+          await store.readStarted.future;
+          await first.prepareLocationChange(chosen);
+          store.readGate!.complete();
+          await reading;
+        } else {
+          await first.resumeLocationMigration();
+          await first.prepareLocationChange(_paris);
+          server.failure = _refused;
+          await first.quickConnect();
+          expect(server.requests, [_paris.id]);
+          await first.prepareLocationChange(chosen);
+        }
+        expect(first.selectedLocation, chosen);
+        expect(store.marker, _marker);
+        first.dispose();
+        server
+          ..at = frankfurt2
+          ..followFailure = null
+          ..failure = null
+          ..answers = ['ready'];
+        final second = _app(server, store, _OpenVpn());
+        addTearDown(second.dispose);
+        await second.initialize();
+        expect(second.realDeviceLocation, frankfurt2);
+        expect(second.selectedLocation, chosen);
+        expect(store.selected, chosen.id);
+        expect(store.marker, isNull);
+      });
+    }
+
+    for (final connected in [true, false]) {
+      test('a previous marker cannot overtake a new choice after a failed '
+          'marker read or a lost POST (connected: $connected)', () async {
+        withHostPlatform(HostPlatform.macos);
+        final server = _Server(at: frankfurt1)..followFailure = _down;
+        final store = _Store()..marker = _marker;
+        final first = _ready(server, store, _OpenVpn()..connected = connected)
+          ..tunnelLocationId = connected ? frankfurt1.id : null;
+        await first.resumeLocationMigration();
+        expect(server.polled, ['migration-1']);
+        server.failure = _down;
+        store.readFails = !connected;
+        final answer = await first.prepareLocationChange(_paris);
+        if (connected) {
+          expect(answer, LocationChangePreparation.confirmationRequired);
+          await first.confirmLocationChange(_paris);
+          expect(server.requests, [_paris.id]);
+        } else {
+          expect(answer, LocationChangePreparation.selectedLocally);
+        }
+        expect(store.selected, contains(_paris.id));
+        first.dispose();
+        store.readFails = false;
+        server
+          ..at = frankfurt2
+          ..followFailure = null
+          ..failure = null
+          ..answers = ['ready'];
+        final second = _app(server, store, _OpenVpn());
+        addTearDown(second.dispose);
+        await second.initialize();
+        expect(second.realDeviceLocation, frankfurt2);
+        expect(second.selectedLocation, _paris);
+        expect(store.selected, _paris.id);
+        expect(store.marker, isNull);
+      });
+    }
+
+    test('a late 404 waits for the newer preference to commit', () async {
+      withHostPlatform(HostPlatform.macos);
+      final server = _Server(at: frankfurt1)
+        ..oldResponse = Completer<LocationMigration>();
+      final store = _Store()..marker = _marker;
+      final app = _ready(server, store, _OpenVpn());
+      addTearDown(app.dispose);
+      final checking = app.resumeLocationMigration();
+      await pumpEventQueue();
+      expect(server.polled, ['migration-1']);
+      final writing = Completer<void>();
+      final release = Completer<void>();
+      final writes = <String>[];
+      store.onSaveChoice = (id) async {
+        writes.add(id);
+        if (!writing.isCompleted) writing.complete();
+        await release.future;
+      };
+      final saving = app.prepareLocationChange(_paris);
+      await writing.future;
+      server.oldResponse!.completeError(_notFound);
+      await pumpEventQueue();
+      release.complete();
+      expect(await saving, LocationChangePreparation.selectedLocally);
+      await checking;
+      expect(writes, hasLength(1));
+      expect(app.selectedLocation, _paris);
+      expect(store.selected, contains(_paris.id));
+      expect(store.marker, isNull);
+    });
+
+    for (final duringRead in [false, true]) {
+      test('a disconnected choice rechecks capabilities '
+          '(during device read: $duringRead)', () async {
+        withHostPlatform(HostPlatform.macos);
+        final server = _Server(at: frankfurt1);
+        final store = _Store();
+        final app = _ready(server, store, _OpenVpn());
+        addTearDown(app.dispose);
+        final withdrawn = Location(
+          id: _paris.id,
+          city: _paris.city,
+          countryCode: _paris.countryCode,
+          displayName: _paris.displayName,
+        );
+        Future<void> withdraw() async {
+          server.listed = [frankfurt1, withdrawn];
+          await app.refreshLocations();
+        }
+        if (!duringRead) store.onSaveChoice = (_) => withdraw();
+        await app.prepareLocationChange(_paris);
+        if (duringRead) server.onDevices = withdraw;
+        await app.quickConnect();
+        expect(app.selectedLocation, withdrawn);
+        expect(server.requests, isEmpty);
+        expect(server.profileRequests, 0);
+        expect(app.isLocationMigrationActive, isFalse);
+      });
+    }
+
+    group('unlisted OpenVPN namesakes', () {
+      const held = Location(
+        id: 'source',
+        city: 'Berlin',
+        countryCode: 'DE',
+        displayName: 'Central',
+        supportedProtocols: {VpnProtocol.openVpn},
+      );
+      const offered = Location(
+        id: 'target',
+        city: 'Berlin',
+        countryCode: 'DE',
+        displayName: 'Central',
+        supportedProtocols: {VpnProtocol.wireGuard, VpnProtocol.openVpn},
+      );
+
+      test('numbers follow the current choice across protocols', () async {
+        withHostPlatform(HostPlatform.macos);
+        final server = _Server(at: held)..listed = const [offered];
+        final app = _app(server, _Store()..selected = held.id, _OpenVpn());
+        addTearDown(app.dispose);
+        await app.initialize();
+        for (final preference in VpnProtocolPreference.values) {
+          await app.setProtocolPreference(preference);
+          expect(app.protocolPreference, preference);
+          expect(app.selectedLocation, held);
+          expect(app.locationNames.name(held).title, 'Central #1');
+          expect(app.locationNames.name(offered).title, 'Central #2');
+          expect(
+            app.orderedLocations.contains(held),
+            preference == VpnProtocolPreference.openVpn,
+          );
+        }
+        await app.setProtocolPreference(VpnProtocolPreference.wireGuard);
+        expect(
+          await app.prepareLocationChange(offered),
+          LocationChangePreparation.selectedLocally,
+        );
+        expect(app.locationNames.name(offered).title, 'Central');
+        expect(app.orderedLocations, [offered]);
+        expect(server.requests, isEmpty);
+      });
+
+      for (final change in ['inventory failure', 'withdrawal', 'WireGuard']) {
+        testWidgets('Connection and the only candidate differ after $change', (
+          tester,
+        ) async {
+          withHostPlatform(HostPlatform.macos);
+          tester.view.physicalSize = const Size(1280, 900);
+          tester.view.devicePixelRatio = 1;
+          addTearDown(tester.view.reset);
+          final server = _Server(at: held)..listed = const [offered];
+          final store = _Store()..selected = held.id;
+          final app = _app(server, store, _OpenVpn());
+          try {
+            await tester.pumpWidget(FuzeVpnApp(controller: app));
+            await tester.pumpAndSettle();
+            expect(app.isInitialized, isTrue);
+            expect(app.orderedLocations, contains(held));
+            expect(app.locationNames.name(held).title, 'Central #1');
+            if (change == 'WireGuard') {
+              await app.setProtocolPreference(VpnProtocolPreference.wireGuard);
+              expect(app.vpnStatus, VpnStatus.disconnected);
+              expect(app.selectedLocation, held);
+            } else {
+              await app.quickConnect();
+              if (change == 'withdrawal') {
+                server.at = const Location(
+                  id: 'source',
+                  city: 'Berlin',
+                  countryCode: 'DE',
+                  displayName: 'Central',
+                );
+              } else {
+                server.devicesFailure = _down;
+              }
+              await app.refreshDevices();
+              expect(app.locationNames.name(offered).title, 'Central #2');
+              await app.refreshLocations();
+              expect(app.vpnStatus, VpnStatus.connected);
+              expect(app.tunnelLocation?.id, held.id);
+            }
+            expect(app.orderedLocations, [offered]);
+            expect(app.preferredLocation(app.orderedLocations), offered);
+            app.selectSection(AppSection.connection);
+            await tester.pumpAndSettle();
+            const active = 'Central #1, Berlin, Allemagne';
+            const candidate = 'Central #2, Berlin, Allemagne';
+            expect(find.text(active), findsOneWidget);
+            app.selectSection(AppSection.locations);
+            await tester.pumpAndSettle();
+            expect(find.text('Choisir : $candidate'), findsOneWidget);
+            final row = find.byKey(
+              const ValueKey('location-select-country-DE'),
+            );
+            expect(tester.getSemantics(row).label, contains(candidate));
+            final search = find.byKey(const ValueKey('location-search'));
+            await tester.enterText(search, 'Central #2');
+            await tester.pumpAndSettle();
+            expect(
+              find.byKey(const ValueKey('location-server-target')),
+              findsOneWidget,
+            );
+            await tester.enterText(search, 'Central #1');
+            await tester.pumpAndSettle();
+            expect(
+              find.byKey(const ValueKey('location-server-source')),
+              findsNothing,
+            );
+            expect(server.requests, isEmpty);
+          } finally {
+            await tester.pumpWidget(const SizedBox.shrink());
+            app.dispose();
+          }
+        });
+      }
+    });
+
+    test('an unlisted held server can withdraw OpenVPN', () async {
+      withHostPlatform(HostPlatform.macos);
+      final held = Location(
+        id: frankfurt1.id,
+        city: frankfurt1.city,
+        countryCode: frankfurt1.countryCode,
+        displayName: frankfurt1.displayName,
+        supportedProtocols: const {VpnProtocol.openVpn},
+      );
+      final server = _Server(at: held)..listed = const [_paris];
+      final app = _app(server, _Store(), _OpenVpn());
+      addTearDown(app.dispose);
+      await app.initialize();
+      expect(app.selectedLocation, held);
+      server.at = Location(
+        id: held.id,
+        city: held.city,
+        countryCode: held.countryCode,
+        displayName: held.displayName,
+      );
+      await app.refreshDevices();
+      expect(app.selectedLocation, isNull);
+      expect(app.orderedLocations.any((node) => node.id == held.id), isFalse);
+      await app.quickConnect();
+      expect(server.profileRequests, 0);
+      expect(server.requests, isEmpty);
+      server.at = held;
+      await app.refreshDevices();
+      expect(app.selectedLocation, held);
+    });
+
+    test('a refresh can withdraw the requested protocol under a dialog',
+        () async {
+      withHostPlatform(HostPlatform.macos);
+      final server = _Server(at: frankfurt1);
+      final openVpn = _OpenVpn()..connected = true;
+      final store = _Store();
+      final app = _ready(server, store, openVpn);
+      addTearDown(app.dispose);
+      await app.prepareLocationChange(frankfurt2);
+      server.listed = [
+        frankfurt1,
+        Location(
+          id: frankfurt2.id,
+          city: frankfurt2.city,
+          countryCode: frankfurt2.countryCode,
+          displayName: frankfurt2.displayName,
+        ),
+      ];
+      await app.refreshLocations();
+      await app.confirmLocationChange(frankfurt2);
+      expect(app.vpnStatus, VpnStatus.connected);
+      expect(app.selectedLocation, frankfurt1);
+      expect(store.selected, frankfurt1.id);
+      expect(openVpn.connected, isTrue);
+      expect(openVpn.disconnectCalls, 0);
+      expect(openVpn.suspensions, 0);
+      expect(server.requests, isEmpty);
+    });
+
+    test('a server removed while saving the intent is not contacted', () async {
+      withHostPlatform(HostPlatform.macos);
+      final server = _Server(at: frankfurt1);
+      final openVpn = _OpenVpn()..connected = true;
+      final store = _Store();
+      final app = _ready(server, store, openVpn);
+      addTearDown(app.dispose);
+      await app.prepareLocationChange(frankfurt2);
+      store.onSaveChoice = (id) async {
+        if (id == frankfurt2.id) {
+          server.listed = const [frankfurt1, _paris];
+          await app.refreshLocations();
+        }
+      };
+      await app.confirmLocationChange(frankfurt2);
+      expect(app.vpnStatus, VpnStatus.connected);
+      expect(app.selectedLocation, frankfurt1);
+      expect(store.selected, frankfurt1.id);
+      expect(openVpn.suspensions + openVpn.disconnectCalls, 0);
+      expect(server.requests, isEmpty);
+    });
+
+    test('an unlisted OpenVPN-only server stays selected until a refusal, '
+        'including across launches', () async {
+      withHostPlatform(HostPlatform.macos);
+      final held = Location(
+        id: frankfurt1.id,
+        city: frankfurt1.city,
+        countryCode: frankfurt1.countryCode,
+        displayName: frankfurt1.displayName,
+        supportedProtocols: const {VpnProtocol.openVpn},
+      );
+      final server = _Server(at: held)..listed = const [_paris];
+      final store = _Store();
+      final first = _app(server, store, _OpenVpn());
+      await first.initialize();
+      expect(first.selectedLocation, held);
+      await first.refreshLocations();
+      expect(first.selectedLocation, held);
+      expect(first.orderedLocations, contains(held));
+      await first.quickConnect();
+      expect(first.tunnelLocationId, held.id);
+      await first.refreshLocations();
+      expect(first.selectedLocation, held);
+      await first.disconnectVpn();
+      server
+        ..profileFailures = 1
+        ..profileFailure = const ApiException(
+          statusCode: 409,
+          observedHttpStatus: 409,
+          errorCode: 'server_full',
+        );
+      await first.quickConnect();
+      await pumpEventQueue();
+      expect(first.selectedLocation, isNull);
+      expect(first.orderedLocations, isNot(contains(held)));
+      first.dispose();
+      final second = _app(server, store, _OpenVpn());
+      addTearDown(second.dispose);
+      await second.initialize();
+      expect(second.selectedLocation, isNull);
+      await second.setProtocolPreference(VpnProtocolPreference.wireGuard);
+      await second.setProtocolPreference(VpnProtocolPreference.openVpn);
+      expect(second.selectedLocation, isNull);
+      await second.quickConnect();
+      expect(second.vpnStatus, isNot(VpnStatus.connected));
+      expect(server.profileRequests, 2);
+    });
+
+    for (final protocol in VpnProtocol.values) {
+      for (final connected in [true, false]) {
+        for (final bound in [true, false]) {
+          test('preparing ${protocol.name}, connected $connected, bound '
+              '$bound, never mutates the account', () async {
+            final server = _Server(at: frankfurt1);
+            final native = _OpenVpn()..connected = connected;
+            final app = _ready(server, _Store(), native)
+              ..vpnProtocol = protocol
+              ..activeProtocol = connected ? protocol : null
+              ..currentDeviceId = bound ? 'device-1' : null;
+            addTearDown(app.dispose);
+            expect(
+              await app.prepareLocationChange(frankfurt2),
+              connected
+                  ? LocationChangePreparation.confirmationRequired
+                  : LocationChangePreparation.selectedLocally,
+            );
+            expect(app.selectedLocation, connected ? frankfurt1 : frankfurt2);
+            expect(server.deviceReads, 0);
+            expect(server.requests, isEmpty);
+            expect(server.registerStarted.isCompleted, isFalse);
+          });
+        }
+      }
+    }
+
+    for (final open in [true, false]) {
+      testWidgets('a failed suspension restores the unlisted choice and its '
+          'order across restart (OpenVPN: $open)', (tester) async {
+        withHostPlatform(HostPlatform.macos);
+        final server = _Server(at: frankfurt1)
+          ..listed = const [frankfurt1, frankfurt2];
+        const previous = '{"version":1,"id":"paris-01","after":"migration-1"}';
+        final store = _Store()
+          ..protocol = open ? 'openvpn' : 'wireguard'
+          ..selected = previous
+          ..killSwitchSetting = false;
+        final wireGuard = _WireGuard()
+          ..connected = !open
+          ..appliedKillSwitch = false
+          ..failDisconnect = true;
+        final openVpn = _OpenVpn()
+          ..connected = open
+          ..appliedKillSwitch = false
+          ..failDisconnect = true;
+        final app = AppController(
+          api: server,
+          store: store,
+          wireguard: wireGuard,
+          openVpn: openVpn,
+          window: ProbeWindow(),
+          updates: _NoUpdates(),
+        );
+        try {
+          await app.initialize();
+          expect(app.vpnStatus, VpnStatus.connected);
+          expect(app.selectedLocation, isNull);
+          await app.prepareLocationChange(frankfurt2);
+          final change = app.confirmPreparedLocationChange();
+          for (var i = 0; i < 10; i++) {
+            await tester.pump(const Duration(milliseconds: 200));
+          }
+          await change;
+          expect(openVpn.disconnectCalls + wireGuard.disconnectCalls, 1);
+          expect(app.vpnStatus, VpnStatus.connected);
+          expect(server.requests, isEmpty);
+          expect(server.registerStarted.isCompleted, isFalse);
+          expect(store.selected, previous);
+        } finally {
+          app.dispose();
+        }
+        server.listed = const [frankfurt1, frankfurt2, _paris];
+        store.autoConnect = true;
+        final reopened = _app(server, store, _OpenVpn());
+        try {
+          await reopened.initialize();
+          if (open) {
+            expect(server.requests, [_paris.id]);
+          } else {
+            expect(reopened.tunnelLocationId, _paris.id);
+          }
+        } finally {
+          reopened.dispose();
+        }
+      });
+
+      test('a refused suspension restores the previous durable choice '
+          '(OpenVPN: $open)', () async {
+        withHostPlatform(HostPlatform.macos);
+        final server = _Server(at: frankfurt1);
+        final store = _Store();
+        final openVpn = _OpenVpn()
+          ..connected = open
+          ..failDisconnect = true;
+        final wireGuard = _WireGuard()
+          ..connected = !open
+          ..failDisconnect = true;
+        final app = _ready(server, store, openVpn, wireGuard: wireGuard)
+          ..killSwitchEnabled = false
+          ..vpnStatus = VpnStatus.connected
+          ..tunnelLocationId = frankfurt1.id;
+        if (!open) {
+          app
+            ..vpnProtocol = VpnProtocol.wireGuard
+            ..protocolPreference = VpnProtocolPreference.wireGuard
+            ..activeProtocol = VpnProtocol.wireGuard;
+        }
+        addTearDown(app.dispose);
+        await app.prepareLocationChange(frankfurt2);
+        await app.confirmPreparedLocationChange();
+        expect(app.vpnStatus, VpnStatus.connected);
+        expect(store.selected, frankfurt1.id);
+        expect(server.requests, isEmpty);
+        expect(server.registerStarted.isCompleted, isFalse);
+      });
+
+      for (final kill in [true, false]) {
+        test('a failed store keeps the source tunnel up (OpenVPN: $open, '
+            'kill switch: $kill)', () async {
+          withHostPlatform(HostPlatform.macos);
+          final server = _Server(at: frankfurt1);
+          final store = _Store()..refuseChoice = frankfurt2.id;
+          final openVpn = _OpenVpn()..connected = open;
+          final wireGuard = _WireGuard()..connected = !open;
+          final app = _ready(server, store, openVpn, wireGuard: wireGuard)
+            ..killSwitchEnabled = kill
+            ..vpnStatus = VpnStatus.connected
+            ..tunnelLocationId = frankfurt1.id;
+          if (!open) {
+            app
+              ..vpnProtocol = VpnProtocol.wireGuard
+              ..protocolPreference = VpnProtocolPreference.wireGuard
+              ..activeProtocol = VpnProtocol.wireGuard;
+          }
+          addTearDown(app.dispose);
+          await app.prepareLocationChange(frankfurt2);
+          await app.confirmPreparedLocationChange();
+          expect(app.vpnStatus, VpnStatus.connected);
+          expect(app.tunnelLocationId, frankfurt1.id);
+          expect(app.selectedLocation, frankfurt1);
+          expect(app.errorMessage, isNotEmpty);
+          expect(store.selected, frankfurt1.id);
+          expect(server.requests, isEmpty);
+          expect(server.registerStarted.isCompleted, isFalse);
+          expect(openVpn.suspensions + wireGuard.suspendCalls, 0);
+          expect(openVpn.disconnectCalls + wireGuard.disconnectCalls, 0);
+        });
+      }
+    }
+
     test('is forgotten when resumed, and the listed server stays', () async {
       final server = _Server(at: _paris)..answers = ['ready'];
       final store = _Store()..marker = _marker;
@@ -1372,11 +2405,12 @@ AppController _ready(
   _OpenVpn openVpn, {
   Location selected = frankfurt1,
   DateTime Function()? now,
+  _WireGuard? wireGuard,
 }) =>
     AppController(
         api: server,
         store: store,
-        wireguard: _WireGuard(),
+        wireguard: wireGuard ?? _WireGuard(),
         openVpn: openVpn..protectionActive = openVpn.connected,
         window: ProbeWindow(),
         updates: _NoUpdates(),
@@ -1413,6 +2447,12 @@ class _Server extends ProbeApi {
 
   /// Refuses to say how a change goes.
   Object? followFailure;
+  final polled = <String>[];
+  Completer<LocationMigration>? oldResponse;
+  String nextMigrationId = 'migration-1';
+  int profileRequests = 0;
+  int deviceReads = 0;
+  Future<void> Function()? onDevices;
 
   /// How many requests for an OpenVPN profile fail before one is answered.
   int profileFailures = 0;
@@ -1431,9 +2471,13 @@ class _Server extends ProbeApi {
     createdAt: DateTime.utc(2026, 8, 20),
   );
 
-  LocationMigration _change(String status, String target) =>
+  LocationMigration _change(
+    String status,
+    String target, {
+    String id = 'migration-1',
+  }) =>
       LocationMigration.fromJson({
-        'migration_id': 'migration-1',
+        'migration_id': id,
         'device_id': 'device-1',
         'source_location_id': frankfurt1.id,
         'target_location_id': target,
@@ -1466,6 +2510,11 @@ class _Server extends ProbeApi {
 
   @override
   Future<DeviceList> devices(String token) async {
+    deviceReads++;
+    if (onDevices case final callback?) {
+      onDevices = null;
+      await callback();
+    }
     if (devicesFailure case final failure?) throw failure;
     return DeviceList(limit: 2, devices: [device]);
   }
@@ -1498,6 +2547,7 @@ class _Server extends ProbeApi {
     required String csrPem,
     List<IpFamily>? ipFamilies,
   }) async {
+    profileRequests++;
     if (profileFailures > 0) {
       profileFailures--;
       throw profileFailure;
@@ -1527,7 +2577,7 @@ class _Server extends ProbeApi {
     requests.add(locationId);
     onRequest?.call();
     if (failure case final failure?) throw failure;
-    return _change(status, locationId);
+    return _change(status, locationId, id: nextMigrationId);
   }
 
   @override
@@ -1536,7 +2586,12 @@ class _Server extends ProbeApi {
     required String deviceId,
     required String migrationId,
   }) async {
+    polled.add(migrationId);
     if (followFailure case final failure?) throw failure;
+    if (migrationId == 'migration-2') {
+      return _change('ready', _paris.id, id: migrationId);
+    }
+    if (oldResponse case final old?) return old.future;
     if (answers.isEmpty) throw _notFound;
     return _change(answers.removeAt(0), frankfurt2.id);
   }
@@ -1544,6 +2599,16 @@ class _Server extends ProbeApi {
 
 class _Store extends ProbeStore {
   String selected = frankfurt1.id;
+  String protocol = 'openvpn';
+  int protocolReads = 0;
+  int protocolFailures = 0;
+  Completer<void>? protocolGate;
+  String? refuseChoice;
+  Future<void> Function(String id)? onSaveChoice;
+  Future<void> Function()? onReadChoice;
+  final readStarted = Completer<void>();
+  Completer<void>? readGate;
+  bool readFails = false;
   StoredLocationMigration? marker;
   String? savedToken = 'synthetic-token';
 
@@ -1555,17 +2620,42 @@ class _Store extends ProbeStore {
   Future<void> clearToken() async => savedToken = null;
 
   @override
-  Future<String?> vpnProtocol() async => 'openvpn';
+  Future<String?> vpnProtocol() async {
+    if (++protocolReads <= protocolFailures) {
+      throw PlatformException(code: 'storage_access_denied');
+    }
+    final value = protocol;
+    await protocolGate?.future;
+    return value;
+  }
+  @override
+  Future<void> saveVpnProtocol(String value) async => protocol = value;
   @override
   Future<String?> menuBarIcon() async => null;
   @override
-  Future<String?> selectedLocation() async => selected;
+  Future<String?> selectedLocation() async {
+    final snapshot = selected;
+    if (onReadChoice case final callback?) {
+      onReadChoice = null;
+      await callback();
+    }
+    return snapshot;
+  }
   @override
-  Future<void> saveSelectedLocation(String value) async => selected = value;
+  Future<void> saveSelectedLocation(String value) async {
+    if (value == refuseChoice) throw StateError('synthetic store failure');
+    if (onSaveChoice case final callback?) await callback(value);
+    selected = value;
+  }
   @override
   Future<String?> currentDeviceId() async => 'device-1';
   @override
-  Future<StoredLocationMigration?> locationMigration() async => marker;
+  Future<StoredLocationMigration?> locationMigration() async {
+    if (!readStarted.isCompleted) readStarted.complete();
+    if (readGate case final gate?) await gate.future;
+    if (readFails) throw StateError('synthetic marker read failure');
+    return marker;
+  }
   @override
   Future<void> saveLocationMigration(StoredLocationMigration value) async =>
       marker = value;
@@ -1599,8 +2689,12 @@ class _OpenVpn extends ProbeOpenVpn {
 
   @override
   Future<void> prepareNetworkProtection() async => protectionActive = true;
+  int suspensions = 0;
   @override
-  Future<void> suspendForMigration() async => connected = false;
+  Future<void> suspendForMigration() async {
+    suspensions++;
+    connected = false;
+  }
 
   /// How many connections get no answer before one works.
   int timeouts = 0;

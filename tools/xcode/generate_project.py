@@ -586,13 +586,24 @@ def build() -> str:
         "children": [Ref(T["app_ref"]), Ref(T["tests_ref"]), Ref(ext_ref), Ref(tunnel_tests_ref)],
         "name": "Products", "sourceTree": "<group>"})
 
+    # Share the address cases with Dart. The hosted RunnerTests cannot
+    # rely on reading the checkout from the application sandbox.
+    relay_cases = "stealth_relay_addresses.json"
+    relay_ref = p.add(ident("fixture", relay_cases), relay_cases, {
+        "isa": "PBXFileReference", "lastKnownFileType": "text.json",
+        "name": relay_cases, "path": "../test/fixtures/" + relay_cases, "sourceTree": "SOURCE_ROOT"})
+
+    def relay_fixture(target: str) -> Ref:
+        return Ref(p.add(ident("fixture", target, relay_cases), relay_cases + " in Resources", {
+            "isa": "PBXBuildFile", "fileRef": Ref(relay_ref)}))
+
     # Groups mirroring the folders.
     top_groups = tree.emit_groups()
     runner_group = tree.group_ids[runner_dir]
     p.objects[runner_group]["children"].append(Ref(T["resources_group"]))
     main_children = [Ref(g) for g in top_groups if g == runner_group]
     main_children += [Ref(g) for g in top_groups if g != runner_group]
-    main_children += [Ref(T["flutter_group"]), Ref(T["products"]), Ref(T["frameworks_group"])]
+    main_children += [Ref(relay_ref), Ref(T["flutter_group"]), Ref(T["products"]), Ref(T["frameworks_group"])]
     p.add(T["main_group"], "", {"isa": "PBXGroup", "children": main_children, "sourceTree": "<group>"})
     p.comments[T["main_group"]] = ""
 
@@ -636,20 +647,21 @@ def build() -> str:
     native_script = p.add(ident("phase", "native-engines"), "Build native engines", {
         "isa": "PBXShellScriptBuildPhase", "alwaysOutOfDate": 1, "buildActionMask": 2147483647, "files": [],
         "inputFileListPaths": [], "inputPaths": [], "name": "Build native engines",
-        "outputFileListPaths": [], "outputPaths": [], "runOnlyForDeploymentPostprocessing": 0,
+        "outputFileListPaths": [], "outputPaths": ["$(FUZE_XCODE_NATIVE_DIR)/lib/libfuzeengine.a"],
+        "runOnlyForDeploymentPostprocessing": 0,
         "shellPath": "/bin/sh",
         "shellScript": 'set -e\n/bin/bash "$PROJECT_DIR/../tools/build-native.sh" --from-xcode\n'})
 
     phase(T["tests_sources"], "PBXSourcesBuildPhase", "Sources", tests_sources)
     phase(T["tests_frameworks"], "PBXFrameworksBuildPhase", "Frameworks", [])
-    phase(T["tests_resources"], "PBXResourcesBuildPhase", "Resources", [])
+    phase(T["tests_resources"], "PBXResourcesBuildPhase", "Resources", [relay_fixture("RunnerTests")])
 
     tunnel_tests_sources_phase = phase(ident("phase", "tunnel-tests-sources"), "PBXSourcesBuildPhase",
                                        "Sources", tunnel_tests_sources)
     tunnel_tests_frameworks_phase = phase(ident("phase", "tunnel-tests-frameworks"), "PBXFrameworksBuildPhase",
                                           "Frameworks", tunnel_tests_links)
     tunnel_tests_resources_phase = phase(ident("phase", "tunnel-tests-resources"), "PBXResourcesBuildPhase",
-                                         "Resources", [])
+                                         "Resources", [relay_fixture("TunnelTests")])
 
     # Dependencies.
     p.add(T["proxy_assemble"], "PBXContainerItemProxy", {
@@ -873,7 +885,7 @@ def main() -> int:
             print(f"{SCHEME.relative_to(ROOT)}: {error}", file=sys.stderr)
         return 1 if errors else 0
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT.write_text(text, encoding="utf-8", newline="\n")
+    OUTPUT.write_bytes(text.encode("utf-8"))
     print(f"wrote {OUTPUT.relative_to(ROOT)}")
     return 0
 

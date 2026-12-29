@@ -195,6 +195,71 @@ func TestStopAllOvertakesAStart(t *testing.T) {
 	}
 }
 
+type pausedCloseTUN struct {
+	tun.Device
+	closing chan struct{}
+	release chan struct{}
+}
+
+func (d *pausedCloseTUN) Close() error {
+	close(d.closing)
+	<-d.release
+	return d.Device.Close()
+}
+
+func TestTunnelSlotReservedUntilClose(t *testing.T) {
+	for _, mode := range []string{"stop", "stop all", "overtaken start"} {
+		t.Run(mode, func(t *testing.T) {
+			useTestDevices(t, func(context.Context) bool { return false })
+			original := openTunnelDevice
+			paused := &pausedCloseTUN{closing: make(chan struct{}), release: make(chan struct{})}
+			unblock := sync.OnceFunc(func() { close(paused.release) })
+			defer unblock()
+			var first sync.Once
+			openTunnelDevice = func(fd int32) (tun.Device, error) {
+				adapter, err := original(fd)
+				first.Do(func() {
+					paused.Device = adapter
+					adapter = paused
+					if mode == "overtaken start" {
+						stopAll()
+					}
+				})
+				return adapter, err
+			}
+			start := func() int32 { return tunnelStart(kindWireGuard, 7, []byte(wgFixture), 0) }
+			done := make(chan int32, 1)
+			go func() {
+				handle := start()
+				if mode == "stop" {
+					tunnelStop(handle)
+				} else if mode == "stop all" {
+					stopAll()
+				}
+				done <- handle
+			}()
+			select {
+			case <-paused.closing:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the first device did not reach Close")
+			}
+			stopAll() // another stop must not release the reserved slot
+			during := start()
+			unblock()
+			result := <-done
+			if mode == "overtaken start" && result != codeEngineStopped || mode != "overtaken start" && result < 0 {
+				t.Fatalf("unexpected start result %d", result)
+			}
+			if during != codeBusy {
+				t.Fatalf("a start during Close gave %d", during)
+			}
+			if next := start(); next < 0 {
+				t.Fatalf("a start after Close gave %d", next)
+			}
+		})
+	}
+}
+
 // fuze_tunnel_dns_exchange: arguments, profile resolvers, the reply taken
 // out of the tunnel, no reply in time, and a stop while a question waits.
 func TestTunnelDNSExchangeCodes(t *testing.T) {
@@ -535,7 +600,7 @@ func TestConcurrentCallsAreSafe(t *testing.T) {
 	stopAll()
 	engine.Lock()
 	defer engine.Unlock()
-	if engine.tunnel != nil || engine.stealth != nil || engine.tunnelStarting || engine.stealthStarting {
+	if engine.tunnel != nil || engine.stealth != nil || engine.tunnelStarting || engine.tunnelStopping || engine.stealthStarting {
 		t.Fatal("the engine state leaked")
 	}
 }

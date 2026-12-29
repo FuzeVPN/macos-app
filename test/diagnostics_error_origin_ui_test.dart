@@ -14,6 +14,7 @@ import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/main.dart';
 
 import 'support/audit_fixtures.dart' as fixtures;
+import 'support/desktop_platforms.dart';
 
 class _FailingApi extends fixtures.ProbeApi {
   _FailingApi(this.failure);
@@ -42,7 +43,8 @@ class _IdleSnapshot extends DiagnosticsBridge {
       'discarded_lines': 0,
       'events': [
         {
-          'timestamp': '2026-10-05T20:12:11.932Z',
+          // A failure observed in this session, including after sign-out.
+          'timestamp': DateTime.now().toUtc().toIso8601String(),
           'area': 'broker',
           'event': 'connection_failed',
           'code': 50,
@@ -61,9 +63,11 @@ class _IdleSnapshot extends DiagnosticsBridge {
 }
 
 class _UiController extends AppController {
-  _UiController(Object? failure)
+  _UiController(Object? failure) : this.withApi(_FailingApi(failure));
+
+  _UiController.withApi(ApiClient api)
     : super(
-        api: _FailingApi(failure),
+        api: api,
         store: fixtures.ProbeStore(),
         window: fixtures.ProbeWindow(),
         wireguard: fixtures.ProbeWireGuard(),
@@ -90,37 +94,90 @@ Future<void> _mount(WidgetTester tester, _UiController app) async {
 }
 
 void main() {
-  test('AUDIT-D09 HTTP 200 remains observed even when the locations body is malformed', () async {
-    final transport = _AuditD09Http();
-    final app = AppController(
-      api: ApiClient(
-        baseUri: Uri.parse('https://fixture.invalid'),
-        client: transport,
-      ),
-      store: fixtures.ProbeStore(),
-      window: fixtures.ProbeWindow(),
-      wireguard: fixtures.ProbeWireGuard(),
-      openVpn: fixtures.ProbeOpenVpn(),
-      diagnosticsBridge: _IdleSnapshot(),
-    );
-    addTearDown(app.dispose);
-    await app.runCompleteDiagnostic();
-    expect(transport.requests, 1);
-    expect(
-      DiagnosticLog.recentLines.any(
-        (line) =>
-            line.contains('event=response_received') &&
-            line.contains('http_status=200'),
-      ),
-      isTrue,
-    );
-    final checks = {for (final item in app.diagnosticChecks) item.id: item};
-    expect(checks['api_reachability']!.result, 'failed');
-    expect(checks['connectivity']!.result, 'passed');
-    expect(checks['api_reachability']!.httpStatus, 200);
-  });
-
   TestWidgetsFlutterBinding.ensureInitialized();
+  desktopPlatforms(() {
+    for (final (length, status) in [(2, 200), (-1, 200), (2, 503)]) {
+      testWidgets('oversized response, length $length and HTTP $status', (
+        tester,
+      ) async {
+        final transport = _AuditD09Http(
+          _AuditD09Response(
+            statusCode: status,
+            contentLength: length,
+            body: const [123, 125],
+          ),
+        );
+        final app = _UiController.withApi(
+          ApiClient(
+            baseUri: Uri.parse('https://fixture.invalid'),
+            client: transport,
+            maxResponseBytes: 1,
+          ),
+        );
+        await tester.runAsync(app.runCompleteDiagnostic);
+        final checks = {for (final item in app.diagnosticChecks) item.id: item};
+        expect(transport.requests, 1);
+        expect(checks['connectivity']!.result, 'passed');
+        expect(checks['api_reachability']!.result, 'failed');
+        expect(checks['api_reachability']!.code, 'response_too_large');
+        expect(checks['api_reachability']!.httpStatus, status);
+        await _mount(tester, app);
+        expect(find.text('HTTP : $status'), findsOneWidget);
+        expect(find.text('Code d’erreur : response_too_large'), findsOneWidget);
+        expect(
+          find.textContaining('cause n’est pas encore identifiée'),
+          findsNothing,
+        );
+        expect(
+          find.textContaining('réponse HTTP en erreur'),
+          status == 503 ? findsOneWidget : findsNothing,
+        );
+        expect(
+          find.textContaining('réponse reçue n’a pas pu être interprétée'),
+          status == 200 ? findsOneWidget : findsNothing,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
+    testWidgets(
+      'AUDIT-D09 malformed locations body keeps its successful HTTP status',
+      (tester) async {
+        final transport = _AuditD09Http();
+        final app = _UiController.withApi(
+          ApiClient(
+            baseUri: Uri.parse('https://fixture.invalid'),
+            client: transport,
+          ),
+        );
+        await tester.runAsync(app.runCompleteDiagnostic);
+        expect(transport.requests, 1);
+        expect(
+          DiagnosticLog.recentLines.any(
+            (line) =>
+                line.contains('event=response_received') &&
+                line.contains('http_status=200'),
+          ),
+          isTrue,
+        );
+        final checks = {for (final item in app.diagnosticChecks) item.id: item};
+        expect(checks['api_reachability']!.result, 'failed');
+        expect(checks['api_reachability']!.code, 'invalid_api_response');
+        expect(checks['connectivity']!.result, 'passed');
+        expect(checks['api_reachability']!.httpStatus, 200);
+        await _mount(tester, app);
+        expect(find.text('HTTP : 200'), findsOneWidget);
+        expect(find.textContaining('réponse HTTP en erreur'), findsNothing);
+        expect(
+          find.text(
+            'La réponse reçue n’a pas pu être interprétée. Consultez le code d’erreur.',
+          ),
+          findsOneWidget,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  });
   test('local TLS view admits canonical reasons only', () {
     const known = DiagnosticCheckView(
       'Connexion de l’application',
@@ -424,13 +481,16 @@ void main() {
 }
 
 class _AuditD09Http implements HttpClient {
+  _AuditD09Http([_AuditD09Response? response])
+    : response = response ?? _AuditD09Response();
+  final _AuditD09Response response;
   int requests = 0;
   @override
   set connectionTimeout(Duration? value) {}
   @override
   Future<HttpClientRequest> openUrl(String method, Uri url) async {
     requests++;
-    return _AuditD09Request();
+    return _AuditD09Request(response);
   }
 
   @override
@@ -440,12 +500,14 @@ class _AuditD09Http implements HttpClient {
 }
 
 class _AuditD09Request implements HttpClientRequest {
+  _AuditD09Request(this.response);
+  final _AuditD09Response response;
   @override
   final headers = _AuditD09Headers();
   @override
   set followRedirects(bool value) {}
   @override
-  Future<HttpClientResponse> close() async => _AuditD09Response();
+  Future<HttpClientResponse> close() async => response;
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -464,19 +526,25 @@ class _AuditD09Headers implements HttpHeaders {
 }
 
 class _AuditD09Response implements HttpClientResponse {
+  _AuditD09Response({
+    this.statusCode = 200,
+    this.contentLength = 1,
+    this.body = const [123],
+  });
+  final List<int> body;
   @override
   final headers = _AuditD09Headers();
   @override
-  int get statusCode => 200;
+  final int statusCode;
   @override
-  int get contentLength => 1;
+  final int contentLength;
   @override
   StreamSubscription<List<int>> listen(
     void Function(List<int>)? onData, {
     Function? onError,
     void Function()? onDone,
     bool? cancelOnError,
-  }) => Stream<List<int>>.value([123]).listen(
+  }) => Stream<List<int>>.value(body).listen(
     onData,
     onError: onError,
     onDone: onDone,

@@ -37,6 +37,22 @@ final class ServerAuthorizationTests: XCTestCase {
         }
     }
 
+    func testStealthRelayAddressCorpus() throws {
+        struct Corpus: Decodable {
+            let profile: [String: JSONValue]
+            let addresses: [String: Bool]
+        }
+        let url = try XCTUnwrap(Bundle(for: type(of: self)).url(
+            forResource: "stealth_relay_addresses", withExtension: "json"))
+        let corpus = try JSONDecoder().decode(Corpus.self, from: Data(contentsOf: url))
+        XCTAssertFalse(corpus.addresses.isEmpty)
+        for (address, accepted) in corpus.addresses {
+            var profile = corpus.profile
+            profile["address"] = .string(address)
+            XCTAssertEqual(StealthProfile.decode(profile) != nil, accepted, address)
+        }
+    }
+
     func testAFullTunnelToARemoteServerIsAuthorized() {
         for method in ServerAuthorization.wireGuardConnectMethods.union(ServerAuthorization.openVpnConnectMethods) {
             XCTAssertNil(refusal(method: method), method)

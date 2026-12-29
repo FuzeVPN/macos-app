@@ -124,7 +124,8 @@ struct Engine::Impl {
     }
 
     Outcome Connect(const ActivationInput &activation, std::string *private_key_pem,
-                    const std::function<bool()> &cancel_requested, const std::function<bool()> &will_start);
+                    const std::function<bool()> &cancel_requested, const std::function<void()> &will_stop,
+                    const std::function<bool()> &will_start);
     bool StopLocked(std::string *code);
     std::string AttemptFailure(bool worker_exception);
 
@@ -134,7 +135,7 @@ struct Engine::Impl {
     void Teardown();
     bool EstablishedFor(std::uint64_t attempt);
     void PeerHealth(std::uint64_t attempt, bool healthy);
-    void WorkerEnded(std::uint64_t attempt) noexcept;
+    void WorkerEnded(std::uint64_t attempt, const char *rejected_option) noexcept;
 
     bool ExclusionsMatch(const TunPlan &plan) const;
 };
@@ -152,11 +153,27 @@ class CoreClient final : public openvpn::ClientAPI::OpenVPNClient {
           data_ciphers_(std::move(data_ciphers)),
           diagnostics_(std::move(diagnostics)) {}
 
-    ~CoreClient() override { SecureErase(&endpoint_); }
+    ~CoreClient() override {
+        // After the worker has been joined, release the timer while its
+        // Asio service still exists. ClientState deletes the io_context in
+        // its destructor body, before its clock_tick member is destroyed.
+        // This also covers a setup failure before the first CONNECTED.
+        state->clock_tick.reset();
+        SecureErase(&endpoint_);
+    }
 
     // ---- OpenVPNClient ----
 
     bool pause_on_connection_timeout() override { return false; }
+
+    // Core runs this callback on connect()'s single reactor thread. Reading
+    // transport_stats() or even calling reconnect() from a status or wake
+    // queue would race Core's counters, packet timestamp and session halt.
+    void clock_tick() override {
+        if (impl_.stopping.load() || !impl_.committed.load() || connection_.rejected_option) return;
+        if (mailbox_.TakeReconnect()) reconnect(0);
+        if (connection_.connected) PublishTraffic();
+    }
 
     bool socket_protect(openvpn_io::detail::socket_type socket, std::string, bool ipv6) override {
         // The provider's own sockets bypass the tunnel by Network Extension
@@ -171,29 +188,34 @@ class CoreClient final : public openvpn::ClientAPI::OpenVPNClient {
     }
 
     void event(const openvpn::ClientAPI::Event &event) override {
+        // Core cancels its tick before DISCONNECTED. If the timer had already
+        // expired, Asio can still deliver a successful completion; detach
+        // its target so that completion cannot re-arm a dead session.
+        if (event.name == "DISCONNECTED" && state->clock_tick) state->clock_tick->detach_from_parent();
+        // Only this reactor thread writes the connection state. A rejection
+        // outlives DISCONNECTED and any event already queued before stop().
+        if (connection_.rejected_option) return;
         diagnostics_->Event(event.name);
         bool protection_ready = true;
         if (event.name == "CONNECTED") {
             // The connection counts only once this attempt's tunnel settings
             // are applied (Windows AcceptOpenVpnConnected).
             protection_ready = impl_.EstablishedFor(attempt_);
-            if (!protection_ready) {
-                impl_.SetFailure("network_protection_failed");
-                stop();
-            }
+            if (protection_ready) PublishTraffic();
+            else impl_.SetFailure("network_protection_failed");
         }
+        std::optional<bool> health;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            connection_.Event(event.name, event.error, event.fatal, protection_ready,
-                              OpenVpnServerRestart(event.name, event.info));
-            if (event.error || event.fatal) impl_.SetFailure(ClassifyOpenVpnCoreEvent(event.name, event.info));
+            health = connection_.Event(event.name, event.error, event.fatal, protection_ready, event.info);
+            if (connection_.rejected_option) impl_.SetFailure(connection_.rejected_option);
+            else if (event.error || event.fatal) impl_.SetFailure(ClassifyOpenVpnCoreEvent(event.name, event.info));
         }
         condition_.notify_all();
-        if (event.name == "CONNECTED" && protection_ready) {
-            impl_.PeerHealth(attempt_, true);
-        } else if (event.name == "RECONNECTING") {
-            impl_.PeerHealth(attempt_, false);
-        }
+        if (health.has_value()) impl_.PeerHealth(attempt_, *health);
+        // A refused push arrives as a retryable CLIENT_RESTART. Cancel
+        // Core's scheduled retry even after the initial Wait has returned.
+        if (!protection_ready || connection_.rejected_option) stop();
     }
 
     void acc_event(const openvpn::ClientAPI::AppCustomControlMessageEvent &) override {}
@@ -332,35 +354,34 @@ class CoreClient final : public openvpn::ClientAPI::OpenVPNClient {
         worker_completion_.Run(
             mutex_, condition_, [this] { return connect(); },
             [this](const openvpn::ClientAPI::Status &status) { Complete(status); });
-        impl_.WorkerEnded(attempt_);
+        impl_.WorkerEnded(attempt_, connection_.rejected_option);
     }
 
     // Windows Client::Wait / WaitForOpenVpnAttempt.
     bool Wait(const std::function<bool()> &cancel_requested, bool *cancelled) {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (cancelled) *cancelled = false;
-        const auto settled = [this] {
-            return connection_.connected || connection_.terminal || worker_completion_.failed();
-        };
-        const auto deadline = std::chrono::steady_clock::now() + kConnectionDeadline;
-        while (!settled()) {
-            if (cancel_requested && cancel_requested()) {
-                if (cancelled) *cancelled = true;
-                return false;
-            }
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) return false;
-            const auto remaining = std::chrono::duration_cast<std::chrono::steady_clock::duration>(deadline - now);
-            const auto slice = std::min<std::chrono::steady_clock::duration>(remaining, kWaitSlice);
-            condition_.wait_for(lock, slice, settled);
-        }
-        return connection_.connected && !worker_completion_.failed();
+        return connection_.Wait(lock, condition_, cancel_requested, cancelled,
+                                [this] { return worker_completion_.failed(); }, kConnectionDeadline, kWaitSlice);
     }
 
     bool Connected() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return connection_.connected && !worker_completion_.failed();
     }
+
+    bool RejectedPush() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return connection_.rejected_option != nullptr;
+    }
+
+    bool TrafficStatistics(std::int64_t *received, std::int64_t *sent) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!connection_.connected || worker_completion_.failed()) return false;
+        mailbox_.Read(received, sent);
+        return true;
+    }
+
+    void RequestReconnect() { mailbox_.RequestReconnect(); }
 
     bool WorkerFailed() const noexcept { return worker_completion_.failed(); }
     bool WorkerFinished() const noexcept { return worker_completion_.finished(); }
@@ -391,6 +412,11 @@ class CoreClient final : public openvpn::ClientAPI::OpenVPNClient {
     }
 
   private:
+    void PublishTraffic() {
+        const auto stats = transport_stats();
+        mailbox_.Publish(stats.bytesIn, stats.bytesOut);
+    }
+
     void Complete(const openvpn::ClientAPI::Status &status) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!connection_.terminal && status.error)
@@ -409,6 +435,7 @@ class CoreClient final : public openvpn::ClientAPI::OpenVPNClient {
     mutable std::mutex mutex_;
     std::condition_variable condition_;
     OpenVpnConnectionState connection_;
+    OpenVpnWorkerMailbox mailbox_;
     OpenVpnWorkerCompletion worker_completion_;
 };
 
@@ -418,6 +445,7 @@ class CoreClient final : public openvpn::ClientAPI::OpenVPNClient {
 
 Outcome Engine::Impl::Connect(const ActivationInput &activation, std::string *private_key_pem,
                               const std::function<bool()> &cancel_requested,
+                              const std::function<void()> &will_stop,
                               const std::function<bool()> &will_start) {
     std::lock_guard<std::mutex> connect_lock(connect_mutex);
     Outcome outcome;
@@ -434,21 +462,21 @@ Outcome Engine::Impl::Connect(const ActivationInput &activation, std::string *pr
     // The profile is built only once everything is valid; the previous
     // session is then stopped completely before anything new starts.
     profile::BuildProfile(activation, &prepared);
+    if (cancel_requested && cancel_requested()) return fail("connection_cancelled");
     outcome.attempt_started = true;
     // The previous session stops while the platform still holds its options:
     // one that reconnects at this moment would otherwise establish with those
     // of the new attempt. Nothing leaves in between, its settings stay in
     // force until the standby replaces them.
     std::string stop_code;
-    const bool stopped = StopLocked(&stop_code);
-    // PrepareProtection: the standby of the new options, also when the stop
-    // is not confirmed (Establish then refuses the session that remains).
-    const bool protection_ready = !will_start || will_start();
-    if (!stopped) {
+    if (will_stop) will_stop();
+    if (!StopLocked(&stop_code)) {
+        // Swift restores standby with the previous protection. A failed
+        // stop cannot hand the session over to the new options.
         outcome.code = stop_code;
         return outcome;
     }
-    if (!protection_ready) return fail("network_protection_failed");
+    if (will_start && !will_start()) return fail("network_protection_failed");
 
     // StartAttempt. The code in the absence of any other is not an error that
     // the new diagnostics should hold.
@@ -494,6 +522,9 @@ Outcome Engine::Impl::Connect(const ActivationInput &activation, std::string *pr
     // ends a first attempt, and a session that was established retries until
     // the network returns or a stop is requested.
     config.connTimeout = 0;
+    // Refresh the status snapshot and service a coalesced network change
+    // on Core's own reactor, including between two connection attempts.
+    config.clockTickMS = 500;
     config.tunPersist = false;
     config.allowLocalLanAccess = false;
     config.googleDnsFallback = false;
@@ -512,6 +543,9 @@ Outcome Engine::Impl::Connect(const ActivationInput &activation, std::string *pr
         return fail("openvpn_profile_rejected");
     }
 
+    // Both the previous stop and applying standby can take several seconds.
+    // A cancellation during either must not start another worker.
+    if (cancel_requested && cancel_requested()) return fail("connection_cancelled");
     CoreClient *const connecting = candidate.get();
     const auto started = std::chrono::steady_clock::now();
     // Taken before a failed attempt is stopped, whose events would replace
@@ -541,9 +575,13 @@ Outcome Engine::Impl::Connect(const ActivationInput &activation, std::string *pr
     bool cancelled = false;
     bool connected = connecting->Wait(cancel_requested, &cancelled);
     if (connected) {
-        // Commit, unless the worker ended in the meantime.
+        // A transient loss after the first handshake leaves Core its retry.
+        // A refused push, even before stop() completes, ends the attempt.
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
-        if (worker_ended || connecting->WorkerFinished()) connected = false;
+        if (cancel_requested && cancel_requested()) {
+            connected = false;
+            cancelled = true;
+        } else if (worker_ended || connecting->WorkerFinished() || connecting->RejectedPush()) connected = false;
         else committed.store(true);
     }
     if (!connected) {
@@ -579,6 +617,10 @@ bool Engine::Impl::StopLocked(std::string *code) {
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         stopping.store(true);
     }
+    // The provider may finish its shutdown before Core returns. Stop
+    // reading the packet flow immediately, even if the worker has to stay
+    // owned after a timeout. Establish cannot attach after this point.
+    platform.DetachPacketBridge(true);
     CoreClient *running = nullptr;
     {
         std::lock_guard<std::mutex> lock(client_mutex);
@@ -604,7 +646,6 @@ bool Engine::Impl::StopLocked(std::string *code) {
     // The client goes before its stop token.
     finished.reset();
     finished_token.reset();
-    platform.DetachPacketBridge(true);
     {
         std::lock_guard<std::mutex> lock(settings_mutex);
         established = false;
@@ -707,7 +748,12 @@ int Engine::Impl::Establish(const TunPlan &plan, std::uint64_t attempt) {
     // 4. Packet bridge: Core receives its end of a datagram socketpair.
     int descriptor = -1;
     try {
-        descriptor = platform.AttachPacketBridge();
+        // The stop may have begun while the system applied the settings.
+        // Serialize the last check and attach with StopLocked setting
+        // stopping, including a stop that times out and detaches the bridge.
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex);
+        if (stopping.load()) return -1;
+        descriptor = platform.AttachPacketBridge(attempt);
     } catch (...) {
         descriptor = -1;
     }
@@ -758,17 +804,19 @@ void Engine::Impl::PeerHealth(std::uint64_t attempt, bool healthy) {
     }
 }
 
-void Engine::Impl::WorkerEnded(std::uint64_t attempt) noexcept {
+void Engine::Impl::WorkerEnded(std::uint64_t attempt, const char *rejected_option) noexcept {
     bool notify = false;
     {
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         if (attempt != generation.load()) return;
         worker_ended = true;
-        notify = committed.load() && !stopping.load();
+        // StopLocked joins this worker before the next will_start(). A
+        // rejection has to reach the controller before that join returns.
+        notify = ReportOpenVpnWorkerEnd(committed.load(), stopping.load(), rejected_option);
     }
     if (!notify) return;
     try {
-        std::string code = Failure();
+        std::string code = rejected_option ? std::string(rejected_option) : Failure();
         if (IsProgressCode(code)) code = "openvpn_connection_failed";
         // Nothing reads the tunnel any more: stop pumping into a dead Core.
         platform.DetachPacketBridge(true);
@@ -808,8 +856,9 @@ Engine::~Engine() {
 }
 
 Outcome Engine::Connect(const ActivationInput &activation, std::string *private_key_pem,
-                        const std::function<bool()> &cancel_requested, const std::function<bool()> &will_start) {
-    return impl_->Connect(activation, private_key_pem, cancel_requested, will_start);
+                        const std::function<bool()> &cancel_requested, const std::function<void()> &will_stop,
+                        const std::function<bool()> &will_start) {
+    return impl_->Connect(activation, private_key_pem, cancel_requested, will_stop, will_start);
 }
 
 bool Engine::Stop(std::string *failure_code) {
@@ -825,7 +874,7 @@ bool Engine::StopGeneration(std::uint64_t attempt, std::string *failure_code) {
 
 bool Engine::Connected() const {
     std::lock_guard<std::mutex> lock(impl_->client_mutex);
-    return impl_->client && impl_->committed.load() && impl_->client->Connected();
+    return impl_->client && impl_->committed.load() && !impl_->stopping.load() && impl_->client->Connected();
 }
 
 bool Engine::Running() const {
@@ -836,16 +885,13 @@ bool Engine::Running() const {
 bool Engine::TrafficStatistics(std::int64_t *received, std::int64_t *sent) const {
     if (!received || !sent) return false;
     std::lock_guard<std::mutex> lock(impl_->client_mutex);
-    if (!impl_->client || !impl_->committed.load() || !impl_->client->Connected()) return false;
-    const auto stats = impl_->client->transport_stats();
-    *received = stats.bytesIn < 0 ? 0 : static_cast<std::int64_t>(stats.bytesIn);
-    *sent = stats.bytesOut < 0 ? 0 : static_cast<std::int64_t>(stats.bytesOut);
-    return true;
+    return impl_->client && impl_->committed.load() && !impl_->stopping.load() &&
+           impl_->client->TrafficStatistics(received, sent);
 }
 
 void Engine::ReconnectTransport() {
     std::lock_guard<std::mutex> lock(impl_->client_mutex);
-    if (impl_->client && impl_->committed.load() && !impl_->stopping.load()) impl_->client->reconnect(0);
+    if (impl_->client && impl_->committed.load() && !impl_->stopping.load()) impl_->client->RequestReconnect();
 }
 
 bool Engine::ReapplySettings() {

@@ -12,15 +12,35 @@
 #if FUZE_WITH_OPENVPN
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
 namespace fuzevpn::ovpn {
+
+// A local pull-filter rejection is delivered as CLIENT_RESTART with this
+// prefix. A server asking for a normal restart must retain its retry.
+inline const char *OpenVpnRejectedPush(std::string_view name, std::string_view detail) {
+    constexpr std::string_view prefix = "rejected pushed option: ";
+    if (name != "CLIENT_RESTART" || !detail.starts_with(prefix)) return nullptr;
+    detail.remove_prefix(prefix.size());
+    if (detail == "cipher" || detail.starts_with("cipher ")) return "openvpn_profile_crypto_failed";
+    return "openvpn_profile_rejected";
+}
+
+// A local refusal invalidates a cached activation even if another request
+// has begun stopping this worker, or the initial wait was cancelled. For
+// other failures Connect handles its own errors and Stop stays silent.
+inline bool ReportOpenVpnWorkerEnd(bool committed, bool stopping, const char *rejected_option) {
+    return rejected_option != nullptr || (committed && !stopping);
+}
 
 // Map a Core event name (or terminal status name) to a public failure code.
 // The detail text is only searched, never retained. Rule order and strings
@@ -30,8 +50,7 @@ inline const char *ClassifyOpenVpnCoreEvent(std::string_view name, std::string_v
     const auto contains = [](std::string_view text, std::string_view part) {
         return text.find(part) != std::string_view::npos;
     };
-    if (contains(detail, "rejected pushed option: cipher"))
-        return "openvpn_profile_crypto_failed";
+    if (const char *rejection = OpenVpnRejectedPush(name, detail)) return rejection;
     // Sent inside the secure session, which is therefore established. The
     // detail is the server's text: the rules below would read it as a local
     // error.
@@ -100,34 +119,94 @@ inline const char *ClassifyOpenVpnAttemptFailure(std::string_view progress, TunA
     return nullptr;
 }
 
-// Core starts a new session by itself after this error. It does so after
-// other errors too (TRANSPORT_ERROR, TUN_ERROR), but those are local: a first
-// attempt reports them at once. A pushed option that the profile refuses
-// arrives under the same name, and would be refused again.
-inline bool OpenVpnServerRestart(std::string_view name, std::string_view detail) {
-    return name == "CLIENT_RESTART" && detail.find("rejected pushed option") == std::string_view::npos;
-}
-
 // Caller provides synchronization. CONNECTED counts only once the tunnel
 // settings of the attempt are applied (protection_ready).
 struct OpenVpnConnectionState {
     bool connected = false;
+    // Settles the initial wait. A running Core may retry a transport error,
+    // but must stop after a local rejection, including on a later handshake.
     bool terminal = false;
-    void Event(std::string_view name, bool error, bool fatal, bool protection_ready = true,
-               bool server_restart = false) {
+    const char *rejected_option = nullptr;
+
+    // The health notification comes from the same transition as Connected()
+    // and the statistics gate. A delayed RECONNECTING is not another loss.
+    std::optional<bool> Event(std::string_view name, bool error, bool fatal, bool protection_ready = true,
+                              std::string_view detail = {}) {
+        if (rejected_option) return std::nullopt;
+        const bool previous = connected;
+        rejected_option = OpenVpnRejectedPush(name, detail);
         if (name == "CONNECTED") {
             connected = protection_ready && !error && !fatal;
             terminal = !connected;
-        } else if (name == "RECONNECTING" || name == "DISCONNECTED" || name == "PAUSE" ||
+        } else if (name == "CLIENT_RESTART" || name == "RECONNECTING" || name == "DISCONNECTED" || name == "PAUSE" ||
                    name == "RESUME" || error || fatal) {
             connected = false;
         }
-        if (name == "DISCONNECTED" || (error && !server_restart) || fatal) terminal = true;
+        if (name == "DISCONNECTED" || rejected_option || (error && name != "CLIENT_RESTART") || fatal)
+            terminal = true;
+        if (previous != connected) return connected;
+        return std::nullopt;
     }
     void Complete() {
         connected = false;
         terminal = true;
     }
+
+    template <class WorkerFailed>
+    bool Wait(std::unique_lock<std::mutex> &lock, std::condition_variable &ready,
+              const std::function<bool()> &cancel_requested, bool *cancelled, WorkerFailed worker_failed,
+              std::chrono::steady_clock::duration maximum, std::chrono::steady_clock::duration slice) const {
+        if (cancelled) *cancelled = false;
+        const auto settled = [&] { return connected || terminal || worker_failed(); };
+        const auto deadline = std::chrono::steady_clock::now() + maximum;
+        while (true) {
+            // CONNECTED may have woken this wait after a cancellation
+            // arrived during the same slice. Cancellation wins.
+            if (cancel_requested && cancel_requested()) {
+                if (cancelled) *cancelled = true;
+                return false;
+            }
+            if (settled()) return connected && !worker_failed();
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return false;
+            const auto remaining = deadline - now;
+            ready.wait_for(lock, remaining < slice ? remaining : slice, settled);
+        }
+    }
+};
+
+// One exchange per Core client. Only the reactor thread touches the live
+// Core counters and requests a reconnect from Core. Other threads read a
+// complete pair of counters or leave a coalesced wake request for that worker.
+class OpenVpnWorkerMailbox {
+  public:
+    void Publish(std::int64_t received, std::int64_t sent) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        received_ = received < 0 ? 0 : received;
+        sent_ = sent < 0 ? 0 : sent;
+    }
+
+    void Read(std::int64_t *received, std::int64_t *sent) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        *received = received_;
+        *sent = sent_;
+    }
+
+    void RequestReconnect() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        reconnect_ = true;
+    }
+
+    bool TakeReconnect() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return std::exchange(reconnect_, false);
+    }
+
+  private:
+    mutable std::mutex mutex_;
+    std::int64_t received_ = 0;
+    std::int64_t sent_ = 0;
+    bool reconnect_ = false;
 };
 
 // Publishes completion of the Core worker even when Core or its completion
@@ -173,6 +252,7 @@ inline const char *SafeOpenVpnFailure(std::string_view value) {
              "none",
              "openvpn_connection_failed", "openvpn_transport_started", "openvpn_adapter_opened",
              "openvpn_adapter_failed", "openvpn_transport_failed", "openvpn_profile_crypto_failed",
+             "openvpn_profile_rejected",
              "openvpn_local_identity_mismatch", "openvpn_local_identity_failed",
              "openvpn_certificate_validation_failed", "openvpn_certificate_expired",
              "certificate_invalid", "openvpn_tls_handshake_failed", "openvpn_auth_failed",

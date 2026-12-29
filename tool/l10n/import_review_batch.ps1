@@ -59,6 +59,8 @@ foreach($group in ($batch.entries|Group-Object target|Where-Object Count -gt 2))
 }
 $countryTargets=@($app.Keys|Where-Object {$_.StartsWith('@country:')}|ForEach-Object {$app[$_]})
 foreach($key in $app.Keys) {
+  # Finnish "Undo" is also the country Peru. Match catalog_integrity_test.dart.
+  if ($code -ceq 'fi' -and $key -ceq 'Annuler la saisie' -and $app[$key] -ceq 'Peru') { continue }
   if(-not $key.StartsWith('@country:') -and $app[$key] -cin $countryTargets){throw "Translation alignment error: country name used for UI text $code / $key"}
 }
 if ($batch.entries.Where({ $_.id.StartsWith('app.') }, 'First').Count) {

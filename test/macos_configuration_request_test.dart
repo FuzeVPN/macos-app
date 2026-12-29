@@ -44,6 +44,10 @@ class _WireGuard extends ProbeWireGuard {
     return NetworkProtectionStatus(
       active: protectionActive,
       killSwitch: protectionActive,
+      killSwitchVerified: protectionActive,
+      sessionGeneration: 'session',
+      appliedSplitMode: 'off',
+      hasRouteExceptions: false,
       phase: connected
           ? 'tunnel'
           : protectionActive

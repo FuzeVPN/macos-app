@@ -1,9 +1,46 @@
 // SPDX-License-Identifier: MPL-2.0
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/core/connection_state_machine.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 
 void main() {
+  test('each command releases its own waiters, including on success', () async {
+    final machine = VpnConnectionStateMachine();
+    var released = 0;
+    for (var i = 0; i < 500; i++) {
+      final operation = machine.begin(VpnStatus.preparing);
+      final signal = machine.operationEnded;
+      unawaited(
+        signal.then((_) {
+          released++;
+        }),
+      );
+      await Future.any([Future<void>.value(), signal]);
+      expect(released, i);
+      machine.finish(operation);
+      await Future<void>.value();
+      expect(released, i + 1);
+    }
+    final cancelled = machine.begin(VpnStatus.preparing);
+    final pending = machine.operationEnded;
+    machine.invalidate(state: VpnStatus.disconnected);
+    final next = machine.begin(VpnStatus.preparing);
+    final current = machine.operationEnded;
+    unawaited(
+      current.then((_) {
+        released++;
+      }),
+    );
+    machine.finish(cancelled);
+    await pending;
+    expect(released, 500);
+    machine.finish(next);
+    await current;
+    expect(released, 501);
+  });
+
   test('suit le cycle explicite de connexion et de déconnexion', () {
     final machine = VpnConnectionStateMachine();
 

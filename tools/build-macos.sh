@@ -5,6 +5,8 @@
 # and packages it:
 #
 #   dist/macos/<version>/FuzeVPN.app
+#   dist/macos/<version>/Licenses/
+#   dist/macos/<version>/release-material.json
 #   dist/macos/<version>/FuzeVPN-<version>-macos-universal.dmg
 #                         (the application, an Applications link and a
 #                         Licenses folder with every licence and notice)
@@ -41,7 +43,7 @@
 #   --build-name <x.y.z>    CFBundleShortVersionString (default: pubspec.yaml)
 #   --build-number <n>      CFBundleVersion (default: pubspec.yaml)
 #   --offline               resolve packages and native sources offline
-#   --no-dmg                build and verify the application only
+#   --no-dmg                prepare the application and notices without a DMG
 #   --package-only <dir>    only (re)create the DMG and checksums from
 #                           <dir>/FuzeVPN.app (used after stapling)
 #   --exact-xcode           require the pinned Xcode version and build
@@ -79,10 +81,46 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+version_override() {
+  fuze_die "set the application version with --build-name or --build-number before --"
+}
+
+# Flutter appends these comma-separated compiler options after Dart defines.
+# A value may follow -D or --define as the next entry, even in a repeated list.
+check_front_end_options() {
+  local reserved='(^|,)(-D|--define=)?FUZEVPN_VERSION(=|,|$)'
+  [[ ! "$1" =~ $reserved ]] || version_override
+}
+
+front_end_value=0
+for argument in "${flutter_arguments[@]+"${flutter_arguments[@]}"}"; do
+  if [[ "$front_end_value" == 1 ]]; then
+    check_front_end_options "$argument"
+    front_end_value=0
+  fi
+  case "$argument" in
+    --pub|--pub=*|--version-check|--version-check=*)
+      [[ "$offline" != 1 ]] || fuze_die "$argument is incompatible with --offline" ;;
+    --config-only|--config-only=*|--debug|--profile|--help|-h|--version)
+      fuze_die "$argument cannot produce the requested release application" ;;
+    --extra-front-end-options|--ExtraFrontEndOptions) front_end_value=1 ;;
+    --extra-front-end-options=*|--ExtraFrontEndOptions=*) check_front_end_options "${argument#*=}" ;;
+    --build-name|--build-name=*|--build-number|--build-number=*) version_override ;;
+    *)
+      case "$argument" in
+        --dart-define=*|--DartDefines=*) definition="${argument#*=}" ;;
+        -D*) definition="${argument#-D}" ;;
+        *) definition="$argument" ;;
+      esac
+      [[ "${definition%%=*}" != FUZEVPN_VERSION ]] || version_override ;;
+  esac
+done
+
 [[ "$(uname -s)" == "Darwin" ]] || fuze_die "the macOS application can only be built on macOS"
 fuze_require git shasum hdiutil ditto codesign xcrun plutil
 
 app_name="$(fuze_pin macos.app_name)"
+[[ -n "$app_name" && "$app_name" != */* ]] || fuze_die "invalid application name"
 signing_file="$FUZE_ROOT/macos/Configs/Signing.local.xcconfig"
 
 # Reads "KEY = value" from Signing.local.xcconfig (last assignment wins,
@@ -136,7 +174,16 @@ finalize_signatures() {
 
 dmg_root=""
 sign_work=""
+previous_product=""
+native_snapshot=""
 cleanup() {
+  if [[ -n "$native_snapshot" ]]; then rm -rf "$native_snapshot"; fi
+  if [[ -n "$previous_product" ]]; then
+    if [[ ! -e "$built" && -d "$previous_product/$app_name.app" ]]; then
+      mv "$previous_product/$app_name.app" "$built"
+    fi
+    rm -rf "$previous_product"
+  fi
   if [[ -n "$dmg_root" ]]; then rm -rf "$dmg_root"; fi
   if [[ -n "$sign_work" ]]; then rm -rf "$sign_work"; fi
 }
@@ -153,74 +200,11 @@ openvpn_source_is_committed() {
   [[ -z "$changes" ]] && git -C "$FUZE_ROOT" rev-parse --verify --quiet "HEAD:$openvpn_source" >/dev/null
 }
 
-# collect_notices <directory> <strict>: copies the licences and notices every
-# distribution carries (the Licenses folder of the DMG; Flutter's NOTICES.Z
-# stays inside the application). With <strict> = 1 (Developer ID builds) a
-# missing third-party notice fails the packaging.
-collect_notices() {
-  local target="$1" strict="$2" missing=() port found candidate
-  mkdir -p "$target"
-  cp "$FUZE_ROOT/LICENSE" "$target/LICENSE-MPL-2.0.txt"
-  cp "$FUZE_ROOT/LICENSING.md" "$FUZE_ROOT/THIRD_PARTY_NOTICES.md" "$target/"
-  cp "$FUZE_ROOT/licenses/"*.txt "$target/"
-  cp "$FUZE_ROOT/assets/fonts/Archivo-OFL.txt" "$target/"
-  cp "$FUZE_ROOT/third_party/flags/NOTICE.md" "$target/Flags-NOTICE.md"
-  cp "$FUZE_ROOT/third_party/tray_manager/LICENSE" "$target/tray_manager-LICENSE.txt"
-  cp "$FUZE_ROOT/third_party/tray_manager/FUZEVPN-PATCHES.md" "$target/tray_manager-FUZEVPN-PATCHES.md"
-
-  # Go engine: amneziawg-go, Xray-core, the Go runtime and linked modules,
-  # and the GNU GPL text that the LGPL of a linked module supplements
-  # (collected by tools/build-engine.sh).
-  found=""
-  for candidate in "$FUZE_ROOT/build/notices/fuzeengine" "$FUZE_NATIVE_DIR/notices/fuzeengine"; do
-    if [[ -f "$candidate/fuzeengine-NOTICES.txt" && -f "$candidate/GPL-3.0.txt" ]]; then found="$candidate"; break; fi
-  done
-  if [[ -n "$found" ]]; then
-    ditto "$found" "$target/fuzeengine"
-  else
-    missing+=("Go engine module notices and GNU GPL text (build/notices/fuzeengine, run tools/build-engine.sh)")
-  fi
-
-  if [[ "$strict" == "1" || "$(signing_value FUZE_OPENVPN)" != "NO" ]]; then
-    cp "$FUZE_ROOT/third_party/openvpn3-core/LICENSE.md" "$target/OpenVPN3-LICENSE.md"
-    cp "$FUZE_ROOT/third_party/openvpn3-core/LICENSES/MPL-2.0.txt" "$target/OpenVPN3-MPL-2.0.txt"
-    cp "$FUZE_ROOT/third_party/openvpn3-core/FUZEVPN-PINNED-VERSION.txt" "$target/OpenVPN3-version.txt"
-    for port in openssl asio lz4 fmt xxhash; do
-      found=""
-      for candidate in "$FUZE_NATIVE_DIR/notices/$port-copyright.txt" \
-                       "$FUZE_NATIVE_DIR/share/$port/copyright" \
-                       "$FUZE_ROOT"/third_party/openvpn3-core/vcpkg_installed/*/share/"$port"/copyright; do
-        if [[ -f "$candidate" ]]; then found="$candidate"; break; fi
-      done
-      if [[ -n "$found" ]]; then
-        cp "$found" "$target/$port-copyright.txt"
-      else
-        missing+=("$port licence")
-      fi
-    done
-    # The OpenVPN 3 Core source of this build, with its patches, licence
-    # notices and build recipes (MPL-2.0 option).
-    if openvpn_source_is_committed; then
-      git -C "$FUZE_ROOT" archive --format=zip --prefix=openvpn3-core/ \
-        --output="$target/OpenVPN3-corresponding-source.zip" "HEAD:$openvpn_source"
-    else
-      missing+=("the OpenVPN 3 Core source ($openvpn_source differs from the commit, or this is not a Git checkout)")
-    fi
-  fi
-
-  if [[ ${#missing[@]} -gt 0 ]]; then
-    for candidate in "${missing[@]}"; do
-      printf 'warning: missing third-party notice: %s\n' "$candidate" >&2
-    done
-    [[ "$strict" == "1" ]] && fuze_die "a distributed build must carry every third-party notice"
-  fi
-  return 0
-}
-
 package() {
   local directory="$1" app="$1/$app_name.app" version dmg root
   [[ -d "$app" ]] || fuze_die "missing $app"
   version="$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")"
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fuze_die "invalid application version: $version"
   # The DMG is signed when the application carries a Developer ID signature
   # (also after stapling, with --package-only), never otherwise, and with the
   # same certificate unless FUZE_DMG_SIGN_IDENTITY names another identity.
@@ -235,16 +219,17 @@ package() {
   if [[ -z "$identity" ]]; then
     [[ "$signing_mode" == "signed" ]] && fuze_die "$app has no Developer ID signature"
     dmg="$directory/$app_name-$version-macos-universal-unsigned.dmg"
+  else
+    # A certificate for the disk image says nothing about the app inside.
+    bash "$FUZE_ROOT/tools/check-bundle.sh" "$app" --signed
+    /usr/bin/python3 -I "$FUZE_ROOT/tools/release-material.py" "$directory"
   fi
+  check_image_directory "$dmg"
   root="$(mktemp -d "${TMPDIR:-/tmp}/fuzevpn-dmg.XXXXXX")"
   dmg_root="$root"
   ditto "$app" "$root/$app_name.app"
   ln -s /Applications "$root/Applications"
-  if [[ -n "$identity" ]]; then
-    collect_notices "$root/Licenses" 1
-  else
-    collect_notices "$root/Licenses" 0
-  fi
+  ditto "$directory/Licenses" "$root/Licenses"
   rm -f "$dmg"
   hdiutil create -quiet -volname "$app_name" -srcfolder "$root" -fs HFS+ -format UDZO -ov "$dmg"
   if [[ -n "$identity" ]]; then
@@ -254,7 +239,7 @@ package() {
   hdiutil verify -quiet "$dmg"
   rm -rf "$root"
   dmg_root=""
-  (cd "$directory" && rm -f SHA256SUMS && shasum -a 256 -- *.dmg > SHA256SUMS)
+  (cd "$directory" && rm -f SHA256SUMS && shasum -a 256 -- "${dmg##*/}" > SHA256SUMS)
   fuze_log "Package: $dmg"
 }
 
@@ -299,10 +284,8 @@ if [[ "$signed" == "1" ]]; then
     ""|YES) ;;
     *) fuze_die "signed builds include OpenVPN: remove FUZE_OPENVPN from $signing_file" ;;
   esac
-  if [[ "$make_dmg" == "1" ]]; then
-    openvpn_source_is_committed \
-      || fuze_die "the DMG carries the committed source of OpenVPN 3 Core: commit or remove the changes of $openvpn_source (git status), in a Git checkout"
-  fi
+  openvpn_source_is_committed \
+    || fuze_die "the DMG carries the committed source of OpenVPN 3 Core: commit or remove the changes of $openvpn_source (git status), in a Git checkout"
   # Ordinary (non-archive) builds would otherwise carry get-task-allow,
   # which notarization refuses.
   export FLUTTER_XCODE_CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO
@@ -337,7 +320,13 @@ app_version="$build_name"
 if [[ -z "$app_version" ]]; then
   app_version="$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' "$FUZE_ROOT/pubspec.yaml" | head -n 1)"
 fi
-[[ -n "$app_version" ]] || fuze_die "no version in pubspec.yaml"
+[[ "$app_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fuze_die "invalid application version: $app_version"
+if [[ -z "$build_number" ]]; then
+  build_number="$(sed -n 's/^version:[[:space:]]*[^+]*+\([0-9][0-9]*\).*$/\1/p' "$FUZE_ROOT/pubspec.yaml")"
+fi
+[[ "$build_number" =~ ^[0-9]+$ ]] || fuze_die "invalid build number: $build_number"
+revision="$(git rev-parse --verify HEAD 2>/dev/null || echo unversioned)"
+export FLUTTER_XCODE_FUZE_BUILD_REVISION="$revision"
 
 # refuse_existing_output <directory>: checked before the build, which is long,
 # and again before writing.
@@ -346,19 +335,55 @@ refuse_existing_output() {
 }
 refuse_existing_output "$FUZE_ROOT/dist/macos/$app_version"
 
-bash "$FUZE_ROOT/tools/build-native.sh"
+# Flutter writes a fixed Release product even for different requested
+# versions. Hold the lock through verification and the copy into dist.
+mkdir -p "$FUZE_ROOT/build"
+exec 8>>"$FUZE_ROOT/build/.macos-release.lock"
+/usr/bin/python3 -I -c 'import fcntl, sys
+try: fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError: sys.exit("another macOS release build is in progress")'
+
+if [[ "$offline" == "1" ]]; then fuze_require_offline_flutter "$flutter_root"; fi
+if [[ "$(signing_value FUZE_OPENVPN)" == "NO" ]]; then
+  bash "$FUZE_ROOT/tools/build-native.sh" --engine-only
+else
+  bash "$FUZE_ROOT/tools/build-native.sh"
+fi
 
 pub_arguments=(pub get --enforce-lockfile)
-[[ "$offline" == "1" ]] && pub_arguments+=(--offline)
+[[ "$offline" == "1" ]] && pub_arguments=(--no-version-check "${pub_arguments[@]}" --offline)
 flutter "${pub_arguments[@]}"
 
-build_arguments=(build macos --release --no-pub "--dart-define=FUZEVPN_VERSION=$app_version")
+build_arguments=(build macos --release --no-pub)
 [[ -n "$build_name" ]] && build_arguments+=("--build-name=$build_name")
-[[ -n "$build_number" ]] && build_arguments+=("--build-number=$build_number")
+# Keep all mandatory options before any forwarded separator or option awaiting
+# a value. Flutter gives explicit defines precedence over those from files.
+build_arguments+=("--build-number=$build_number" "--dart-define=FUZEVPN_VERSION=$app_version")
+[[ "$offline" == "1" ]] && build_arguments=(--no-version-check "${build_arguments[@]}")
+native_snapshot="$(mktemp -d "$FUZE_ROOT/build/.macos-native.XXXXXX")"
+export FLUTTER_XCODE_FUZE_XCODE_NATIVE_DIR="$native_snapshot"
+# Use the same vcpkg tool for the initial build and the Xcode phase.
+export FLUTTER_XCODE_FUZE_VCPKG_TOOL="${FUZE_VCPKG_TOOL:-source}"
+
+# A successful Flutter invocation can leave an earlier Release product
+# untouched. Remove only the previous generated bundle from the expected path.
+built="$FUZE_ROOT/build/macos/Build/Products/Release/$app_name.app"
+if [[ -e "$built" || -L "$built" ]]; then
+  [[ -d "$built" && ! -L "$built" ]] || fuze_die "unexpected build product $built"
+  [[ "$(cd "${built%/*}" && pwd -P)" == "$(cd "$FUZE_ROOT" && pwd -P)/build/macos/Build/Products/Release" ]] \
+    || fuze_die "refusing to move a product outside the build directory"
+  previous_product="$(mktemp -d "${built%/*}/.previous.XXXXXX")"
+  mv "$built" "$previous_product/"
+fi
 flutter "${build_arguments[@]}" "${flutter_arguments[@]+"${flutter_arguments[@]}"}"
 
-built="$FUZE_ROOT/build/macos/Build/Products/Release/$app_name.app"
-[[ -d "$built" ]] || fuze_die "flutter build macos did not produce $built"
+[[ -d "$built" && ! -L "$built" ]] || fuze_die "flutter build macos did not produce $built"
+for field in "CFBundleShortVersionString:$app_version" "CFBundleVersion:$build_number" "FuzeBuildRevision:$revision"; do
+  actual="$(plutil -extract "${field%%:*}" raw -o - "$built/Contents/Info.plist")"
+  [[ "$actual" == "${field#*:}" ]] || fuze_die "unexpected ${field%%:*} '$actual', expected ${field#*:}"
+done
+[[ "$revision" == "$(git rev-parse --verify HEAD 2>/dev/null || echo unversioned)" ]] \
+  || fuze_die "the checkout changed during the build"
 if [[ "$signed" == "1" ]]; then
   finalize_signatures "$built"
 fi
@@ -370,11 +395,19 @@ if [[ "$signed" == "1" ]]; then
 fi
 bash "$FUZE_ROOT/tools/check-bundle.sh" "${check_arguments[@]}"
 
-version="$(plutil -extract CFBundleShortVersionString raw -o - "$built/Contents/Info.plist")"
-output="$FUZE_ROOT/dist/macos/$version"
+output="$FUZE_ROOT/dist/macos/$app_version"
 refuse_existing_output "$output"
-mkdir -p "$output"
+mkdir -p "$FUZE_ROOT/dist/macos"
+mkdir "$output"
 ditto "$built" "$output/$app_name.app"
+material_arguments=("$output" --record --native "$native_snapshot")
+if [[ "$signed" != "1" ]]; then
+  material_arguments+=(--development)
+  if [[ "$(signing_value FUZE_OPENVPN)" == "NO" ]]; then
+    material_arguments+=(--no-openvpn)
+  fi
+fi
+/usr/bin/python3 -I "$FUZE_ROOT/tools/release-material.py" "${material_arguments[@]}"
 if [[ "$make_dmg" == "1" ]]; then
   package "$output"
 fi

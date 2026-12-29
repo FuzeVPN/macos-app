@@ -19,10 +19,11 @@ repository public or private needs no workflow change.
 | Source checks: build scripts, pins and Xcode project (Linux) | push to `main`, version tag, pull request, manual run | same |
 | Source checks: Flutter, application, Go engine arm64 (macOS) | push to `main`, version tag, pull request, manual run | not on pushes to `main` |
 | Source checks: Go engine amd64 (`macos-15-intel`) | every event | version tag, manual run with **Also test the Go engine on Intel** |
+| Network protection guide (Linux) | push to `main` or pull request changing the guide, native channel fixture, check or workflow, manual run | same |
 | CodeQL: C code and workflows (Linux) | push and pull request to `main`, weekly, manual run | same |
 | CodeQL: Go (`macos-15`) | push and pull request to `main`, weekly, manual run | weekly, manual run |
 | CodeQL: Swift (`macos-15`) | weekly, manual run | same |
-| Known vulnerabilities (`macos-15`) | weekly, manual run, push to `main` or pull request that changes a Go pin | same |
+| Known vulnerabilities (`macos-15`) | weekly, manual run, push to `main` or pull request that changes a Go pin, the Xray patch or its selection | same |
 | Release: build, then signing (`macos-15`) | version tag, when `MACOS_SIGNED_RELEASES` is `true` | same |
 
 - Neither Source checks nor CodeQL runs for a change that only touches
@@ -94,7 +95,9 @@ pages (December 2026):
   settings and select **Stop usage when budget limit is reached**
   ([budgets](https://docs.github.com/en/billing/how-tos/set-up-budgets)).
 
-Durations measured in December 2026, and what they would cost:
+Durations measured in December 2026, and what they would cost. These
+measurements predate the second race-detector pass and the native Intel
+engine check.
 
 | Job | Runner | Minutes | Cost |
 | --- | --- | --- | --- |
@@ -126,9 +129,9 @@ version runs the checks again.
 ## What is cached
 
 - `.toolchain/downloads` and the pub cache are kept between runs.
-- Go modules are cached only for `tools/build-engine.sh`, in the engine job.
-  The plain `go` steps of that job, and the application job, download them on
-  every run.
+- Both passes of the Go engine job share the verified module cache in
+  `.toolchain/go-modules`. The patched pass runs offline. The application
+  job downloads its modules on every run.
 - These are deliberately not cached: the Flutter SDK checkout with its
   precache artifacts, and build outputs such as the vcpkg binary cache.
 - The release workflow caches nothing.

@@ -38,6 +38,7 @@ const (
 	splitAskedLife   = 5 * time.Second
 	splitMaxNext     = 5 * time.Second
 	splitMaxKnown    = 4096 // addresses, before those that need no route are forgotten
+	splitMaxEvicted  = 1024 // TCP keys, before all untracked streams must reconnect
 
 	// Room for any batch, one address per line, and as many to replace.
 	splitBatchCapacity = splitMaxBatch * (39 + 1 + 1 + 39 + 1)
@@ -73,6 +74,7 @@ type splitQuestion struct {
 
 type splitHold struct {
 	resolvers []netip.Addr
+	aliasNow  func() splitAliasTime
 
 	mu       sync.Mutex
 	names    splitNames
@@ -84,21 +86,24 @@ type splitHold struct {
 	since    time.Time           // when it was opened
 	lookups  map[string]struct{} // the names it answers
 	batch    []netip.Addr        // handed to the provider, nil when none is
-	replaced []netip.Addr        // the routes that make room for it
+	replaced []netip.Addr        // candidates to make room, oldest first
 	reported bool                // split_table_full was logged
 	asked    map[splitQuestion]time.Time
 	held     []*heldAnswer
 	released [][]byte
-	tokens   int       // batches allowed now
-	refill   time.Time // when the next one is added
+	tokens   int                         // batches allowed now
+	refill   time.Time                   // when the next one is added
+	evicted  map[splitStreamKey]struct{} // nil once an untracked stream could be an eviction
 	splitStreams
 }
 
 func newSplitHold(names splitNames, resolvers []netip.Addr) *splitHold {
 	names.aliases = map[string]struct{}{}
-	return &splitHold{resolvers: resolvers, names: names, changed: make(chan struct{}),
+	names.links = make(map[string]map[splitAlias]splitAliasTime)
+	return &splitHold{resolvers: resolvers, names: names, aliasNow: splitAliasNow, changed: make(chan struct{}),
 		known: map[netip.Addr]*splitAddress{}, lookups: map[string]struct{}{}, asked: map[splitQuestion]time.Time{},
-		tokens: splitHoldBurst, splitStreams: splitStreams{streams: map[splitStreamKey]*splitStream{}}}
+		tokens: splitHoldBurst, evicted: map[splitStreamKey]struct{}{},
+		splitStreams: splitStreams{streams: map[splitStreamKey]*splitStream{}}}
 }
 
 // outbound notes the questions for the addresses of a covered name: a batch
@@ -119,23 +124,39 @@ func (h *splitHold) outbound(packet []byte) int {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	now := h.aliasNow()
+	h.names.expire(now)
 	if h.closed || !h.names.covers(name) {
 		return len(packet)
 	}
-	now := time.Now()
 	if len(h.asked) >= splitMaxAsked {
-		maps.DeleteFunc(h.asked, func(_ splitQuestion, at time.Time) bool { return now.Sub(at) > splitAskedLife })
+		maps.DeleteFunc(h.asked, func(_ splitQuestion, at time.Time) bool { return now.awake.Sub(at) > splitAskedLife })
 	}
 	if len(h.asked) < splitMaxAsked {
-		h.asked[question] = now
+		h.asked[question] = now.awake
 	}
 	return len(packet)
 }
 
-func (h *splitHold) route(address netip.Addr) {
+func (h *splitHold) route(address netip.Addr) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.known[address.Unmap()] = &splitAddress{settled: true, routed: true, seen: time.Now()}
+	return true
+}
+
+// readHoldAnswer makes the discovery decision once per DNS message, before
+// any address can enter a batch. TCP keeps the cleared tail for framing.
+func readHoldAnswer(wire []byte) (message dnsMessage, ok, stripped bool) {
+	if !isDNSAnswer(wire) {
+		return message, false, false
+	}
+	message, ok = readDNSMessage(wire)
+	if message.end != 0 && slices.ContainsFunc(message.questions, isDiscoveryName) {
+		message.strip(0)
+		return message, true, true
+	}
+	return message, ok, false
 }
 
 func (h *splitHold) inbound(packet []byte, deliver func(packet []byte)) int {
@@ -143,15 +164,15 @@ func (h *splitHold) inbound(packet []byte, deliver func(packet []byte)) int {
 	if !ok {
 		return h.segment(packet, deliver)
 	}
-	if source.Port() != dnsPort || !slices.Contains(h.resolvers, source.Addr()) || !isDNSAnswer(wire) {
+	if source.Port() != dnsPort || !slices.Contains(h.resolvers, source.Addr()) {
 		return len(packet)
 	}
-	message, ok := readDNSMessage(wire)
+	message, ok, stripped := readHoldAnswer(wire)
 	if !ok {
 		return len(packet)
 	}
-	if slices.ContainsFunc(message.questions, isDiscoveryName) {
-		if replaced, ok := buildUDPPacket(source, destination, wire[:message.strip(0)]); ok {
+	if stripped {
+		if replaced, ok := buildUDPPacket(source, destination, wire[:message.end]); ok {
 			return copy(packet, replaced)
 		}
 		return 0
@@ -171,12 +192,28 @@ func (h *splitHold) inbound(packet []byte, deliver func(packet []byte)) int {
 	return len(packet)
 }
 
+// openResolverLocked remembers evictions by key only. A suffix could finish
+// a discovery answer whose prefix was handed to the system before eviction.
+// If the key table fills up, require a fresh SYN for any untracked stream.
+func (h *splitHold) openResolverLocked(segment splitSegment) {
+	evicted := h.openLocked(segment)
+	delete(h.evicted, segment.key)
+	if h.evicted != nil && evicted.resolver.IsValid() {
+		if len(h.evicted) == splitMaxEvicted {
+			h.evicted = nil
+		} else {
+			h.evicted[evicted] = struct{}{}
+		}
+	}
+}
+
 // segment reads the answers a resolver sends over TCP. The segment that ends
 // one waits as a UDP packet does; the system keeps those after it, which are
-// out of order. A connection that cannot be followed passes unread.
+// out of order. Without a stream, complete discovery frames can still be
+// suppressed, but the segment cannot be used to learn routes.
 func (h *splitHold) segment(packet []byte, deliver func(packet []byte)) int {
 	p, ok := parseIPPacket(packet)
-	if !ok || p.protocol != protocolTCP || p.fragment || deliver == nil {
+	if !ok || p.protocol != protocolTCP || p.fragment {
 		return len(packet)
 	}
 	address, _ := p.addresses()
@@ -194,33 +231,62 @@ func (h *splitHold) segment(packet []byte, deliver func(packet []byte)) int {
 		return len(packet)
 	}
 	if segment.flags&tcpSYN != 0 {
-		h.openLocked(segment)
-		return len(packet)
+		h.openResolverLocked(segment)
+		segment.sequence++ // a SYN can also carry data
 	}
 	stream := h.streamLocked(segment)
-	if stream == nil || len(segment.payload) == 0 {
+	if len(segment.payload) == 0 {
 		return len(packet)
 	}
-	if segment.sequence != stream.next {
-		if !stream.passed(segment) {
-			delete(h.streams, segment.key) // a gap
-		} else if slices.ContainsFunc(h.held, func(answer *heldAnswer) bool { return answer.stream == stream }) {
-			return 0 // sent again, since the first copy is still held
+	if stream != nil && stream.reset {
+		// The first local write lost may have preceded the reset itself.
+		return p.resetTCP(segment.sequence)
+	}
+	if stream != nil && segment.sequence != stream.next {
+		// A retransmission must wait for the same routes as the original.
+		// Keep tracking a gap: passing the suffix now could complete an
+		// unfiltered answer at the receiver when the prefix arrives.
+		if slices.ContainsFunc(h.held, func(answer *heldAnswer) bool { return answer.stream == stream }) {
+			return 0
 		}
-		return len(packet)
+		return stream.replay(p, segment)
+	}
+	tracked := stream != nil
+	if !tracked {
+		if _, evicted := h.evicted[segment.key]; h.evicted == nil || evicted {
+			return p.resetTCP(segment.sequence)
+		}
+		stream = &splitStream{}
+		deliver = nil
 	}
 	var names []string
 	var addresses []netip.Addr
-	for _, wire := range stream.messages(segment.payload) {
-		if !isDNSAnswer(wire) {
+	changed := false
+	for begin, wire := range stream.messages(segment.payload) {
+		message, ok, stripped := readHoldAnswer(wire)
+		if !ok {
 			continue
 		}
-		if message, ok := readDNSMessage(wire); ok {
+		if stripped {
+			if begin < 0 {
+				// The header was already handed to the system. The end
+				// cannot turn that answer into an empty one.
+				return stream.abort(p)
+			}
+			copy(segment.payload[begin:], wire)
+			changed = true
+		} else if deliver != nil {
 			names = append(names, message.questions...)
 			addresses = append(addresses, h.answeredLocked(&message)...)
 		}
 	}
-	if h.served && h.holdLocked(&heldAnswer{packet: packet, deliver: deliver, stream: stream}, names, addresses) {
+	if tracked {
+		stream.remember(segment, changed)
+	}
+	if changed {
+		p.seal()
+	}
+	if deliver != nil && h.served && h.holdLocked(&heldAnswer{packet: packet, deliver: deliver, stream: stream}, names, addresses) {
 		return 0
 	}
 	return len(packet)
@@ -236,7 +302,7 @@ func (h *splitHold) answeredLocked(message *dnsMessage) []netip.Addr {
 			h.wakeLocked()
 		}
 	}
-	return h.names.follow(message)
+	return h.names.follow(message, h.aliasNow())
 }
 
 // holdLocked keeps an answer for those of its addresses that are, or can now
@@ -320,9 +386,9 @@ func (h *splitHold) wakeLocked() {
 	h.changed = make(chan struct{})
 }
 
-// makeRoomLocked chooses the routes that leave with the next settings, "-"
-// before them in the batch: those whose address no answer has carried for the
-// longest time, as many as the batch exceeds the limit by.
+// makeRoomLocked offers replacement candidates, "-" before them in the
+// batch: those whose address no answer has carried for the longest time.
+// The provider uses the shortest prefix that fits the actual additions.
 func (h *splitHold) makeRoomLocked() {
 	if len(h.known) > splitMaxKnown {
 		maps.DeleteFunc(h.known, func(_ netip.Addr, known *splitAddress) bool { return known.settled && !known.routed })
@@ -338,16 +404,12 @@ func (h *splitHold) makeRoomLocked() {
 		slices.SortFunc(h.replaced, func(a, b netip.Addr) int {
 			return cmp.Or(h.known[a].seen.Compare(h.known[b].seen), a.Compare(b))
 		})
-		if !h.reported {
-			h.reported = true
-			logCode(logWarn, logSplitTableFull)
-		}
 	}
 	h.replaced = h.replaced[:min(excess, len(h.replaced))]
 }
 
 // next waits at most timeout for a batch of addresses to route and returns
-// it, one per line, with the routes it replaces (makeRoomLocked). An empty
+// it, one per line, with replacement candidates (makeRoomLocked). An empty
 // text means that none came, or that take has packets. The provider applies
 // the batch, then calls done, before it asks for another one.
 func (h *splitHold) next(timeout time.Duration) (string, int32) {
@@ -409,8 +471,21 @@ func (h *splitHold) done(result int32) {
 			known.settled = true
 		}
 	}
-	if result == splitRouted {
-		for _, address := range replaced {
+	if result == splitRouted && len(replaced) > 0 {
+		// The provider called route for each addition that needed its own
+		// route. A candidate already covered by a prefix took no room.
+		routed := 0
+		for _, known := range h.known {
+			if known.routed {
+				routed++
+			}
+		}
+		excess := min(len(replaced), max(0, routed-splitMaxRouted))
+		if excess > 0 && !h.reported {
+			h.reported = true
+			logCode(logWarn, logSplitTableFull)
+		}
+		for _, address := range replaced[:excess] {
 			delete(h.known, address)
 		}
 	}

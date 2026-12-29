@@ -8,6 +8,8 @@ import 'package:fuzevpn_macos/core/secure_store.dart';
 import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/wireguard_bridge.dart';
 
+import 'support/device_store.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -386,7 +388,7 @@ void main() {
   // including ordinary application port-53 traffic during preparation.
 }
 
-class _ProtectionStore extends SecureStore {
+class _ProtectionStore extends SecureStore with FakeDeviceStore {
   String? removedDeviceAccountValue;
   @override
   Future<String?> removedDeviceAccount() async => removedDeviceAccountValue;
@@ -440,7 +442,7 @@ class _ProtectionStore extends SecureStore {
       automaticReconnectValue = value;
 }
 
-class _FailingProtectionStore extends SecureStore {
+class _FailingProtectionStore extends SecureStore with FakeDeviceStore {
   String? removedDeviceAccountValue;
   @override
   Future<String?> removedDeviceAccount() async => removedDeviceAccountValue;

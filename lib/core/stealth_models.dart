@@ -180,6 +180,24 @@ class StealthGrant {
         before.containsAll(after);
   }
 
+  /// A relay can move without rotating credentials. Compare exactly what
+  /// the bridge receives, ignoring priority and grant timestamps. There are
+  /// at most twelve attempts, each with scalar values only.
+  bool sameAttempts(StealthGrant other) {
+    if (deviceId != other.deviceId) return false;
+    final remaining = other.attempts;
+    for (final attempt in attempts) {
+      final match = remaining.indexWhere(
+        (candidate) =>
+            candidate.length == attempt.length &&
+            attempt.entries.every((e) => candidate[e.key] == e.value),
+      );
+      if (match < 0) return false;
+      remaining.removeAt(match);
+    }
+    return remaining.isEmpty;
+  }
+
   /// The native runtime skips addresses unreachable on the physical network.
   List<Map<String, Object>> get attempts => [
     for (final entry in entries)
@@ -220,7 +238,12 @@ String _address(Object? value, InternetAddressType family) {
     _invalid();
   }
   if (family == InternetAddressType.IPv4) {
-    if (ip.rawAddress.join('.') != value) _invalid();
+    // Both native validators also refuse 0/8 and 240/4. Reject the grant
+    // before it can replace the last usable one in the cache.
+    final bytes = ip.rawAddress;
+    if (bytes.first == 0 || bytes.first >= 240 || bytes.join('.') != value) {
+      _invalid();
+    }
   } else {
     final bytes = ip.rawAddress;
     if (bytes.take(10).every((byte) => byte == 0) &&

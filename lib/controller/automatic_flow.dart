@@ -1,17 +1,30 @@
 // SPDX-License-Identifier: MPL-2.0
 part of '../app_controller.dart';
 
+class _ProfilePreparation {
+  final activationReady = Completer<void>();
+  final amneziaRequested = Completer<void>();
+  final done = Completer<void>();
+  String? locationId;
+  Future<void>? preparingStealth;
+  Future<void>? preparingAmnezia;
+  Completer<void>? attachingAmnezia;
+
+  void finishAttachment() {
+    final pending = attachingAmnezia;
+    if (pending != null && !pending.isCompleted) pending.complete();
+  }
+}
+
 class _PreparationState {
-  Future<void>? preparing;
+  _ProfilePreparation? preparation;
+  Future<void>? get preparing => preparation?.done.future;
   String? removedAt;
   // The device whose AmneziaWG pair was already renewed without success.
   String? renewedFor;
   // The device whose AmneziaWG profile was given back, until the service
   // shows what became of it, and whether it answered.
   ({String deviceId, bool answered})? release;
-  // The account whose device on this PC was removed. Only a connection
-  // the user asks for enrolls it again.
-  String? removedDeviceFor;
 }
 
 extension AutomaticFlow on AppController {
@@ -30,6 +43,7 @@ extension AutomaticFlow on AppController {
             _stealth.unavailableLocation != location.id) ||
         (cache.amneziaWg == null &&
             _amneziaWgRuntimeAvailable &&
+            !splitTunnel.enabled &&
             _profiles.removedAt != location.id &&
             location.supportedProtocols.contains(VpnProtocol.amneziaWg));
   }
@@ -61,14 +75,44 @@ extension AutomaticFlow on AppController {
     if (protocolPreference != VpnProtocolPreference.openVpn) {
       return _offlineActivation(location) != null;
     }
+    final listed = _deviceRegistry.current?.location;
+    if (listed != null &&
+        listed.id == location.id &&
+        listed.protocolsAdvertised &&
+        !listed.supportedProtocols.contains(VpnProtocol.openVpn)) {
+      return false;
+    }
     return openVpnRuntimeAvailable &&
         location.supportedProtocols.contains(VpnProtocol.openVpn) &&
         location.id != _fullLocationId &&
-        _boundActivation(location) != null;
+        (_boundActivation(location) != null ||
+            _confirmedOpenVpnLocation?.id == location.id);
+  }
+
+  /// The device list also describes servers that cannot issue a WireGuard
+  /// activation. A stale list or an explicit withdrawal is not an admission.
+  Location? get _confirmedOpenVpnLocation {
+    // The first registration can be newer than the last device list.
+    // Keep its confirmed server until the next inventory describes it.
+    final device = _deviceRegistry.current;
+    final location = device == null ? realDeviceLocation : device.location;
+    if (protocolPreference != VpnProtocolPreference.openVpn ||
+        !openVpnRuntimeAvailable ||
+        profile == null ||
+        currentDeviceId == null ||
+        !devicesReachable ||
+        _deviceRegistry.serverEvidence != DeviceServerEvidence.confirmed ||
+        location == null ||
+        location.id != realDeviceLocation?.id ||
+        location.id == _fullLocationId ||
+        !location.supportedProtocols.contains(VpnProtocol.openVpn)) {
+      return null;
+    }
+    return location;
   }
 
   List<Location> get _locationsWithActivation {
-    final location = _stealth.cache?.location;
+    final location = _confirmedOpenVpnLocation ?? _stealth.cache?.location;
     if (location == null ||
         !_keepsUnlistedLocation(location) ||
         locations.any((item) => item.id == location.id)) {
@@ -98,8 +142,8 @@ extension AutomaticFlow on AppController {
     }
   }
 
-  /// Preparation never changes a device's node. Enrollment and both
-  /// attachments share one serial operation with the foreground command.
+  /// Preparation never changes a device's node. Enrollment and mutations
+  /// that can lock the device to this node finish before a move.
   Future<void> prepareConnectionProfiles() {
     final running = _profiles.preparing;
     if (running != null) return running;
@@ -120,24 +164,102 @@ extension AutomaticFlow on AppController {
       return Future.value();
     }
     final epoch = _session.epoch;
-    late final Future<void> task;
-    task = _prepareProfiles(epoch, userId).whenComplete(() {
-      if (identical(task, _profiles.preparing)) _profiles.preparing = null;
-      if (_isCurrentSession(epoch, userId)) _notify();
-    });
-    return _profiles.preparing = task;
+    final enrolling = currentDeviceId == null;
+    final preparation = _profiles.preparation = _ProfilePreparation();
+    preparation.done.complete(
+      _prepareProfiles(epoch, userId, preparation).whenComplete(() {
+        final activation = preparation.activationReady;
+        if (!activation.isCompleted) activation.complete();
+        preparation.finishAttachment();
+        if (identical(preparation, _profiles.preparation)) {
+          _profiles.preparation = null;
+          if (_isCurrentSession(epoch, userId)) {
+            // Devices may already be open when the first binding arrives.
+            // A later profile refresh must not keep retrying a failed GET.
+            if (enrolling) _refreshMissingDeviceOnDisplay();
+            _notify();
+          }
+        }
+      }),
+    );
+    return preparation.done.future;
   }
 
-  Future<void> _prepareProfiles(int epoch, String userId) async {
+  /// Every protocol needs the device binding. Only a move needs to wait for
+  /// an unrelated attachment, whose lock must be released before moving.
+  Future<void> _joinPreparation(
+    _ProfilePreparation preparation,
+    VpnProtocol? forcedProtocol,
+    int? operationId,
+  ) async {
     bool current() =>
+        _acceptConnectionOperation(operationId) &&
+        identical(_profiles.preparation, preparation);
+    await Future.any([preparation.activationReady.future, _commandInterrupted]);
+    if (!current()) return;
+    final target = _requestedLocation;
+    if (target != null && target.id != preparation.locationId) {
+      final attaching = preparation.attachingAmnezia;
+      if (attaching != null && !attaching.isCompleted) {
+        await Future.any([attaching.future, _commandInterrupted]);
+        if (!current()) return;
+      }
+      _profiles.preparation = null;
+      for (final check in _pendingPauses) {
+        check();
+      }
+      return;
+    }
+    if (_offlineActivation(target, forced: forcedProtocol) != null) return;
+    final protocol = _protocolForConnection(forcedProtocol: forcedProtocol);
+    final pending = switch (protocol) {
+      VpnProtocol.stealth => preparation.preparingStealth,
+      VpnProtocol.amneziaWg => preparation.preparingAmnezia,
+      VpnProtocol.wireGuard || VpnProtocol.openVpn || null => null,
+    };
+    if (pending == null) return;
+    if (protocol == VpnProtocol.amneziaWg) {
+      final requested = preparation.amneziaRequested;
+      if (!requested.isCompleted) requested.complete();
+    }
+    await Future.any([pending, _commandInterrupted]);
+  }
+
+  Future<void> _prepareProfiles(
+    int epoch,
+    String userId,
+    _ProfilePreparation preparation,
+  ) async {
+    bool current() =>
+        identical(_profiles.preparation, preparation) &&
         _isCurrentSession(epoch, userId) &&
+        !_deviceRegistry.bindingUnknown &&
         !_isRevokingCurrentDevice &&
         !isLocationMigrationActive &&
         !_isInstallingUpdate &&
         !_nativeOwnedByAnotherUser;
+    Future<void> failed(Object error) async {
+      // An optional profile can fail while the other one is still pending.
+      // A refused session takes effect immediately, whichever replied first.
+      if (error is ApiException &&
+          current() &&
+          error.isUnauthorized &&
+          !_hasLocalApiCause(error)) {
+        await _expireLocalSession();
+      }
+    }
+
     try {
       if (!current()) return;
       final device = currentDeviceId;
+      // Background preparation can create a device even when automatic
+      // connection at launch is off. Never enroll on a provisional server.
+      if (_preferences.protocolNeedsReload ||
+          (device == null &&
+              (_migration.waitingForChoice ||
+                  _cancelledLaunchEnrollment == epoch))) {
+        return;
+      }
       final existing = _currentStealthLocation;
       // Do not guess the location of a previously enrolled device.
       final target = device == null ? selectedLocation : existing;
@@ -160,13 +282,26 @@ extension AutomaticFlow on AppController {
             current() &&
             currentDeviceId == device &&
             (device != null ||
-                (selectedLocation?.id == location.id &&
+                (!_connectionChoicesPending &&
+                    _cancelledLaunchEnrollment != epoch &&
+                    selectedLocation?.id == location.id &&
                     apiReachable &&
-                    _profiles.removedDeviceFor != userId &&
-                    _deviceRegistry.unansweredAmneziaWg?.accountId != userId &&
+                    devicesReachable &&
+                    locations.any(
+                      (node) =>
+                          node.id == location.id &&
+                          node.supportedProtocols.contains(VpnProtocol.wireGuard),
+                    ) &&
+                    !_deviceRegistry.removals.blocksEnrollment(userId) &&
                     devices.length < deviceLimit));
         // A missing key is created, which stops a tunnel of its family: not
         // for an enrollment that will not follow.
+        if (!allowed()) return;
+        if (device == null &&
+            await _store.pendingDeviceEnrollment(userId) != null) {
+          // Only an explicit connection can reconcile an unknown binding.
+          return;
+        }
         if (!allowed()) return;
         final key = await _wireguard.getOrCreatePublicKey(accountId: userId);
         if (!allowed()) return;
@@ -177,6 +312,9 @@ extension AutomaticFlow on AppController {
             key,
             location,
             current,
+            // Recheck after the name lookup and the first enrollment write.
+            // Once sent, the answer must be kept even if the choice changes.
+            destinationAllowed: allowed,
           );
           if (registered == null) return;
           activation = registered.configuration;
@@ -192,50 +330,74 @@ extension AutomaticFlow on AppController {
         currentDeviceId = activation.deviceId;
         _confirmDeviceServer(location);
         _rememberDeviceOwner();
-        await _store.saveCurrentDeviceId(activation.deviceId);
+        await _persistBoundDeviceId(activation.deviceId);
         if (!current() || currentDeviceId != activation.deviceId) return;
         cache = await _rememberActivation(key, activation, target: location);
       }
       if (!current()) return;
-      if (_stealthAvailabilityUnread || _stealth.reading != null) {
-        await refreshStealth();
+      preparation.locationId = location.id;
+      preparation.activationReady.complete();
+      bool preparingHere() =>
+          current() &&
+          (_connectionCommand == null || _requestedLocation?.id == location.id);
+      if (!preparingHere()) return;
+      final activation = cache;
+      Future<void> prepareStealth() async {
+        if (_stealthAvailabilityUnread || _stealth.reading != null) {
+          await refreshStealth();
+        }
+        if (preparingHere() &&
+            _canRequestStealth &&
+            _validStealthCache(location) == null &&
+            _stealth.unavailableLocation != location.id) {
+          await _issueStealth(activation, token);
+        }
       }
-      await _prepareAlternatives(cache, token, location, current);
-    } on ApiException catch (error) {
-      if (current() && error.isUnauthorized && !_hasLocalApiCause(error)) {
-        await _expireLocalSession();
+
+      final stealth = prepareStealth().catchError(failed);
+      preparation.preparingStealth = stealth;
+      Future<void> prepareAmnezia() async {
+        // Avoid locking a device to a server it may be about to leave.
+        // A request for AmneziaWG on this server can start the one shared
+        // attachment immediately, even while Stealth is still pending.
+        await Future.any([stealth, preparation.amneziaRequested.future]);
+        if (!preparingHere()) return;
+        preparation.attachingAmnezia = Completer<void>();
+        try {
+          await _prepareAmnezia(
+            activation,
+            token,
+            location,
+            current,
+            onAttached: preparation.finishAttachment,
+          );
+        } finally {
+          preparation.finishAttachment();
+        }
       }
-    } catch (_) {
+
+      final amnezia = prepareAmnezia().catchError(failed);
+      preparation.preparingAmnezia = amnezia;
+      await Future.wait([stealth, amnezia]);
+    } catch (error) {
       // The next explicit connection can report an enrollment or local
       // storage failure. Never discard an unrelated, working configuration.
+      await failed(error);
     }
   }
 
-  Future<void> _prepareAlternatives(
+  Future<void> _prepareAmnezia(
     StealthCache activation,
     String token,
     Location location,
-    bool Function() current,
-  ) async {
-    bool bound() =>
-        current() && identical(_boundActivation(location), activation);
-    if (!bound()) return;
-    if (_canRequestStealth &&
-        _validStealthCache(location) == null &&
-        _stealth.unavailableLocation != location.id) {
-      try {
-        await _issueStealth(activation, token);
-      } on ApiException catch (error) {
-        if (error.isUnauthorized) rethrow;
-      } catch (_) {
-        // A missing grant must not prevent the independent AWG attachment.
-      }
-    }
+    bool Function() current, {
+    void Function()? onAttached,
+  }) async {
     final cache = _boundActivation(location);
     if (!current() ||
+        splitTunnel.enabled ||
         cache == null ||
-        cache.configuration.deviceId != activation.configuration.deviceId ||
-        cache.publicKey != activation.publicKey ||
+        !StealthFlow._sameBinding(cache, activation) ||
         !_amneziaWgRuntimeAvailable ||
         _profiles.removedAt == location.id ||
         !location.supportedProtocols.contains(VpnProtocol.amneziaWg) ||
@@ -243,27 +405,44 @@ extension AutomaticFlow on AppController {
             (!location.amneziaWgDualStack || cache.amneziaWg!.dualStack))) {
       return;
     }
-    bool sameDevice() =>
-        current() &&
-        _profiles.removedAt != location.id &&
-        identical(_boundActivation(location), cache);
+    // A concurrent Stealth grant replaces the cache. Preserve it without
+    // reviving a removed profile or overwriting a newer activation.
+    StealthCache? latest() {
+      final active = _boundActivation(location);
+      if (!current() ||
+          splitTunnel.enabled ||
+          _profiles.removedAt == location.id ||
+          active == null ||
+          !StealthFlow._sameBinding(cache, active) ||
+          !identical(active.amneziaWg, cache.amneziaWg) ||
+          active.amneziaRemoved != cache.amneziaRemoved) {
+        return null;
+      }
+      return active;
+    }
+
     final ready = await _prepareAmneziaForDevice(
       token: token,
       userId: cache.accountId,
       deviceId: cache.configuration.deviceId,
       location: location,
-      current: sameDevice,
+      current: () => latest() != null,
+      onAttached: onAttached,
     );
-    if (!sameDevice() || ready == null) return;
+    final active = latest();
+    if (active == null || ready == null) return;
     await _storeStealthActivation(
-      cache.withAmnezia(ready.configuration, ready.publicKey),
+      active.withAmnezia(ready.configuration, ready.publicKey),
     );
     _scheduleStealthRefresh();
   }
 
-  /// Starts [activation], kept from an earlier connection. When no server
-  /// answers it, the service says whether it still holds: the server may have
-  /// a new key or address, or no longer hold this device. Returns true when
+  static bool _failedStoredTransport(String? code) =>
+      code == _tunnelUnanswered || code == 'endpoint_resolution_failed';
+
+  /// Starts [activation], kept from an earlier connection. When its endpoint
+  /// cannot be resolved or no server answers, the service may have a new key
+  /// or address, or no longer hold this device. Returns true when
   /// [connectAgain] ran on what the service said, and settled the state.
   Future<bool> _connectStored(
     StealthCache activation,
@@ -275,7 +454,7 @@ extension AutomaticFlow on AppController {
     try {
       await _connectPrepared(activation, token, operationId: operationId);
     } on PlatformException catch (error) {
-      if (error.code != _tunnelUnanswered) rethrow;
+      if (!_failedStoredTransport(error.code)) rethrow;
       failure = error;
     }
     if (!_acceptConnectionOperation(operationId)) return false;
@@ -299,7 +478,7 @@ extension AutomaticFlow on AppController {
         !replaced &&
         !refused &&
         (settled?.operationId != operationId ||
-            settled?.code != _tunnelUnanswered)) {
+            !_failedStoredTransport(settled?.code))) {
       return false;
     }
     final message = errorMessage;
@@ -340,8 +519,7 @@ extension AutomaticFlow on AppController {
   bool get _mayEnrollDevice =>
       currentDeviceId != null ||
       _connectionRequestedByUser ||
-      _profiles.removedDeviceFor == null ||
-      _profiles.removedDeviceFor != profile?.userId;
+      !_deviceRegistry.removals.blocksEnrollment(profile?.userId ?? '');
 
   /// Ends an automatic connection that would add a removed computer again.
   /// Returns whether it did.
@@ -367,7 +545,19 @@ extension AutomaticFlow on AppController {
     return currentDeviceId == null && _mayEnrollDevice;
   }
 
-  /// Asks the service about an [activation] no server answered. Returns
+  /// A grant can stay bound to the same peer even when its DNS or IPv6
+  /// configuration has changed. A new tunnel must use those changes.
+  static bool _sameWireGuardProfile(
+    DeviceConfiguration a,
+    DeviceConfiguration b,
+  ) =>
+      StealthFlow._sameTunnel(a, b) &&
+      listEquals(a.dns, b.dns) &&
+      listEquals(a.effectiveAddresses, b.effectiveAddresses) &&
+      listEquals(a.ipFamilies, b.ipFamilies) &&
+      listEquals(a.allowedIps, b.allowedIps);
+
+  /// Asks the service about an [activation] that failed. Returns
   /// whether another connection would start something else.
   Future<bool> _renewUnansweredActivation(
     StealthCache activation,
@@ -401,7 +591,7 @@ extension AutomaticFlow on AppController {
       if (!current() ||
           bound?.configuration != cache.configuration ||
           configuration.deviceId != cache.configuration.deviceId ||
-          StealthFlow._sameTunnel(cache.configuration, configuration)) {
+          _sameWireGuardProfile(cache.configuration, configuration)) {
         return amneziaWgChanged;
       }
       await _rememberActivation(
@@ -421,7 +611,7 @@ extension AutomaticFlow on AppController {
         _forgetStealthActivation();
         return true;
       }
-      if (error.isUnauthorized || error.errorCode == 'subscription_required') {
+      if (_isEnrollmentAccountRefusal(error)) {
         await _handleDeviceEnrollmentError(
           error,
           identityWasReset: false,
@@ -453,33 +643,17 @@ extension AutomaticFlow on AppController {
         _boundActivation(location)?.configuration == activation.configuration;
     if (!current()) return;
     var cache = activation;
-    if (newlyEnrolled &&
-        automatic &&
-        profile != null &&
-        ((cache.amneziaWg == null &&
-                _amneziaWgRuntimeAvailable &&
-                location.supportedProtocols.contains(VpnProtocol.amneziaWg)) ||
-            (_validStealthCache(location) == null && _canRequestStealth))) {
-      try {
-        await _prepareAlternatives(activation, token, location, current);
-      } on ApiException catch (error) {
-        if (current() && error.isUnauthorized && !_hasLocalApiCause(error)) {
-          await _expireLocalSession();
-          return;
-        }
-      } catch (_) {
-        // Direct WireGuard still uses the original activation.
-      }
-      if (!current()) return;
-      cache = _boundActivation(location)!;
-    }
-    // An existing WireGuard activation can start while background
-    // provisioning is still waiting for the API. Join that work only
-    // when an alternative is actually needed.
-    final pending = _profiles.preparing;
-    // The same goes for the availability of Stealth, when it is not known.
+    // A manual connection has already joined its own preparation or found
+    // a cached profile. Only automatic fallback needs the alternatives.
+    final pending = automatic ? _profiles.preparing : null;
+    // Stealth uses the WireGuard tunnel's DNS. AmneziaWG carries its
+    // own DNS and endpoint, both IPv4 even in a dual-stack profile.
+    final usableStealthDns =
+        !ipv4OnlyEnabled ||
+        cache.configuration.dns.any((server) => !server.contains(':'));
     final stealthUnknown =
         automatic &&
+        usableStealthDns &&
         !_supportsStealth(location) &&
         _stealthAvailabilityUnread;
     if (stealthUnknown) unawaited(refreshStealth());
@@ -495,7 +669,7 @@ extension AutomaticFlow on AppController {
                   ))) &&
           !splitTunnel.enabled)
         VpnProtocol.amneziaWg,
-      if ((automatic || vpnProtocol == VpnProtocol.stealth) &&
+      if ((automatic ? usableStealthDns : vpnProtocol == VpnProtocol.stealth) &&
           (_supportsStealth(location) ||
               stealthUnknown ||
               (automatic && pending != null)))
@@ -520,7 +694,7 @@ extension AutomaticFlow on AppController {
       }
     }
 
-    PlatformException? previousFailure;
+    ({VpnProtocol protocol, PlatformException error})? previousFailure;
     var stealthExhausted = false;
     for (final step in candidates) {
       if (!current()) return;
@@ -533,17 +707,14 @@ extension AutomaticFlow on AppController {
           cache.amneziaWg == null &&
           automatic &&
           profile != null &&
-          devicesReachable) {
+          (newlyEnrolled || devicesReachable)) {
         // No profile was prepared ahead of this attempt, for instance on a
         // device enrolled under a manual choice. Attach it now rather than
         // give up on a network that only blocks direct WireGuard.
         try {
-          await _prepareAlternatives(cache, token, location, current);
+          await _prepareAmnezia(cache, token, location, current);
         } on ApiException catch (error) {
-          if (current() && error.isUnauthorized && !_hasLocalApiCause(error)) {
-            await _expireLocalSession();
-            return;
-          }
+          if (current() && _isEnrollmentAccountRefusal(error)) rethrow;
         } catch (_) {
           // The failure of the previous step is reported below.
         }
@@ -568,13 +739,17 @@ extension AutomaticFlow on AppController {
       if (!current()) return;
       _knownTunnelLocationIds.remove(step);
       if (step == VpnProtocol.stealth) {
-        // Remembered Stealth runs ahead of the direct steps: leave its
-        // exhausted entries to them instead of ending the operation.
+        // A missing grant must neither block a later direct attempt nor
+        // hide the earlier failure that warrants revalidating this cache.
         if (!await _connectStealth(
           cache,
           token,
           operationId: operationId,
-          deferFailure: automatic && step != candidates.last,
+          deferFailure:
+              automatic &&
+              (step != candidates.last ||
+                  (!newlyEnrolled &&
+                      _failedStoredTransport(previousFailure?.error.code))),
         )) {
           if (!current()) return;
           stealthExhausted = true;
@@ -608,22 +783,25 @@ extension AutomaticFlow on AppController {
             );
           }
           if (!current()) return;
-          _markNativeConnected(step, operationId: operationId);
-          _confirmDeviceServer(location);
-          if (direct) {
-            _noteUnroutedSplitTunnelRanges(
-              _wireguard.unroutedSplitTunnelRanges,
-            );
+          final running = await _acceptNativeTunnel(step, operationId);
+          if (current() && running == step && !usesAnotherAccountsVpn) {
+            _confirmDeviceServer(location);
           }
         } on PlatformException catch (error) {
           if (!current()) return;
+          // Other candidates have independent endpoints and usable DNS.
+          final directNeedsIpv6 =
+              direct &&
+              ipv4OnlyEnabled &&
+              error.code == 'wireguard_ipv4_unavailable';
           if (automatic &&
               step != candidates.last &&
-              const {
-                'tunnel_handshake_timeout',
-                'endpoint_resolution_failed',
-              }.contains(error.code)) {
-            previousFailure = error;
+              (_failedStoredTransport(error.code) || directNeedsIpv6)) {
+            // A timeout on another transport cannot explain away an
+            // unresolvable WireGuard endpoint.
+            if (previousFailure?.error.code != 'endpoint_resolution_failed') {
+              previousFailure = (protocol: step, error: error);
+            }
             continue;
           }
           if (error.code != 'broker_response_timeout' ||
@@ -634,13 +812,17 @@ extension AutomaticFlow on AppController {
       }
       if (automatic &&
           current() &&
+          !usesAnotherAccountsVpn &&
           activeProtocol == step &&
           vpnStatus == VpnStatus.connected) {
         await _networkMemory.remember(location.id, order.indexOf(step));
       }
       return;
     }
-    if (previousFailure != null) throw previousFailure;
+    if (previousFailure != null) {
+      vpnProtocol = previousFailure.protocol;
+      throw previousFailure.error;
+    }
     if (_transitionConnection(operationId, VpnStatus.error)) {
       errorMessage = stealthExhausted && stealthAvailable
           ? _stealthConnectionFailedMessage

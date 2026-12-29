@@ -176,8 +176,9 @@ struct WireGuardConfiguration {
 
     var engineAllowedIps: [String] { carriesIpv6 ? ["0.0.0.0/0", "::/0"] : ["0.0.0.0/0"] }
 
-    /// Full-tunnel families for SplitTunnelUnroutedPrefixes.
-    var fullTunnel: [String] { allowedIps }
+    /// Families the engine actually carries, including after a resume with
+    /// a different IPv4-only setting.
+    var fullTunnel: [String] { engineAllowedIps }
 }
 
 // MARK: - Stealth

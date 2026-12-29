@@ -137,6 +137,7 @@ void main() {
       'refresh_after': _grant['valid_until'],
     });
     expect(cached.sameCredentials(renewed), isTrue);
+    expect(cached.sameAttempts(renewed), isTrue);
     final rotated = StealthGrant.fromJson({
       ..._grant,
       'entries': [
@@ -150,6 +151,67 @@ void main() {
       ],
     });
     expect(cached.sameCredentials(rotated), isFalse);
+    expect(cached.sameAttempts(rotated), isFalse);
+  });
+
+  test('a change to a transport matters even with stable credentials', () {
+    StealthGrant grant(Map<String, Object> overrides) => StealthGrant.fromJson({
+      ..._grant,
+      'entries': [
+        {
+          ..._entry,
+          'transports': [_xhttp],
+          ...overrides,
+        },
+      ],
+    });
+
+    final old = grant({});
+    for (final change in [
+      {'address': '203.0.113.99'},
+      {'address_ipv6': '2001:db8::1'},
+      {'port': 8443},
+      for (final transport in [
+        _raw,
+        {..._xhttp, 'path': '/alternate'},
+        {..._xhttp, 'server_name': 'relay.example.test'},
+        {..._xhttp, 'public_key': 'A' * 43},
+      ])
+        {'transports': [transport]},
+    ]) {
+      final moved = grant(change);
+      expect(old.sameCredentials(moved), isTrue);
+      expect(old.sameAttempts(moved), isFalse);
+    }
+  });
+
+  test('the runner, extension and Dart agree on Stealth relay IPs', () {
+    final corpus = jsonDecode(
+      File('test/fixtures/stealth_relay_addresses.json').readAsStringSync(),
+    ) as Map<String, dynamic>;
+    final addresses = (corpus['addresses'] as Map).cast<String, bool>();
+    expect(addresses, isNotEmpty);
+    for (final item in addresses.entries) {
+      StealthGrant parse() => StealthGrant.fromJson({
+        ..._grant,
+        'entries': [
+          _entry,
+          {
+            ..._entry,
+            'entry_id': 'secondary',
+            if (item.key.contains(':'))
+              'address_ipv6': item.key
+            else
+              'address': item.key,
+          },
+        ],
+      });
+      if (item.value) {
+        expect(parse().attempts.last['address'], item.key);
+      } else {
+        expect(parse, throwsFormatException, reason: item.key);
+      }
+    }
   });
 
   test('reject unsafe relay details without reflecting credentials', () {

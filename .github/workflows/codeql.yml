@@ -96,14 +96,25 @@ jobs:
               - .toolchain
               - build
 
-      - name: Build the engine
+      - name: Build the engine with upstream Xray
         if: matrix.language == 'go'
         working-directory: macos/engine
         env:
           GOFLAGS: -mod=readonly
           GOTOOLCHAIN: local
+          GOMODCACHE: ${{ github.workspace }}/.toolchain/go-modules
           CGO_ENABLED: '1'
-        run: go build ./...
+        run: |
+          set -euo pipefail
+          go mod download
+          go mod verify
+          go build -o "$RUNNER_TEMP/engine-upstream" ./...
+
+      - name: Build the engine with the verified Xray patch
+        if: matrix.language == 'go'
+        run: |
+          bash tools/build-engine.sh --offline --with-patched-sources \
+            go build -o "$RUNNER_TEMP/engine-patched" ./...
 
       - name: Build the application and its network extension
         if: matrix.language == 'swift'

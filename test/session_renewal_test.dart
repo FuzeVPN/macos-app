@@ -197,10 +197,14 @@ void main() {
   late List<Duration> waits;
   late _Api api;
 
-  SessionRenewal renewal({ApiClient? using}) => SessionRenewal(
+  SessionRenewal renewal({
+    ApiClient? using,
+    Duration Function()? elapsed,
+  }) => SessionRenewal(
     api: using ?? api,
     store: SecureStore(),
     now: () => now,
+    elapsed: elapsed,
     wait: (delay) async {
       waits.add(delay);
       now = now.add(delay);
@@ -521,7 +525,8 @@ void main() {
       () async {
         storeRenewable(_pair(_access1, _refresh1, now));
         api.answers.add(_answer(503, 'server_error', retryAfter: 120));
-        final sessions = renewal();
+        var elapsed = Duration.zero;
+        final sessions = renewal(elapsed: () => elapsed);
         // The expired access is kept: the next account call decides.
         expect(await sessions.accessToken(), _access1);
         expect(waits, isEmpty);
@@ -535,7 +540,11 @@ void main() {
         expect(api.sent, hasLength(1));
         expect(disk.containsKey(_record), isTrue);
 
-        now = now.add(const Duration(seconds: 120));
+        now = now.add(const Duration(minutes: 10));
+        elapsed = const Duration(seconds: 119);
+        expect(await sessions.accessToken(), _access1);
+        expect(api.sent, hasLength(1));
+        elapsed = const Duration(seconds: 120);
         api.answers.add(
           _pair(_access2, _refresh2, now.add(const Duration(hours: 1))),
         );

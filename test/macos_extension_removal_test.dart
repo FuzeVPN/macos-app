@@ -31,6 +31,9 @@ class _Window extends ProbeWindow {
   int removals = 0;
 
   @override
+  Future<void> setLaunchAtStartup(bool enabled) async {}
+
+  @override
   Future<NetworkExtensionUninstallStatus> uninstallNetworkExtension() async {
     removals++;
     await gate?.future;

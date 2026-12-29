@@ -3,6 +3,7 @@
 // or of a button uses the word written on it, and two different states or
 // actions never share a word.
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fuzevpn_macos/core/native_tunnel_errors.dart';
 import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/l10n/generated_catalogs.dart';
 
@@ -179,9 +180,22 @@ void main() {
       isNot(contains('terhubung')),
     );
     expect(
-      translationCatalogs['vi']!['Ce serveur ne transporte pas l’IPv6 : les plages IPv6 de la liste restent bloquées tant que le VPN est connecté.'],
+      translationCatalogs['vi']![splitTunnelRangesUnroutedMessage],
       contains('VPN đã kết nối'),
     );
+  });
+
+  test('the IPv6 warning describes the effect for either cause', () {
+    expect(
+      translationCatalogs['en']![splitTunnelRangesUnroutedMessage],
+      'The IPv6 ranges in the list stay blocked while the VPN is connected.',
+    );
+    for (final MapEntry(key: code, value: catalog)
+        in translationCatalogs.entries) {
+      final warning = catalog[splitTunnelRangesUnroutedMessage]!;
+      expect('IPv6'.allMatches(warning), hasLength(1), reason: code);
+      expect(warning, contains('VPN'), reason: code);
+    }
   });
 
   test('the texts of the account never use the word of the VPN button', () {

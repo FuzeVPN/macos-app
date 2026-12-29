@@ -22,6 +22,7 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn/bindtest"
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
+	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun/tuntest"
 )
 
@@ -102,8 +103,10 @@ type pairedTunnel struct {
 	handle int32
 	tunnel *tunnel
 	bind   *recordingBind
+	events chan<- tun.Event
 	system *tuntest.ChannelTUN // the client's utun
 	server *tuntest.ChannelTUN
+	peer   *device.Device
 }
 
 var pathPacket = tcpPacket(netip.MustParseAddrPort("10.66.0.2:50000"), netip.MustParseAddrPort("192.0.2.80:443"), 1, 2, nil)
@@ -113,9 +116,23 @@ func startPairedTunnel(t *testing.T) *pairedTunnel {
 	return startPairedTunnelOn(t, 0)
 }
 
+// Apply the same initial link state and route event handling as openUtun.
+// useTestDevices restores the factory at cleanup.
+func useAttachedUtun(up bool) {
+	open := openTunnelDevice
+	openTunnelDevice = func(fd int32) (tun.Device, error) {
+		adapter, err := open(fd)
+		if err != nil {
+			return nil, err
+		}
+		return &attachedUtun{Device: adapter, up: up}, nil
+	}
+}
+
 func startPairedTunnelOn(t *testing.T, boundIf uint32) *pairedTunnel {
 	t.Helper()
 	opened := useTestDevices(t, func(context.Context) bool { return false })
+	useAttachedUtun(true)
 	fakeRelay(t, 1) // the in-memory endpoint is a loopback address
 	binds := bindtest.NewChannelBinds()
 	bind := &recordingBind{Bind: binds[0]}
@@ -143,7 +160,9 @@ func startPairedTunnelOn(t *testing.T, boundIf uint32) *pairedTunnel {
 	if handle < 0 {
 		t.Fatalf("start gave %d", handle)
 	}
-	pair := &pairedTunnel{handle: handle, tunnel: lookupTunnel(handle), bind: bind, system: (<-opened).channel, server: server}
+	client := <-opened
+	pair := &pairedTunnel{handle: handle, tunnel: lookupTunnel(handle), bind: bind,
+		system: client.channel, events: client.events, server: server, peer: peer}
 	pair.carry(t)
 	bind.reset()
 	return pair
@@ -199,13 +218,44 @@ func TestPathChangeOpensTheSocketsAgain(t *testing.T) {
 
 func TestSolicitReachesTheTunnel(t *testing.T) {
 	pair := startPairedTunnel(t)
+	initial, code := tunnelStatusGet(pair.handle)
+	if code != codeOK || initial.received == 0 || initial.receivedIP != 0 {
+		t.Fatalf("the handshake counted as IP traffic: %+v, code %d", initial, code)
+	}
+	pair.peer.SendKeepalivesToPeersWithCurrentKeypair()
+	eventually(t, "a keepalive", func() bool {
+		status, code := tunnelStatusGet(pair.handle)
+		return code == codeOK && status.received > initial.received
+	})
+	if status, code := tunnelStatusGet(pair.handle); code != codeOK || status.receivedIP != 0 {
+		t.Fatalf("a keepalive counted as IP traffic: %+v, code %d", status, code)
+	}
+	if status := pair.answerSolicitation(t); status.receivedIP != 1 {
+		t.Fatalf("received %d IP packets, want 1", status.receivedIP)
+	}
+}
+
+func (pair *pairedTunnel) answerSolicitation(t *testing.T) tunnelStatus {
+	t.Helper()
+	before, code := tunnelStatusGet(pair.handle)
+	if code != codeOK || before.lastHandshake == 0 {
+		t.Fatalf("no working session: %+v, code %d", before, code)
+	}
 	if tunnelSolicit(pair.handle) != codeOK {
 		t.Fatal("solicit refused")
 	}
-	if _, to, payload, ok := parseUDPPacket(nextPacket(t, pair.server.Inbound)); !ok || to.Port() != dnsPort ||
+	question := nextPacket(t, pair.server.Inbound)
+	if _, to, payload, ok := parseUDPPacket(question); !ok || to.Port() != dnsPort ||
 		!bytes.Equal(payload, solicitationQuery) {
 		t.Fatalf("the peer got a packet to %v", to)
 	}
+	pair.server.Outbound <- answerFrom(t, question, nil)
+	var status tunnelStatus
+	eventually(t, "one decrypted solicitation reply", func() bool {
+		status, code = tunnelStatusGet(pair.handle)
+		return code == codeOK && status.receivedIP == before.receivedIP+1
+	})
+	return status
 }
 
 // The clock of the device stops while the Mac sleeps: the age of the session
@@ -240,6 +290,173 @@ func TestWakeRenewsTheSession(t *testing.T) {
 	}
 }
 
+func TestWakeRespectsHandshakeInterval(t *testing.T) {
+	// Use a real clock here. The device's channel finalizers run outside a
+	// synctest bubble and cannot receive from channels created inside it.
+	pair := startPairedTunnel(t)
+	// The first initiation just succeeded. Waking must still reopen the
+	// sockets and send a keepalive while another initiation is throttled.
+	tunnelPathChanged(pair.handle, 0, true)
+	pair.expect(t, "immediate wake", 1, messageData)
+	pair.carry(t)
+
+	time.Sleep(device.RekeyTimeout)
+	pair.bind.reset()
+	tunnelPathChanged(pair.handle, 0, true)
+	pair.expect(t, "wake after the normal interval", 1, messageInitiation, messageData, messageData)
+	pair.carry(t)
+}
+
+// Set the session's exact age at the next path change, independently of
+// scheduling jitter and of the real time the in-memory peer uses.
+func setSessionAge(t *testing.T, status tunnelStatus, age time.Duration) {
+	t.Helper()
+	now := time.Unix(status.lastHandshake, int64(status.lastHandshakeNsec)).Add(age)
+	wallClock = func() time.Time { return now }
+	t.Cleanup(func() { wallClock = time.Now })
+}
+
+func TestWakeMasksOnlyAnExpiredHandshake(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+		woke bool
+	}{
+		{"young session", time.Minute, true},
+		{"still usable during renewal", device.RejectAfterTime - time.Nanosecond, false},
+		{"expired on path change", device.RejectAfterTime, false},
+		{"expired on wake", time.Hour, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pair := startPairedTunnel(t)
+			if err := pair.tunnel.dev.IpcSet("rekey_timeout=1\n"); err != nil {
+				t.Fatal(err)
+			}
+			before := pair.answerSolicitation(t)
+			setSessionAge(t, before, tc.age)
+			pair.bind.reset()
+			pair.bind.refuse.Store(true)
+			tunnelPathChanged(pair.handle, 0, tc.woke)
+			expired := tc.age >= device.RejectAfterTime
+			want := before.handshakeTime
+			if expired {
+				want = handshakeTime{}
+			}
+			check := func() tunnelStatus {
+				status, code := tunnelStatusGet(pair.handle)
+				if code != codeOK || status.stoppedCode != 0 || status.handshakeTime != want ||
+					status.receivedIP != before.receivedIP || status.received != before.received {
+					t.Fatalf("status during renewal: %+v -> %+v, code %d", before, status, code)
+				}
+				return status
+			}
+			check() // also cover a read before the asynchronous opening
+			eventually(t, "a refused send on the new sockets", func() bool {
+				opens, _ := pair.bind.seen()
+				return opens > 0 && check().refused > before.refused
+			})
+			if !pair.tunnel.bind.isOpen() {
+				t.Fatal("sockets did not reopen")
+			}
+			pair.bind.refuse.Store(false)
+			pair.system.Outbound <- pathPacket
+			if expired {
+				// A second change must not bypass the initiation interval.
+				tunnelPathChanged(pair.handle, 0, false)
+				select {
+				case <-pair.server.Inbound:
+					t.Fatal("data passed before the retry")
+				case <-time.After(100 * time.Millisecond):
+				}
+				check()
+			}
+			if got := nextPacket(t, pair.server.Inbound); !bytes.Equal(got, pathPacket) {
+				t.Fatal("the peer did not receive the queued packet")
+			}
+			after, code := tunnelStatusGet(pair.handle)
+			if code != codeOK || after.lastHandshake == 0 || after.receivedIP != before.receivedIP ||
+				expired == (after.handshakeTime == before.handshakeTime) {
+				t.Fatalf("wrong session after delivery: %+v -> %+v, code %d", before, after, code)
+			}
+		})
+	}
+}
+
+func TestWakeRequiresANewAmneziaProbeAfterExpiry(t *testing.T) {
+	useTestDevices(t, func(context.Context) bool { return false })
+	runProbe = probeTunnel
+	binds := bindtest.NewChannelBinds()
+	bind := &recordingBind{Bind: binds[0]}
+	newTunnelBind = func() conn.Bind { return bind }
+	client, err := decodeAmneziaWG([]byte(awgFixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.wipe()
+	client.endpoint = netip.MustParseAddrPort("127.0.0.1:1")
+	clientKey, err := ecdh.X25519().NewPrivateKey(client.privateKey[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(client.peerKey[:], serverKey.PublicKey().Bytes())
+	server := *client
+	defer server.wipe()
+	copy(server.privateKey[:], serverKey.Bytes())
+	copy(server.peerKey[:], clientKey.PublicKey().Bytes())
+	server.endpoint = netip.MustParseAddrPort("127.0.0.1:2")
+	server.keepalive, server.allowedIPs = 0, client.addresses
+	adapter := tuntest.NewChannelTUN()
+	peer, err := newConfiguredDevice(adapter.TUN(), binds[1], server.uapi(), device.NewLogger(device.LogLevelSilent, ""))
+	t.Cleanup(peer.Close)
+	if err != nil || peer.Up() != nil {
+		t.Fatal("the peer did not start")
+	}
+	live, code := openTunnel(client, 7, nil, nil, 0)
+	if code != codeOK {
+		t.Fatal(code)
+	}
+	t.Cleanup(live.stop)
+	if err := live.dev.IpcSet("rekey_timeout=1\n"); err != nil {
+		t.Fatal(err)
+	}
+	answer := func(packet []byte) tunnelStatus {
+		reply := resolverAnswer(packet)
+		if reply == nil {
+			t.Fatal("expected a DNS probe")
+		}
+		adapter.Outbound <- reply
+		var status tunnelStatus
+		eventually(t, "a confirmed AmneziaWG probe", func() bool {
+			status, code = live.status()
+			return code == codeOK && status.lastHandshake != 0 && status.probePassed == 1
+		})
+		return status
+	}
+	before := answer(nextPacket(t, adapter.Inbound))
+	setSessionAge(t, before, time.Hour)
+	bind.refuse.Store(true)
+	live.pathChanged(0, true)
+	eventually(t, "a refused renewal", func() bool { return live.bind.refused.Load() > before.refused })
+	if during, code := live.status(); code != codeOK || during.handshakeTime != (handshakeTime{}) ||
+		during.probePassed != 0 || during.receivedIP != before.receivedIP {
+		t.Fatalf("stale handshake or probe while awaiting renewal: %+v, code %d", during, code)
+	}
+	bind.refuse.Store(false)
+	question := nextPacket(t, adapter.Inbound)
+	renewed, code := live.status()
+	if code != codeOK || renewed.lastHandshake == 0 || renewed.handshakeTime == before.handshakeTime ||
+		renewed.probePassed != 0 || renewed.receivedIP != before.receivedIP {
+		t.Fatalf("new handshake reused the old probe: %+v, code %d", renewed, code)
+	}
+	if after := answer(question); after.handshakeTime != renewed.handshakeTime || after.receivedIP <= before.receivedIP {
+		t.Fatalf("the new probe did not qualify the new session: %+v", after)
+	}
+}
+
 // A send the system refuses is not in the sent counter: it is counted apart,
 // and the tunnel carries on once sends pass again.
 func TestRefusedSendsAreCounted(t *testing.T) {
@@ -255,6 +472,255 @@ func TestRefusedSendsAreCounted(t *testing.T) {
 	})
 	pair.bind.refuse.Store(false)
 	pair.carry(t)
+}
+
+func TestTunnelForwardsMTUChanges(t *testing.T) {
+	opened := useTestDevices(t, func(context.Context) bool { return false })
+	if handle := tunnelStart(kindWireGuard, 7, []byte(wgFixture), 0); handle < 0 {
+		t.Fatal(handle)
+	}
+	adapter := <-opened
+	before := adapter.mtuReads.Load()
+	adapter.events <- tun.EventMTUUpdate
+	eventually(t, "a fresh MTU reading", func() bool { return adapter.mtuReads.Load() > before })
+}
+
+func TestTunnelAttachedWhileDownWaitsForUp(t *testing.T) {
+	opened := useTestDevices(t, func(context.Context) bool { return false })
+	useAttachedUtun(false)
+	handle := tunnelStart(kindWireGuard, 7, []byte(wgFixture), 0)
+	if handle < 0 {
+		t.Fatal(handle)
+	}
+	adapter, live := <-opened, lookupTunnel(handle)
+	if live.bind.isOpen() {
+		t.Fatal("opened sockets on an interface already down at attachment")
+	}
+	adapter.events <- tun.EventUp
+	eventually(t, "opening after the first Up", live.bind.isOpen)
+}
+
+func TestTunnelProbeBelongsToTheCurrentLink(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		name := "completed before Down"
+		if late {
+			name = "old response after Up"
+		}
+		t.Run(name, func(t *testing.T) {
+			var rounds atomic.Int32
+			oldReply, newReply := make(chan struct{}), make(chan struct{})
+			opened := useTestDevices(t, func(ctx context.Context) bool {
+				if rounds.Add(1) == 1 {
+					if late {
+						<-ctx.Done()
+						<-oldReply
+					}
+					return true
+				}
+				select {
+				case <-ctx.Done():
+					return false
+				case <-newReply:
+					return true
+				}
+			})
+			releaseOld := sync.OnceFunc(func() { close(oldReply) })
+			t.Cleanup(releaseOld)
+			handle := tunnelStart(kindAmneziaWG, 7, []byte(awgFixture), 0)
+			if handle < 0 {
+				t.Fatal(handle)
+			}
+			adapter, live := <-opened, lookupTunnel(handle)
+			passed := func() bool {
+				status, code := tunnelStatusGet(handle)
+				return code == codeOK && status.probePassed == 1
+			}
+			eventually(t, "the first check", func() bool { return rounds.Load() == 1 })
+			if !late {
+				eventually(t, "the first success", passed)
+			}
+			adapter.events <- tun.EventDown
+			eventually(t, "closed sockets", func() bool { return !live.bind.isOpen() })
+			if status, code := tunnelStatusGet(handle); code != codeOK || status.probePassed != 0 {
+				t.Fatalf("the old result survived Down: %+v, code %d", status, code)
+			}
+			adapter.events <- tun.EventUp
+			eventually(t, "a new opening", live.bind.isOpen)
+			releaseOld()
+			eventually(t, "a new check", func() bool { return rounds.Load() == 2 })
+			if status, code := tunnelStatusGet(handle); code != codeOK || status.probePassed != 0 {
+				t.Fatalf("the old result qualified a fresh link: %+v, code %d", status, code)
+			}
+			close(newReply)
+			eventually(t, "the new success", passed)
+		})
+	}
+}
+
+func TestTunnelFirstDarwinRouteEvent(t *testing.T) {
+	t.Run("up before the first MTU", func(t *testing.T) {
+		pair := startPairedTunnel(t)
+		before, _ := tunnelStatusGet(pair.handle)
+		pair.events <- tun.EventUp
+		pair.events <- tun.EventMTUUpdate
+		pair.events <- tun.EventMTUUpdate
+		pair.expect(t, "no spurious rebind", 0)
+		if status, code := tunnelStatusGet(pair.handle); code != codeOK || status.handshakeTime != before.handshakeTime {
+			t.Fatalf("an MTU update broke the current session: %+v, code %d", status, code)
+		}
+		pair.carry(t)
+	})
+	t.Run("down before any up", func(t *testing.T) {
+		pair := startPairedTunnel(t)
+		before := pair.answerSolicitation(t)
+		pair.bind.reset()
+		// With statusUp initially false the Darwin listener sends only MTU.
+		pair.events <- tun.EventMTUUpdate
+		eventually(t, "closed sockets on the first Down", func() bool { return !pair.tunnel.bind.isOpen() })
+		if status, code := tunnelStatusGet(pair.handle); code != codeOK || status.handshakeTime != (handshakeTime{}) {
+			t.Fatalf("the old handshake survived Down: %+v, code %d", status, code)
+		}
+		time.Sleep(100 * time.Millisecond)
+		pair.events <- tun.EventUp
+		pair.expect(t, "a new session after the first Down", 1, messageInitiation, messageData)
+		after, code := tunnelStatusGet(pair.handle)
+		if code != codeOK || after.lastHandshake == 0 || after.handshakeTime == before.handshakeTime ||
+			after.received <= before.received || after.receivedIP != before.receivedIP {
+			t.Fatalf("a new handshake without fresh IP traffic: %+v -> %+v, code %d", before, after, code)
+		}
+		if fresh := pair.answerSolicitation(t); fresh.handshakeTime != after.handshakeTime || fresh.receivedIP != 2 {
+			t.Fatalf("missing traffic under the new handshake: %+v", fresh)
+		}
+	})
+	t.Run("down without a later up", func(t *testing.T) {
+		grace := interfaceDownGrace
+		interfaceDownGrace = 100 * time.Millisecond
+		t.Cleanup(func() { interfaceDownGrace = grace })
+		pair := startPairedTunnel(t)
+		pair.events <- tun.EventMTUUpdate
+		eventually(t, "a reported self-stop after the first Down", func() bool {
+			status, code := tunnelStatusGet(pair.handle)
+			return code == codeOK && status.stoppedCode == codeEngineStopped && status.handshakeTime == (handshakeTime{})
+		})
+	})
+}
+
+func (p *pairedTunnel) down(t *testing.T) {
+	t.Helper()
+	p.events <- tun.EventDown
+	eventually(t, "closed sockets", func() bool {
+		p.tunnel.bind.mu.RLock()
+		defer p.tunnel.bind.mu.RUnlock()
+		return !p.tunnel.bind.opened
+	})
+}
+
+func TestTunnelDownInvalidatesTheHandshakeUntilRecovery(t *testing.T) {
+	pair := startPairedTunnel(t)
+	before, code := tunnelStatusGet(pair.handle)
+	if code != codeOK || before.lastHandshake == 0 {
+		t.Fatal("no initial handshake")
+	}
+	pair.down(t)
+	for i := range 5 {
+		pair.system.Outbound <- pathPacket
+		if tunnelPathChanged(pair.handle, 11, i%2 == 0) != codeOK {
+			t.Fatal("path change refused")
+		}
+		status, code := tunnelStatusGet(pair.handle)
+		if code != codeOK || status.stoppedCode != 0 || status.handshakeTime != (handshakeTime{}) ||
+			status.received != before.received || status.sent != before.sent {
+			t.Fatalf("status while down: %+v, code %d", status, code)
+		}
+	}
+	pair.expect(t, "changes while the interface is down", 0)
+	pair.events <- tun.EventUp
+	pair.expect(t, "recovery", 1, messageInitiation, messageData)
+	after, code := tunnelStatusGet(pair.handle)
+	if code != codeOK || after.lastHandshake == 0 || after.handshakeTime == before.handshakeTime ||
+		after.received <= before.received || after.receivedIP != 0 {
+		t.Fatalf("old session or missing new handshake: %+v -> %+v, code %d", before, after, code)
+	}
+	pair.carry(t)
+}
+
+func TestTunnelUpRequiresANewHandshakeEvenWithoutKeepalives(t *testing.T) {
+	pair := startPairedTunnel(t)
+	if err := pair.tunnel.dev.IpcSet("public_key=" + pair.tunnel.peerKey + "\npersistent_keepalive_interval=0\n"); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := tunnelStatusGet(pair.handle)
+	pair.down(t)
+	pair.bind.refuse.Store(true)
+	pair.events <- tun.EventUp
+	eventually(t, "an unanswered initiation", func() bool {
+		status, code := tunnelStatusGet(pair.handle)
+		return code == codeOK && status.refused > before.refused
+	})
+	// UAPI still reports the previous handshake. It must not be used by
+	// the extension as evidence that the peer answered after Up.
+	raw, ok := pair.tunnel.peerStatus()
+	status, code := tunnelStatusGet(pair.handle)
+	if !ok || raw.lastHandshake == 0 || raw.handshakeTime != before.handshakeTime || code != codeOK ||
+		status.handshakeTime != (handshakeTime{}) || status.stoppedCode != 0 {
+		t.Fatalf("status after unanswered Up: raw %+v, status %+v, code %d", raw, status, code)
+	}
+	pair.down(t)
+	pair.bind.refuse.Store(false)
+	pair.bind.reset()
+	time.Sleep(100 * time.Millisecond)
+	pair.events <- tun.EventUp
+	pair.expect(t, "recovery without keepalives", 1, messageInitiation, messageData)
+	pair.carry(t)
+}
+
+func TestTunnelDownWithoutUpReportsSelfStop(t *testing.T) {
+	grace := interfaceDownGrace
+	interfaceDownGrace = 100 * time.Millisecond
+	t.Cleanup(func() { interfaceDownGrace = grace })
+	pair := startPairedTunnel(t)
+	before, _ := tunnelStatusGet(pair.handle)
+	// No intermediate status poll should be needed to invalidate the cache.
+	pair.events <- tun.EventDown
+	eventually(t, "a self-stop after the grace period", pair.tunnel.selfStopped.Load)
+	status, code := tunnelStatusGet(pair.handle)
+	if code != codeOK || status.stoppedCode != codeEngineStopped || status.handshakeTime != (handshakeTime{}) ||
+		status.received != before.received || status.sent != before.sent {
+		t.Fatalf("stale cached status: %+v, code %d", status, code)
+	}
+}
+
+func TestTunnelUpFailureDoesNotLeaveADeadPeer(t *testing.T) {
+	for _, persistent := range []bool{false, true} {
+		name := "retry on a fresh port"
+		if persistent {
+			name = "report self-stop"
+		}
+		t.Run(name, func(t *testing.T) {
+			pair := startPairedTunnel(t)
+			pair.events <- tun.EventDown
+			// Allow a new initiation at the in-memory peer.
+			time.Sleep(100 * time.Millisecond)
+			if persistent {
+				pair.bind.failing.Store(2)
+			} else {
+				pair.bind.failing.Store(1)
+			}
+			pair.events <- tun.EventUp
+			if persistent {
+				eventually(t, "a reported self-stop", func() bool {
+					status, code := tunnelStatusGet(pair.handle)
+					return code == codeOK && status.stoppedCode == codeEngineStopped
+				})
+				return
+			}
+			pair.expect(t, "recovery after a failed Up", 2, messageInitiation, messageData)
+			pair.bind.reset()
+			tunnelPathChanged(pair.handle, 0, false)
+			pair.expect(t, "a path change after recovery", 1, messageData)
+			pair.carry(t)
+		})
+	}
 }
 
 // The sockets of a tunnel are opened again however long that fails.
@@ -280,6 +746,33 @@ func TestPathChangeKeepsTrying(t *testing.T) {
 	eventually(t, "the failure", func() bool { opens, _ := pair.bind.seen(); return opens == 1 })
 	tunnelPathChanged(pair.handle, 0, false)
 	pair.expect(t, "the next change", 2, messageData)
+}
+
+func TestPathChangeMasksHandshakeBetweenFailedOpenings(t *testing.T) {
+	first, longest := pathRetryFirst, pathRetryLongest
+	pathRetryFirst, pathRetryLongest = time.Hour, time.Hour
+	t.Cleanup(func() { pathRetryFirst, pathRetryLongest = first, longest })
+	pair := startPairedTunnel(t)
+	before := pair.answerSolicitation(t)
+	pair.bind.reset()
+	pair.bind.failing.Store(2)
+	for attempt := 1; attempt <= 2; attempt++ {
+		tunnelPathChanged(pair.handle, 0, false)
+		pair.expect(t, "a failed reopening", attempt)
+		status, code := tunnelStatusGet(pair.handle)
+		if pair.tunnel.bind.isOpen() || code != codeOK || status.stoppedCode != 0 ||
+			status.handshakeTime != (handshakeTime{}) || status.receivedIP != before.receivedIP ||
+			status.received != before.received {
+			t.Fatalf("attempt %d, open=%t: %+v -> %+v, code %d", attempt, pair.tunnel.bind.isOpen(), before, status, code)
+		}
+	}
+	tunnelPathChanged(pair.handle, 0, false)
+	pair.expect(t, "successful reopening", 3, messageData)
+	after, code := tunnelStatusGet(pair.handle)
+	if !pair.tunnel.bind.isOpen() || code != codeOK || after.handshakeTime != before.handshakeTime {
+		t.Fatalf("lost a working session after the sockets recovered: %+v, code %d", after, code)
+	}
+	pair.carry(t)
 }
 
 // macOS without a route to the server: the datagrams of the device come back

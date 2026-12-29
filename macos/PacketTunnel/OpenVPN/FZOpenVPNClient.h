@@ -90,8 +90,9 @@ NS_ASSUME_NONNULL_BEGIN
 typedef void (^FZOpenVPNSettingsHandler)(FZOpenVPNTunnelPlan *plan, void (^completion)(BOOL applied));
 /// Core lost (NO) or regained (YES) its server after a successful connect.
 typedef void (^FZOpenVPNHealthHandler)(BOOL healthy);
-/// The session of attempt `generation` ended without a stop request. Called
-/// on Core's worker thread: the handler must not stop the client inline.
+/// Attempt `generation` ended unexpectedly or refused a pushed option.
+/// Refusals are also reported during startup and stop, before the next
+/// willStart. Called on Core's worker thread. Never stop the client inline.
 typedef void (^FZOpenVPNEndHandler)(NSString *code, uint64_t generation);
 /// Index of the physical interface (0 when unknown).
 typedef uint32_t (^FZOpenVPNInterfaceIndexProvider)(void);
@@ -113,14 +114,16 @@ typedef uint32_t (^FZOpenVPNInterfaceIndexProvider)(void);
 /// Windows RunOpenVpnConnectAttempt. Blocks for at most the 25 s connection
 /// deadline plus the stop bounds. `privateKeyPem` is consumed: its bytes are
 /// zeroed and its length set to 0 before this returns. `cancelRequested` is
-/// polled every 100 ms while Core connects. `willStart` runs once the profile
-/// is valid and the previous session stopped (or its stop timed out); NO
+/// polled every 100 ms while Core connects. `willStop` runs once the profile
+/// is valid, before detaching the previous bridge. `willStart` runs once
+/// the previous stop is confirmed. NO
 /// fails the attempt with network_protection_failed.
 - (FZOpenVPNOutcome *)connectWithActivation:(FZOpenVPNActivation *)activation
                               privateKeyPem:(NSMutableData *)privateKeyPem
                             cancelRequested:(BOOL (^)(void))cancelRequested
+                                   willStop:(void (^)(void))willStop
                                   willStart:(BOOL (^)(void))willStart
-    NS_SWIFT_NAME(connect(activation:privateKeyPem:cancelRequested:willStart:));
+    NS_SWIFT_NAME(connect(activation:privateKeyPem:cancelRequested:willStop:willStart:));
 
 /// Full stop (20 s bound). nil when confirmed, else the failure code
 /// (openvpn_stop_timeout).
@@ -137,12 +140,13 @@ typedef uint32_t (^FZOpenVPNInterfaceIndexProvider)(void);
 /// Generation of the current or last attempt.
 @property (nonatomic, readonly) uint64_t generation;
 
-/// Transport byte counters while connected; NO otherwise.
+/// Latest worker snapshot of the transport counters (on connect and every
+/// 500 ms while connected). NO when disconnected.
 - (BOOL)trafficStatisticsReceived:(int64_t *)received
                              sent:(int64_t *)sent NS_SWIFT_NAME(trafficStatistics(received:sent:));
 
-/// Core reconnect(0) of an established session, connected or already
-/// reconnecting (network change, wake). Nothing otherwise.
+/// Coalesces wake and network changes for the next Core worker tick of this
+/// session, including while reconnecting. Nothing without a committed worker.
 - (void)reconnectTransport;
 
 /// Re-applies the settings of the established tunnel through the settings
@@ -166,8 +170,9 @@ typedef uint32_t (^FZOpenVPNInterfaceIndexProvider)(void);
 - (nullable NSData *)exchangeTunnelDns:(NSData *)query
                                 source:(NSString *)source
                               resolver:(NSString *)resolver
+                            generation:(uint64_t)generation
                              timeoutMs:(uint32_t)timeoutMs
-    NS_SWIFT_NAME(exchangeTunnelDns(_:source:resolver:timeoutMs:));
+    NS_SWIFT_NAME(exchangeTunnelDns(_:source:resolver:generation:timeoutMs:));
 
 /// Reconnections that Core made in the current or last attempt.
 @property (nonatomic, readonly) uint32_t reconnects;

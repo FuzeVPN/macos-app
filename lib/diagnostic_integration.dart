@@ -35,11 +35,16 @@ String _updateReportCode(String code) => switch (code) {
   _ => code,
 };
 
+bool _reliableDiagnosticTime(DateTime utc) =>
+    utc.year >= 2000 && utc.year < 2100;
+
 class DiagnosticCheckView {
   const DiagnosticCheckView(
     this.label,
     this.result,
-    this.ageMs, {
+    this.ageAtMeasurementMs, {
+    this.measuredAt,
+    this.clock = DateTime.now,
     this.id = 'unknown',
     this.code,
     this.windowsError,
@@ -52,7 +57,23 @@ class DiagnosticCheckView {
   final String id;
   final String label;
   final String result;
-  final int? ageMs;
+  final int? ageAtMeasurementMs;
+  final DateTime? measuredAt;
+  final DateTime Function() clock;
+
+  // Only the visible age advances. The evidence in the report is immutable.
+  int? get ageMs {
+    final age = ageAtMeasurementMs;
+    final measured = measuredAt;
+    if (age == null || measured == null) return age;
+    final now = clock().toUtc();
+    if (!_reliableDiagnosticTime(measured) || !_reliableDiagnosticTime(now)) {
+      return null;
+    }
+    final elapsed = now.difference(measured);
+    return elapsed.isNegative ? null : age + elapsed.inSeconds * 1000;
+  }
+
   final String? code;
   final int? windowsError;
   final int? httpStatus;
@@ -255,16 +276,68 @@ extension AppDiagnostics on AppController {
       : const JsonEncoder.withIndent('  ')
             .convert(preparedDiagnosticReport!.json);
 
-  /// The complete support report merges the persisted and current app trace
-  /// with native evidence; this getter remains for internal compatibility.
-  List<String> get diagnosticLocalTrace => DiagnosticLog.recentLines;
+  /// The on-disk files have no account boundary. Only this process knows
+  /// exactly which of the last 1,024 lines were written in this session.
+  List<String> get diagnosticLocalTrace => DiagnosticLog.recentLinesSince(
+    _diagnosticTraceBoundary,
+    _diagnosticRequestBoundary,
+  );
 
   String get diagnosticLocalExport =>
       diagnosticPreview ??
+      _localClockDiagnostic?.json ??
       const JsonEncoder.withIndent('  ').convert({
         'status': 'not_collected',
         if (_diagnosticSupport != null) 'support': _diagnosticSupport,
       });
+
+  String? get diagnosticCopyId =>
+      preparedDiagnosticReport?.reportId ?? _localClockDiagnostic?.id;
+
+  void _prepareDiagnosticReport(Map<String, Object?> snapshot) {
+    final support = _diagnosticSupport;
+    if (support == null || support['clock_unreliable'] != true) {
+      preparedDiagnosticReport = diagnostics.prepareManualReport(
+        snapshot: snapshot,
+      );
+      return;
+    }
+    // Keep the copy separate from the report queue. Validate the rest of the
+    // snapshot normally, including any other fields under 'windows'.
+    final windows = Map<String, Object?>.from(snapshot['windows'] as Map)
+      ..remove('support');
+    final fields = Map<String, Object?>.of(snapshot)
+      ..remove('protocol')
+      ..remove('state')
+      ..remove('windows');
+    if (windows.isNotEmpty) fields['windows'] = windows;
+    final evidence = diagnostics.manualEvidence(fields);
+    final fragments = evidence.fragments;
+    final copy = const JsonEncoder.withIndent('  ').convert({
+      'status': 'unreliable_clock',
+      'platform': PlatformFeatures.isMacOS ? 'macos' : 'windows',
+      'app_version': BrandConfig.appVersion,
+      if (const {
+        'wireguard',
+        'openvpn',
+        'unknown',
+      }.contains(snapshot['protocol']))
+        'protocol': snapshot['protocol'],
+      if (diagnosticStates.contains(snapshot['state']))
+        'state': snapshot['state'],
+      if (evidence.error case final error?) 'error': error.toJson(),
+      if (evidence.events.isNotEmpty) 'events': evidence.events,
+      'dropped_events': evidence.droppedEvents,
+      'truncated': evidence.droppedEvents > 0,
+      ...fragments,
+      'windows': {
+        ...?fragments['windows'] as Map<String, Object?>?,
+        'support': support,
+      },
+    });
+    preparedDiagnosticReport = null;
+    _localClockDiagnostic = (id: newDiagnosticId(), json: copy);
+  }
 
   Future<void> copyDiagnostic() =>
       _diagnosticsBridge.copyDiagnostic(diagnosticLocalExport);
@@ -322,14 +395,17 @@ extension AppDiagnostics on AppController {
         await environment;
         if (!_disposed && generation == _diagnosticGeneration) {
           _diagnosticSupport = support;
-          preparedDiagnosticReport = diagnostics.prepareManualReport(
-            snapshot: {
-              'protocol': _diagnosticProtocol,
-              'state': _diagnosticState,
-              'snapshot': {'kill_switch_requested': killSwitchEnabled},
-              'windows': {'support': support},
+          _prepareDiagnosticReport({
+            'protocol': _diagnosticProtocol,
+            'state': _diagnosticState,
+            'snapshot': {
+              if (PlatformFeatures.isMacOS)
+                'local_kill_switch_requested': killSwitchEnabled
+              else
+                'kill_switch_requested': killSwitchEnabled,
             },
-          );
+            'windows': {'support': support},
+          });
         }
       }
       return diagnosticLocalExport;
@@ -362,7 +438,9 @@ extension AppDiagnostics on AppController {
       return;
     }
     final report = preparedDiagnosticReport;
-    if (report == null) {
+    if (_localClockDiagnostic != null) {
+      diagnosticMessage = AppController._wrongClockMessage;
+    } else if (report == null) {
       diagnosticMessage = 'Le diagnostic est incomplet. Réessayez.';
     } else if (!PlatformFeatures.diagnosticReports) {
       // Nothing is sent from here, signed in or not: the panel says to copy it.
@@ -425,6 +503,7 @@ extension AppDiagnostics on AppController {
   Future<Map<String, Object?>> _collectCompleteSupport({
     required String report,
   }) async {
+    final nativeBoundary = _diagnosticNativeBoundary;
     Map<String, Object?> unavailable(String status, {int? windowsError}) => {
       'status': status,
       'truncated': false,
@@ -436,9 +515,15 @@ extension AppDiagnostics on AppController {
     };
     final applicationFuture = () async {
       try {
-        return await LocalDiagnosticTrace.collect(
-          currentLines: DiagnosticLog.recentLines,
+        final count = DiagnosticLog.lineCount - _diagnosticTraceBoundary;
+        final result = await LocalDiagnosticTrace.collect(
+          currentLines: diagnosticLocalTrace,
+          includePersisted: false,
         ).timeout(const Duration(seconds: 3));
+        if (count > LocalDiagnosticTrace.maximumEvents) {
+          result['truncated'] = true;
+        }
+        return result;
       } on TimeoutException {
         return {...unavailable('timeout'), 'events': <Object?>[]};
       } catch (_) {
@@ -475,12 +560,28 @@ extension AppDiagnostics on AppController {
     }();
     final application = await applicationFuture;
     final native = await nativeFuture;
+    final boundaryConfirmed =
+        nativeBoundary == null ||
+        await nativeBoundary.timeout(
+          const Duration(seconds: 1),
+          onTimeout: () => false,
+        );
     final observation =
         native['observation'] as Map<String, Object?>? ?? const {};
     final nativeLog =
         observation['native_log'] as Map<String, Object?>? ??
         unavailable('unavailable');
     final timeline = <Map<String, Object?>>[];
+    final collectedAt = _now().toUtc();
+    _observeDiagnosticClock(collectedAt);
+    final nativeSince = _diagnosticNativeSince;
+    // A session started with a bad clock has no safe native lower bound.
+    // Once the date recovers, start a new window for future collections.
+    final unreliableBoundary =
+        nativeSince != null && !_reliableDiagnosticTime(nativeSince);
+    if (unreliableBoundary && _reliableDiagnosticTime(collectedAt)) {
+      _diagnosticNativeSince = collectedAt;
+    }
     Map<String, Object?> addLog(String source, Map<String, Object?> value) {
       final metadata = Map.of(value);
       final events = metadata.remove('events') as List? ?? const [];
@@ -492,6 +593,23 @@ extension AppDiagnostics on AppController {
         if (safe == null) {
           discarded++;
         } else {
+          if (source == 'native' && nativeSince != null) {
+            // The extension's mirror outlives accounts and app launches.
+            // A runner that cannot establish ownership supplies no history.
+            if (!boundaryConfirmed) {
+              discarded++;
+              continue;
+            }
+            if (nativeBoundary == null) {
+              // Windows has no private boot-relative stamps.
+              final at = DateTime.parse(safe['timestamp'] as String);
+              if (unreliableBoundary ||
+                  !at.isAfter(nativeSince) ||
+                  at.isAfter(collectedAt)) {
+                continue;
+              }
+            }
+          }
           timeline.add({'source': source, ...safe});
         }
       }
@@ -506,9 +624,8 @@ extension AppDiagnostics on AppController {
           .compareTo(DateTime.parse(b['timestamp'] as String));
       return order != 0 ? order : jsonEncode(a).compareTo(jsonEncode(b));
     });
-    return DiagnosticSupport.validate({
+    return DiagnosticSupport.localCollection({
       'schema_version': 1,
-      'collected_at': _now().toUtc().toIso8601String(),
       'collection': {
         'report': report,
         'application_log': applicationMetadata,
@@ -522,21 +639,35 @@ extension AppDiagnostics on AppController {
       if (observation['network_extension'] != null)
         'network_extension': observation['network_extension'],
       'timeline': timeline,
-    });
+    }, collectedAt);
   }
 
-  /// FuzeVPN's own protection holds traffic without a connected tunnel, as
-  /// far as this window knows. On macOS nothing is held without a session
-  /// ([presence] is absent), except by a start that failed under the kill
-  /// switch: the native state then says so.
+  bool _verifiedMacOSBlock(Object? presence, Object? snapshot) =>
+      PlatformFeatures.isMacOS &&
+      presence == 'present' &&
+      snapshot is Map &&
+      snapshot['kill_switch_requested'] == true &&
+      snapshot['kill_switch_verified'] == true &&
+      snapshot['traffic_blocked'] == true;
+
+  /// A retained policy can interfere with the probe even when its scope
+  /// could not be verified. Only a confirmed block survives an absent
+  /// runtime on macOS.
   bool _protectionHeld(Object? presence) =>
       requiresExplicitDisconnect &&
       vpnStatus != VpnStatus.connected &&
       (!PlatformFeatures.isMacOS ||
           presence != 'absent' ||
-          _nativeProtectionStates.values.any(
-            (status) => status?.blocksTraffic ?? false,
-          ));
+          confirmedBlockingProtection);
+
+  DateTime? get diagnosticMeasuredAt {
+    final measured = _diagnosticMeasuredAt;
+    return measured != null &&
+            _localClockDiagnostic == null &&
+            _reliableDiagnosticTime(measured)
+        ? measured
+        : null;
+  }
 
   List<DiagnosticCheckView> get diagnosticChecks {
     final values = diagnosticResults?['checks'];
@@ -552,7 +683,10 @@ extension AppDiagnostics on AppController {
     final presence = runtime is Map ? runtime['presence'] : null;
     // FuzeVPN's own protection can hold traffic without a live runtime; its
     // skipped checks then prove nothing about the policy Windows enforces.
-    final protectionHeld = _protectionHeld(presence);
+    final verifiedPlan = _verifiedMacOSBlock(presence, snapshot);
+    final protectionHeld =
+        verifiedPlan ||
+        (_diagnosticProtectionHeld ?? _protectionHeld(presence));
     // A skipped tunnel check proves that no tunnel is active, unless the
     // runtime belongs to another Windows user.
     final tunnelSkipped =
@@ -567,9 +701,30 @@ extension AppDiagnostics on AppController {
     // is enforced; an absent one may have left a persisted policy.
     final noTunnel = tunnelSkipped && presence == 'present';
     final killSwitchOff =
-        snapshot is Map && snapshot['kill_switch_requested'] == false;
+        snapshot is Map &&
+        (snapshot['kill_switch_requested'] == false ||
+            (presence == 'absent' &&
+                snapshot['local_kill_switch_requested'] == false));
+    // Skipping a probe under a partial or uncertain policy cannot establish
+    // a full block. Use the evidence collected with this diagnostic, even
+    // when the live connection has changed since the measurement.
+    // When the runtime is absent, _protectionHeld already requires a
+    // separately confirmed native block. Never override a negative check.
+    final confirmedWithoutRuntime =
+        presence == 'absent' &&
+        snapshot is Map &&
+        snapshot['kill_switch_requested'] == true &&
+        snapshot['kill_switch_verified'] == null &&
+        snapshot['traffic_blocked'] == null;
+    final blockingConfirmed =
+        protectionHeld &&
+        !killSwitchOff &&
+        (!PlatformFeatures.isMacOS || verifiedPlan || confirmedWithoutRuntime);
     return checks
         .map((check) {
+          final measuredAt = check.id == 'api_reachability'
+              ? _diagnosticApiMeasuredAt ?? _diagnosticMeasuredAt
+              : _diagnosticMeasuredAt;
           final failure = check.id == 'api_reachability'
               ? _diagnosticApiFailures[this]
               : check.id == 'service_availability'
@@ -604,6 +759,8 @@ extension AppDiagnostics on AppController {
             },
             check.result,
             check.ageMs,
+            measuredAt: measuredAt,
+            clock: _now,
             id: check.id,
             code: code,
             windowsError: failure?.windowsError,
@@ -614,8 +771,7 @@ extension AppDiagnostics on AppController {
                 : switch (check.id) {
                     'tunnel_connection' when tunnelSkipped =>
                       'Aucun tunnel VPN n’est actif.',
-                    'kill_switch' || 'connectivity'
-                        when protectionHeld && !killSwitchOff =>
+                    'kill_switch' || 'connectivity' when blockingConfirmed =>
                       'Trafic bloqué par le kill switch',
                     'kill_switch' when killSwitchOff && !protectionHeld =>
                       'Désactivé',
@@ -677,25 +833,60 @@ extension AppDiagnostics on AppController {
     diagnosticResults = null;
     preparedDiagnosticReport = null;
     _diagnosticSupport = null;
+    _localClockDiagnostic = null;
     diagnosticMessage = null;
     _unsentCompleteDiagnosticId = null;
     _unsentCompleteDiagnosticAccount = null;
     _pendingCompleteDiagnosticId = null;
+    _diagnosticMeasuredAt = null;
+    _diagnosticApiMeasuredAt = null;
+    _diagnosticProtectionHeld = null;
+    _diagnosticNativeFailures[this] = null;
+    _diagnosticApiFailures[this] = null;
+  }
+
+  // Session changes must not move the start of the native timeline back
+  // when the system clock jumps backwards. The stopwatch accounts for the
+  // interval since the last reliable sample, even without a prior report.
+  DateTime _observeDiagnosticClock(DateTime now) {
+    if (!_reliableDiagnosticTime(now)) return now;
+    final latest = _diagnosticLatestTime;
+    if (latest != null && latest != now) {
+      final floor = latest.add(_diagnosticClock.elapsed);
+      if (now.isBefore(floor)) return floor;
+    }
+    _diagnosticLatestTime = now;
+    _diagnosticClock
+      ..reset()
+      ..start();
+    return now;
+  }
+
+  void _startDiagnosticSession(String? account) {
+    _diagnosticGeneration++;
+    _diagnosticAccount = account;
+    _diagnosticCandidate = null;
+    _diagnosticTraceSession.close();
+    _diagnosticTraceSession = DiagnosticTraceSession();
+    _diagnosticTraceBoundary = DiagnosticLog.lineCount;
+    _diagnosticRequestBoundary = DiagnosticLog.requestCount;
+    if (PlatformFeatures.isMacOS) {
+      _diagnosticNativeBoundary = _diagnosticsBridge.beginDiagnosticSession();
+    }
+    _diagnosticNativeSince = _observeDiagnosticClock(_now().toUtc());
+    _clearDiagnosticPresentation();
   }
 
   void _bindDiagnosticSession() {
     final account = profile?.userId;
     if (account == null || _disposed || _session.isSigningOut) return;
+    if (_diagnosticAccount != account) _startDiagnosticSession(account);
     // macOS cannot send reports yet (PlatformFeatures.diagnosticReports):
     // without a bound session nothing is queued, retried or uploaded, and
     // the local diagnostic and its export work as before.
     if (!PlatformFeatures.diagnosticReports) {
       diagnostics.followLocalAccount(account);
       return;
-    }
-    if (diagnostics.accountId != account) {
-      _diagnosticGeneration++;
-      _clearDiagnosticPresentation();
     }
     final epoch = _session.epoch;
     unawaited(_loadDiagnosticEnvironment());
@@ -766,8 +957,7 @@ extension AppDiagnostics on AppController {
   }
 
   void _suspendDiagnostics({required bool purge}) {
-    _diagnosticGeneration++;
-    _clearDiagnosticPresentation();
+    _startDiagnosticSession(null);
     if (PlatformFeatures.diagnosticReports) {
       unawaited(diagnostics.suspendSession(purge: purge));
     } else {
@@ -837,7 +1027,13 @@ extension AppDiagnostics on AppController {
       );
       result.addAll(native);
       final runtime = native['runtime'];
-      if (protocol != 'unknown' &&
+      if (PlatformFeatures.isMacOS &&
+          runtime is Map &&
+          runtime['presence'] == 'present') {
+        // The connected session may come from another desktop. Its protocol
+        // (including unknown for AmneziaWG) supersedes this user's choice.
+        protocol = runtime['protocol'] as String? ?? 'unknown';
+      } else if (protocol != 'unknown' &&
           runtime is Map &&
           const {'openvpn', 'wireguard'}.contains(runtime['protocol'])) {
         protocol = runtime['protocol'] as String;
@@ -883,6 +1079,18 @@ extension AppDiagnostics on AppController {
       throw const DiagnosticsFailure('diagnostic_cancelled');
     }
     final checks = <Object?>[...?result['checks'] as List?];
+    // The local API probe can take several seconds or outlive a policy
+    // change. Record the native evidence and its context before that probe.
+    _diagnosticMeasuredAt = _now().toUtc();
+    final runtime = result['runtime'];
+    final presence = runtime is Map ? runtime['presence'] : null;
+    // The engine can enter standby between two GUI polls. Its API relay
+    // can still answer while the acknowledged plan blocks ordinary traffic.
+    final verifiedBlock = _verifiedMacOSBlock(presence, result['snapshot']);
+    final protectionHeld = verifiedBlock || _protectionHeld(presence);
+    _diagnosticProtectionHeld = protectionHeld;
+    final localKillSwitch = killSwitchEnabled;
+    final state = verifiedBlock ? 'degraded' : _diagnosticState;
     final clock = Stopwatch()..start();
     _diagnosticApiFailures[this] = null;
     // The same unauthenticated request measures Internet access: any HTTP
@@ -990,10 +1198,10 @@ extension AppDiagnostics on AppController {
     if (_disposed || generation != _diagnosticGeneration || isConnectionBusy) {
       throw const DiagnosticsFailure('diagnostic_cancelled');
     }
+    _diagnosticApiMeasuredAt = _now().toUtc();
     // While FuzeVPN's filters hold traffic they decide this request, so it
     // says nothing about the Internet connection itself.
-    final runtime = result['runtime'];
-    if (_protectionHeld(runtime is Map ? runtime['presence'] : null)) {
+    if (protectionHeld) {
       connectivity = 'skipped';
       connectivityCode = null;
     }
@@ -1006,13 +1214,24 @@ extension AppDiagnostics on AppController {
     );
     final snapshot = <String, Object?>{
       ...?result['snapshot'] as Map<String, Object?>?,
-      'kill_switch_requested': killSwitchEnabled,
+      if (PlatformFeatures.isMacOS)
+        'local_kill_switch_requested': localKillSwitch
+      else
+        'kill_switch_requested': localKillSwitch,
     };
+    if (PlatformFeatures.isMacOS && runtime is Map) {
+      final other = runtime['owned_by_another_user'];
+      if (other is bool) snapshot['owned_by_another_user'] = other;
+      if (snapshot['owned_by_another_user'] != false) {
+        snapshot.remove('bytes_sent');
+        snapshot.remove('bytes_received');
+      }
+    }
     result.addAll({
       'checks': checks,
       'snapshot': snapshot,
       'protocol': protocol,
-      'state': _diagnosticState,
+      'state': state,
     });
     return result;
   }
@@ -1025,8 +1244,15 @@ extension AppDiagnostics on AppController {
     _clearDiagnosticPresentation();
     _notifyDiagnosticView();
     try {
-      final snapshot = await diagnostics.runChecks();
+      final snapshot = await _diagnosticTraceSession.run(diagnostics.runChecks);
       if (_disposed || generation != _diagnosticGeneration) return;
+      if (snapshot != null) {
+        _diagnosticMeasuredAt ??= _now().toUtc();
+        final runtime = snapshot['runtime'];
+        _diagnosticProtectionHeld ??= _protectionHeld(
+          runtime is Map ? runtime['presence'] : null,
+        );
+      }
       final support = await _collectCompleteSupport(
         report: snapshot == null ? 'failed' : 'ok',
       );
@@ -1042,11 +1268,10 @@ extension AppDiagnostics on AppController {
         },
       };
       diagnosticResults = snapshot == null ? null : completeSnapshot;
-      preparedDiagnosticReport = diagnostics.prepareManualReport(
-        snapshot: completeSnapshot,
-      );
-      diagnosticMessage =
-          'Diagnostic terminé. Consultez les résultats ci-dessous.';
+      _prepareDiagnosticReport(completeSnapshot);
+      diagnosticMessage = _localClockDiagnostic != null
+          ? AppController._wrongClockMessage
+          : 'Diagnostic terminé. Consultez les résultats ci-dessous.';
       diagnosticRunning = false;
       _notifyDiagnosticView();
       if (send &&
@@ -1097,7 +1322,7 @@ extension AppDiagnostics on AppController {
           _migration.reconnectProtocol = null;
           _cancelAutomaticReconnect();
           try {
-            await _disconnectActiveTunnel();
+            await _disconnectActiveTunnel(explicit: true);
             final states = await Future.wait([
               _safe<bool>(_wireguard.isConnected()),
               _safe<bool>(_openVpn.isConnected()),
@@ -1187,9 +1412,7 @@ extension AppDiagnostics on AppController {
         ).toJson(),
       ],
     };
-    preparedDiagnosticReport = diagnostics.prepareManualReport(
-      snapshot: diagnosticResults,
-    );
+    _prepareDiagnosticReport(diagnosticResults!);
     if (account != null && preparedDiagnosticReport != null) {
       _unsentCompleteDiagnosticId = preparedDiagnosticReport!.reportId;
       _unsentCompleteDiagnosticAccount = account;
@@ -1201,7 +1424,14 @@ extension AppDiagnostics on AppController {
   }
 
   void _observeDiagnosticEvent(String area, String event, String? code) {
+    // Sample between reports as well. This includes periods when the app
+    // sleeps and the monotonic clock may pause.
+    if (!_disposed && !PlatformFeatures.isMacOS) {
+      _observeDiagnosticClock(_now().toUtc());
+    }
     if (_disposed ||
+        _session.isSigningOut ||
+        _session.isExpiring ||
         !const {'openvpn', 'wireguard', 'amneziawg'}.contains(area)) {
       return;
     }

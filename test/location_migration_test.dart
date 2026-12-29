@@ -13,6 +13,8 @@ import 'package:fuzevpn_macos/core/openvpn_bridge.dart';
 import 'package:fuzevpn_macos/core/secure_store.dart';
 import 'package:fuzevpn_macos/core/wireguard_bridge.dart';
 
+import 'support/device_store.dart';
+
 const frankfurt1 = Location(
   id: 'frankfurt-01',
   city: 'Frankfurt',
@@ -1148,7 +1150,7 @@ class _CapacityRejectionWireGuard extends MigrationWireGuard {
       resetCalls++;
 }
 
-class MigrationStore extends SecureStore {
+class MigrationStore extends SecureStore with FakeDeviceStore {
   String? removedDeviceAccountValue;
   @override
   Future<String?> removedDeviceAccount() async => removedDeviceAccountValue;

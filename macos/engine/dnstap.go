@@ -51,12 +51,18 @@ type tapKey struct {
 	id       uint16
 }
 
+type queuedQuestion struct {
+	packet []byte
+	reply  chan []byte // unique to this exchange, even when a key is reused
+	ctx    context.Context
+}
+
 type dnsTap struct {
 	wake func() // a question was queued: interrupt a blocked device read
 
 	mu      sync.Mutex
 	closed  bool
-	queue   [][]byte
+	queue   []queuedQuestion
 	waiters map[tapKey]chan []byte
 
 	queued  atomic.Int32 // len(queue), read without the lock on every Read
@@ -86,6 +92,10 @@ func (tap *dnsTap) exchange(ctx context.Context, source, resolver netip.Addr, qu
 		tap.mu.Unlock()
 		return nil, errTapClosed
 	}
+	if err := ctx.Err(); err != nil {
+		tap.mu.Unlock()
+		return nil, err
+	}
 	if len(tap.waiters) >= tapMaxPending || len(tap.queue) >= tapMaxQueued {
 		tap.mu.Unlock()
 		return nil, errTapBusy
@@ -105,7 +115,7 @@ func (tap *dnsTap) exchange(ctx context.Context, source, resolver netip.Addr, qu
 	reply := make(chan []byte, 1)
 	tap.waiters[key] = reply
 	tap.pending.Store(int32(len(tap.waiters)))
-	tap.queue = append(tap.queue, packet)
+	tap.queue = append(tap.queue, queuedQuestion{packet: packet, reply: reply, ctx: ctx})
 	tap.queued.Store(int32(len(tap.queue)))
 	// Queued before the wake, and woken under the lock: once close()
 	// returns, no wake reaches the device that stop() closes next.
@@ -129,6 +139,9 @@ func (tap *dnsTap) forget(key tapKey, reply chan []byte) {
 		delete(tap.waiters, key)
 		tap.pending.Store(int32(len(tap.waiters)))
 	}
+	// A stalled reader must not leave the queue full of expired questions.
+	tap.queue = slices.DeleteFunc(tap.queue, func(q queuedQuestion) bool { return q.reply == reply })
+	tap.queued.Store(int32(len(tap.queue)))
 	tap.mu.Unlock()
 }
 
@@ -138,9 +151,14 @@ func (tap *dnsTap) next(buffers [][]byte, sizes []int, offset int) int {
 	defer tap.mu.Unlock()
 	count := 0
 	for count < len(buffers) && len(tap.queue) > 0 {
-		packet := tap.queue[0]
-		tap.queue[0] = nil
+		question := tap.queue[0]
+		tap.queue[0] = queuedQuestion{}
 		tap.queue = tap.queue[1:]
+		if question.ctx.Err() != nil {
+			// Cancellation raced the reader before forget acquired the lock.
+			continue
+		}
+		packet := question.packet
 		if len(buffers[count])-offset < len(packet) {
 			continue
 		}
@@ -214,10 +232,11 @@ func (fileInterrupter) readInterrupted(err error) bool {
 // is one, between the device and the utun.
 type tapTUN struct {
 	tun.Device
-	tap       *dnsTap
-	gate      splitGate
-	own       func(packet []byte) bool // whether the device itself sent a packet; nil: not asked
-	interrupt readInterrupter          // nil: questions wait for the next system packet
+	tap        *dnsTap
+	receivedIP atomic.Uint64
+	gate       splitGate
+	own        func(packet []byte) bool // whether the device itself sent a packet; nil: not asked
+	interrupt  readInterrupter          // nil: questions wait for the next system packet
 }
 
 // newTapTUN wraps adapter. A queued question wakes the adapter's blocked
@@ -296,10 +315,17 @@ func (t *tapTUN) Write(buffers [][]byte, offset int) (int, error) {
 	for index, buffer := range buffers {
 		packet := buffer[offset:]
 		length := len(packet)
-		if !hasIPHeader(packet) || t.tap.offer(packet) {
+		if !hasIPHeader(packet) {
 			length = 0
-		} else if t.gate != nil {
-			length = gateInbound(t.gate, packet, t.deliver)
+		} else {
+			// Count decrypted IP traffic before consuming a DNS reply.
+			// The peer's byte counter also counts handshakes and keepalives.
+			t.receivedIP.Add(1)
+			if t.tap.offer(packet) {
+				length = 0
+			} else if t.gate != nil {
+				length = gateInbound(t.gate, packet, t.deliver)
+			}
 		}
 		if (length == 0 || length != len(packet)) && !changed {
 			kept, changed = append(make([][]byte, 0, len(buffers)), buffers[:index]...), true

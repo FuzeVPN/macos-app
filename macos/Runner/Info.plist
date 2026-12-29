@@ -93,6 +93,8 @@
 	<string>$(FLUTTER_BUILD_NAME)</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>FuzeBuildRevision</key>
+	<string>$(FUZE_BUILD_REVISION)</string>
 	<key>FuzeTunnelBundleIdentifier</key>
 	<string>$(FUZE_TUNNEL_BUNDLE_ID)</string>
 	<key>LSApplicationCategoryType</key>

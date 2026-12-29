@@ -5,6 +5,8 @@ import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/secure_store.dart';
 import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 
+import 'support/device_store.dart';
+
 void main() {
   test('résout les langues avec français comme repli', () {
     expect(AppStrings.resolveLocale(const Locale('fr')), const Locale('fr'));
@@ -176,7 +178,7 @@ void main() {
   });
 }
 
-class _LanguageStore extends SecureStore {
+class _LanguageStore extends SecureStore with FakeDeviceStore {
   String? removedDeviceAccountValue;
   @override
   Future<String?> removedDeviceAccount() async => removedDeviceAccountValue;

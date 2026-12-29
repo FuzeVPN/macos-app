@@ -104,7 +104,10 @@ class _Store extends fixtures.ProbeStore {
   Future<String?> menuBarIcon() async => null;
 }
 
+enum _Scope { full, excluded, ipv4Only, unknown }
+
 class _WireGuard extends fixtures.ProbeWireGuard {
+  _Scope scope = _Scope.full;
   bool outage = false;
   bool cacheAvailable = true;
   final identities = <String>[];
@@ -135,7 +138,24 @@ class _WireGuard extends fixtures.ProbeWireGuard {
   Future<NetworkProtectionStatus> networkProtectionStatus() async =>
       NetworkProtectionStatus(
         active: connected || protectionActive,
-        killSwitch: appliedKillSwitch,
+        killSwitch: appliedKillSwitch && scope != _Scope.ipv4Only,
+        killSwitchVerified:
+            (connected || protectionActive) &&
+            appliedKillSwitch &&
+            scope != _Scope.ipv4Only &&
+            scope != _Scope.unknown,
+        sessionGeneration: 'session-${scope.name}',
+        appliedSplitMode: switch (scope) {
+          _Scope.unknown => null,
+          _Scope.excluded => 'exclude',
+          _ => 'off',
+        },
+        appliedIpv4Only: scope == _Scope.unknown
+            ? null
+            : scope == _Scope.ipv4Only,
+        hasRouteExceptions: scope == _Scope.unknown
+            ? null
+            : scope == _Scope.excluded,
         phase: connected
             ? 'tunnel'
             : protectionActive
@@ -160,12 +180,13 @@ class _NoUpdates extends WindowsUpdateController {
 
 class _TrayWindow extends WindowBridge {
   final notifications = <String>[];
+  int clears = 0;
   @override
   Future<void> show() async {}
   @override
   Future<void> setTrayAvailable(bool available) async {}
   @override
-  Future<void> clearNotification() async {}
+  Future<void> clearNotification() async => clears++;
   @override
   Future<void> showNotification({
     required String title,
@@ -181,6 +202,7 @@ typedef _Harness = ({
 });
 
 Future<_Harness> _start({
+  _Scope scope = _Scope.full,
   bool connected = false,
   bool blocked = false,
   bool rejected = false,
@@ -193,6 +215,7 @@ Future<_Harness> _start({
   final store = _Store()..killSwitchSetting = killSwitch;
   if (signedOut) store.saved = null;
   final wireGuard = _WireGuard()
+    ..scope = scope
     ..connected = connected
     ..protectionActive = connected || blocked
     ..outage = outage
@@ -315,8 +338,10 @@ void _tests() {
         'leaves no failure over its tunnel (kill switch: $killSwitch)', (
       tester,
     ) async {
-      // Under its kill switch, Windows only resumes the tunnel it had.
-      if (killSwitch && !PlatformFeatures.apiUnderKillSwitch) return;
+      if (killSwitch && PlatformFeatures.isWindows) {
+        markTestSkipped('Windows only resumes its previous tunnel here.');
+        return;
+      }
       final h = await _start(
         connected: true,
         cacheAvailable: false,
@@ -397,6 +422,39 @@ void _tests() {
 void _macOSTests() {
   group('macOS sign-in under the VPN', () {
     setUp(() => withHostPlatform(HostPlatform.macos));
+
+    for (final drop in [false, true]) {
+      testWidgets('sign-in retires only an outstanding expiry notification '
+          '(intervening drop: $drop)', (tester) async {
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        const channel = MethodChannel('tray_manager');
+        messenger.setMockMethodCallHandler(channel, (_) async => null);
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final h = await _start(connected: true, outage: true);
+        h.app.language = AppLanguage.french;
+        final window = _TrayWindow();
+        final tray = TrayController(h.app, window: window);
+        await tray.initialize();
+        h.api.rejected = true;
+        await h.app.refreshDevices();
+        await tester.pump();
+        expect(window.notifications, [_sessionNotice]);
+        if (drop) {
+          await _dropTunnel(tester, h);
+          expect(window.notifications.last, isNot(_sessionNotice));
+        }
+        expect(window.clears, 0);
+        expect(await _signIn(h), isTrue);
+        await tester.pump();
+        expect(h.app.accountSessionExpired, isFalse);
+        expect(h.app.vpnStatus, drop ? VpnStatus.blocked : VpnStatus.connected);
+        expect(window.clears, drop ? 0 : 1);
+        expect(h.wireGuard.disconnectCalls, 0);
+        tray.dispose();
+        h.app.dispose();
+      });
+    }
 
     testWidgets('a session refused at launch under the kill switch is told, '
         'and the same account comes back without opening it', (tester) async {
@@ -631,12 +689,14 @@ void _macOSTests() {
       WidgetTester tester,
       HostPlatform host, {
       bool connected = false,
+      _Scope scope = _Scope.full,
     }) async {
       withHostPlatform(host);
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
       final h = await _start(
+        scope: scope,
         connected: connected,
         blocked: !connected,
         signedOut: true,
@@ -648,7 +708,11 @@ void _macOSTests() {
       await tester.pump(_second);
       expect(
         h.app.vpnStatus,
-        connected ? VpnStatus.connected : VpnStatus.blocked,
+        connected
+            ? VpnStatus.connected
+            : scope == _Scope.full
+            ? VpnStatus.blocked
+            : VpnStatus.error,
       );
       expect(find.text('Session expirée'), findsOneWidget);
       return h;
@@ -693,6 +757,157 @@ void _macOSTests() {
       await tester.tap(find.widgetWithText(FilledButton, 'Se connecter'));
       await _elapse(tester, 3);
     }
+
+    const disconnectFirst =
+        'Déconnectez le VPN avant de vous connecter à votre compte.';
+    const protectionRemains =
+        'La protection du VPN reste en place pendant ce temps.';
+    for (final scope in [_Scope.excluded, _Scope.ipv4Only, _Scope.unknown]) {
+      testWidgets(
+        'macOS requires Disconnect before sign-in in $scope standby',
+        (tester) async {
+          final h = await pump(tester, HostPlatform.macos, scope: scope);
+          try {
+            expect(h.app.accountSessionExpired, isTrue);
+            expect(h.app.confirmedBlockingProtection, isFalse);
+            expect(h.app.signInKeepsVpn, isFalse);
+            expect(h.app.signInRequiresDisconnect, isTrue);
+            expect(find.text(protectionRemains), findsNothing);
+            expect(find.text(disconnectFirst), findsOneWidget);
+            expect(find.text('Se connecter'), findsNothing);
+            expect(find.text('Déconnecter').hitTestable(), findsWidgets);
+            h.app.selectSection(AppSection.devices);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 500));
+            await tester.pump();
+            expect(
+              find.text('Connectez-vous pour gérer vos appareils'),
+              findsOneWidget,
+            );
+            expect(find.text(disconnectFirst), findsOneWidget);
+            expect(find.text('Se connecter'), findsNothing);
+            expect(await _signIn(h), isFalse);
+            expect(await h.app.signInWithBrowser(), isFalse);
+            expect(h.api.logins, 0);
+            expect(h.wireGuard.identities, isEmpty);
+            expect(h.wireGuard.disconnectCalls, 0);
+          } finally {
+            await close(tester, h);
+          }
+        },
+      );
+
+      testWidgets('macOS rechecks a change to $scope while typing', (
+        tester,
+      ) async {
+        final h = await pump(tester, HostPlatform.macos);
+        try {
+          await openSignIn(tester);
+          await tester.enterText(
+            find.byType(TextField).first,
+            'audit@example.invalid',
+          );
+          await tester.enterText(find.byType(TextField).last, 'synthetic');
+          final button = find.widgetWithText(FilledButton, 'Se connecter');
+          final previousSubmit = tester.widget<FilledButton>(button).onPressed!;
+          final previousDone = tester
+              .widget<TextField>(find.byType(TextField).last)
+              .onSubmitted!;
+          h.wireGuard.scope = scope;
+          await h.app.checkTunnelHealthNow();
+          await tester.pump();
+          expect(h.app.signInRequiresDisconnect, isTrue);
+          expect(
+            find.byKey(const ValueKey('sign-in-browser-blocked')),
+            findsNothing,
+          );
+          expect(find.text(protectionRemains), findsNothing);
+          expect(
+            find.byKey(const ValueKey('sign-in-disconnect-first')),
+            findsOneWidget,
+          );
+          expect(tester.widget<FilledButton>(button).onPressed, isNull);
+          expect(
+            tester
+                .widget<OutlinedButton>(
+                  find.byKey(const ValueKey('sign-in-browser')),
+                )
+                .onPressed,
+            isNull,
+          );
+          expect(
+            tester.widget<TextField>(find.byType(TextField).last).onSubmitted,
+            isNull,
+          );
+          previousSubmit();
+          previousDone('synthetic');
+          await tester.pump();
+          expect(h.api.logins, 0);
+          expect(h.wireGuard.identities, isEmpty);
+          await tester.tap(find.widgetWithText(TextButton, 'Annuler'));
+          await _elapse(tester, 3);
+          expect(
+            find.byKey(const ValueKey('sign-in-disconnect-first')),
+            findsNothing,
+          );
+          expect(find.text(disconnectFirst), findsOneWidget);
+          expect(find.text('Déconnecter').hitTestable(), findsWidgets);
+        } finally {
+          await close(tester, h);
+        }
+      });
+    }
+
+    testWidgets(
+      'macOS refreshes email and browser actions over a live tunnel',
+      (tester) async {
+        final h = await pump(
+          tester,
+          HostPlatform.macos,
+          connected: true,
+          scope: _Scope.excluded,
+        );
+        try {
+          expect(h.app.signInKeepsVpn, isTrue);
+          expect(find.text(protectionRemains), findsNothing);
+          await openSignIn(tester);
+          final browser = find.byKey(const ValueKey('sign-in-browser'));
+          final email = find.widgetWithText(FilledButton, 'Se connecter');
+          expect(tester.widget<OutlinedButton>(browser).onPressed, isNotNull);
+          expect(tester.widget<FilledButton>(email).onPressed, isNotNull);
+          h.wireGuard.scope = _Scope.unknown;
+          await h.app.checkTunnelHealthNow();
+          await tester.pump();
+          expect(h.app.vpnStatus, VpnStatus.connected);
+          expect(h.app.signInKeepsVpn, isFalse);
+          expect(tester.widget<OutlinedButton>(browser).onPressed, isNull);
+          expect(tester.widget<FilledButton>(email).onPressed, isNull);
+          expect(
+            find.byKey(const ValueKey('sign-in-browser-blocked')),
+            findsNothing,
+          );
+          expect(
+            find.byKey(const ValueKey('sign-in-disconnect-first')),
+            findsOneWidget,
+          );
+          h.wireGuard.scope = _Scope.full;
+          await h.app.checkTunnelHealthNow();
+          await tester.pump();
+          expect(tester.widget<OutlinedButton>(browser).onPressed, isNotNull);
+          expect(tester.widget<FilledButton>(email).onPressed, isNotNull);
+          expect(
+            find.byKey(const ValueKey('sign-in-disconnect-first')),
+            findsNothing,
+          );
+          await submit(tester);
+          expect(h.api.logins, 1);
+          expect(h.app.vpnStatus, VpnStatus.connected);
+          expect(h.wireGuard.disconnectCalls, 0);
+        } finally {
+          await close(tester, h);
+        }
+      },
+    );
 
     testWidgets('macOS signs in under the block, then connects', (
       tester,

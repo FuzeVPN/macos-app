@@ -4,21 +4,39 @@ part of '../app_controller.dart';
 extension AmneziaWgFlow on AppController {
   Future<bool> _checkAmneziaWgDeviceLocation(
     String token,
-    int? operationId,
-  ) async {
+    int? operationId, {
+    bool recoverWireGuard = false,
+  }) async {
     if (currentDeviceId == null) {
-      final userId = profile?.userId;
-      if (userId == null ||
-          _deviceRegistry.unansweredEnrollmentFor != userId ||
-          !_requestedLocation!.supportedProtocols.contains(
-            VpnProtocol.wireGuard,
-          )) {
-        return true;
-      }
+      if (!recoverWireGuard) return true;
       // The account may already hold a device under this PC's WireGuard key,
       // which the service cannot match to the AmneziaWG one. Sent again, that
       // enrollment restores the device, and AmneziaWG is attached to it.
-      if (await _moveDeviceToRequestedLocation(token, operationId)) return true;
+      if (_requestedLocation!.supportedProtocols.contains(
+        VpnProtocol.wireGuard,
+      )) {
+        if (await _moveDeviceToRequestedLocation(token, operationId)) {
+          return true;
+        }
+      } else {
+        // An AmneziaWG-only server cannot accept a WireGuard replay. An
+        // authoritative list with no WireGuard profile rules out that POST.
+        final userId = profile?.userId;
+        bool current() =>
+            profile?.userId == userId &&
+            _acceptConnectionOperation(operationId);
+        if (_connectionRequestedByUser &&
+            userId != null &&
+            await _readEnrollmentDevices(current) &&
+            devices.every((device) => device.hasWireGuardProfile == false)) {
+          try {
+            await _store.clearDeviceEnrollment(userId);
+            return current();
+          } catch (_) {
+            // Without a durable resolution, do not switch key families.
+          }
+        }
+      }
       if (!_acceptConnectionOperation(operationId)) return false;
       if (vpnStatus == VpnStatus.preparing) {
         _transitionConnection(operationId, VpnStatus.error);
@@ -98,16 +116,21 @@ extension AmneziaWgFlow on AppController {
       return current();
     } on ApiException catch (error) {
       if (!current()) return false;
-      if (currentDeviceId == null &&
+      if (_connectionRequestedByUser &&
+          currentDeviceId == null &&
           _refusedByService(error) &&
           const {
             'device_identity_revoked',
             'device_limit',
           }.contains(error.errorCode)) {
-        // The account holds no device under this PC's WireGuard key: the
-        // AmneziaWG enrollment that follows creates one, or is refused too.
-        _deviceRegistry.unansweredEnrollmentFor = null;
-        return true;
+        // Only a manual connection may replace a withdrawn identity by
+        // enrolling this computer with the other family's key.
+        try {
+          await _store.clearDeviceEnrollment(userId);
+          return current();
+        } catch (_) {
+          return false;
+        }
       }
       if (allowOpenVpnProfileRelease &&
           currentDeviceId != null &&
@@ -151,6 +174,55 @@ extension AmneziaWgFlow on AppController {
     } catch (_) {
       return false;
     }
+  }
+
+  /// Only a fresh list read after the last enrollment can establish that
+  /// no device was reserved. The bounded read invalidates snapshots on
+  /// timeout, including a cached empty list.
+  Future<bool> _readEnrollmentDevices(bool Function() current) async {
+    final moving = _deviceRegistry.moving;
+    await Future.any([moving, _commandInterrupted]);
+    if (!current() || currentDeviceId != null) return false;
+    final mutation = _deviceRegistry.mutationEpoch;
+    final refresh = _deviceRegistry.refreshEpoch + 1;
+    await _readDeviceServer();
+    return current() &&
+        currentDeviceId == null &&
+        devicesReachable &&
+        mutation == _deviceRegistry.mutationEpoch &&
+        refresh == _deviceRegistry.refreshEpoch &&
+        identical(moving, _deviceRegistry.moving);
+  }
+
+  /// A server may leave the public catalogue before a lost enrollment
+  /// can be retried. A device still on it names it in the account list.
+  Future<bool> _resumeAmneziaEnrollment(
+    String token, {
+    required String accountId,
+    required String locationId,
+    required bool Function() current,
+  }) async {
+    var source = locations.where((node) => node.id == locationId).firstOrNull;
+    if (source == null) {
+      if (!await _readEnrollmentDevices(current)) return false;
+      if (devices.every(
+        (device) =>
+            !device.hasAmneziaWgProfile &&
+            device.location != null &&
+            device.location!.id != locationId,
+      )) {
+        if (!_connectionRequestedByUser) return false;
+        await _store.clearDeviceEnrollment(accountId);
+        return current();
+      }
+      source = devices
+          .map((device) => device.location)
+          .nonNulls
+          .where((node) => node.id == locationId)
+          .firstOrNull;
+    }
+    return source != null &&
+        await _recoverAmneziaWgDevice(token, sentTo: source, current: current);
   }
 
   /// The account holds a device under this PC's AmneziaWG key that the
@@ -198,8 +270,11 @@ extension AmneziaWgFlow on AppController {
         _amneziaWgProfile = (deviceId: deviceId, present: true);
         return current();
       } on ApiException catch (error) {
-        if (!current() ||
-            error.observedHttpStatus != HttpStatus.conflict ||
+        if (!current()) return false;
+        // A replay has the same authority as the first enrollment. Only a
+        // location lock warrants looking for the device on another server.
+        if (_isEnrollmentAccountRefusal(error)) rethrow;
+        if (error.observedHttpStatus != HttpStatus.conflict ||
             error.errorCode != 'device_location_locked') {
           return false;
         }
@@ -321,6 +396,7 @@ extension AmneziaWgFlow on AppController {
     required String? deviceId,
     required Location location,
     required bool Function() current,
+    bool Function()? destinationAllowed,
   }) async {
     if (!current()) return null;
     final sessionEpoch = _session.epoch;
@@ -338,34 +414,40 @@ extension AmneziaWgFlow on AppController {
     while (true) {
       try {
         if (deviceId == null) {
-          _deviceRegistry.unansweredAmneziaWg = (
-            accountId: userId,
-            location: location,
+          final started = _deviceRegistry.mutationEpoch;
+          final created = await _requestEnrollment(
+            protocol: VpnProtocol.amneziaWg,
+            locationId: location.id,
+            current: current,
+            destinationAllowed: destinationAllowed,
+            send: () => _api.createAmneziaWgDevice(
+              token: token,
+              name: name!,
+              publicKey: publicKey,
+              locationId: location.id,
+              dualStack: dualStack,
+            ),
+          );
+          if (created == null ||
+              !await _acceptEnrolledDevice(userId, created.deviceId, started)) {
+            return null;
+          }
+          enrolled = created;
+        } else {
+          if (destinationAllowed?.call() == false) return null;
+          enrolled = await _api.attachAmneziaWgProfile(
+            token: token,
+            deviceId: deviceId,
+            publicKey: publicKey,
+            locationId: location.id,
+            dualStack: dualStack,
           );
         }
-        enrolled = deviceId == null
-            ? await _api.createAmneziaWgDevice(
-                token: token,
-                name: name!,
-                publicKey: publicKey,
-                locationId: location.id,
-                dualStack: dualStack,
-              )
-            : await _api.attachAmneziaWgProfile(
-                token: token,
-                deviceId: deviceId,
-                publicKey: publicKey,
-                locationId: location.id,
-                dualStack: dualStack,
-              );
         if (deviceId == null && _isCurrentSession(sessionEpoch, userId)) {
           _forgetStoredLocationMigration();
         }
         break;
       } on ApiException catch (error) {
-        if (deviceId == null && _refusedByService(error)) {
-          _deviceRegistry.unansweredAmneziaWg = null;
-        }
         if (!current()) return null;
         final status = error.observedHttpStatus;
         if (dualStack &&
@@ -481,7 +563,7 @@ extension AmneziaWgFlow on AppController {
         retryAfter > 0) {
       _amneziaWgRetry = (
         userId: userId,
-        until: _now().add(Duration(seconds: retryAfter)),
+        until: _retryElapsed() + Duration(seconds: retryAfter),
       );
     }
   }
@@ -495,12 +577,13 @@ extension AmneziaWgFlow on AppController {
     required String deviceId,
     required Location location,
     required bool Function() current,
+    void Function()? onAttached,
     bool identityWasReset = false,
   }) async {
     final retry = _amneziaWgRetry;
     if (retry != null &&
         retry.userId == userId &&
-        _now().isBefore(retry.until)) {
+        _retryElapsed() < retry.until) {
       return null;
     }
     bool bound() =>
@@ -522,6 +605,8 @@ extension AmneziaWgFlow on AppController {
         throw const FormatException('Invalid AmneziaWG profile.');
       }
       _amneziaWgProfile = (deviceId: deviceId, present: true);
+      // A server change can release this profile even while it activates.
+      onAttached?.call();
       final configuration = await _awaitAmneziaActivation(
         enrolled,
         token: token,
@@ -556,6 +641,7 @@ extension AmneziaWgFlow on AppController {
           deviceId: deviceId,
           location: location,
           current: current,
+          onAttached: onAttached,
           identityWasReset: true,
         );
       }
@@ -590,6 +676,8 @@ extension AmneziaWgFlow on AppController {
         deviceId: deviceId,
         location: location,
         current: current,
+        destinationAllowed: () =>
+            _allowsEnrollmentAt(location, VpnProtocol.amneziaWg, operationId),
       );
       if (!current() || result == null) return;
       final enrolled = result.profile;
@@ -654,11 +742,12 @@ extension AmneziaWgFlow on AppController {
         );
         if (!current()) return;
         if (connected == true) {
-          if (_markNativeConnected(
+          final running = await _acceptNativeTunnel(
             VpnProtocol.amneziaWg,
-            operationId: operationId,
-            cached: true,
-          )) {
+            operationId,
+            observedHealthy: true,
+          );
+          if (current() && running == VpnProtocol.amneziaWg) {
             _scheduleProfilePreparation();
           }
           return;
@@ -685,10 +774,11 @@ extension AmneziaWgFlow on AppController {
         rethrow;
       }
       if (!current()) return;
-      if (_markNativeConnected(
+      final running = await _acceptNativeTunnel(
         VpnProtocol.amneziaWg,
-        operationId: operationId,
-      )) {
+        operationId,
+      );
+      if (current() && running == VpnProtocol.amneziaWg) {
         _scheduleProfilePreparation();
       }
     } on ApiException catch (error) {
@@ -698,7 +788,7 @@ extension AmneziaWgFlow on AppController {
       if (capacityIssue != null) {
         _transitionConnection(operationId, VpnStatus.error);
         deviceEnrollmentIssue = capacityIssue;
-        _refreshAfterCapacityRejection(capacityIssue, location);
+        await _refreshAfterCapacityRejection(capacityIssue, location);
         return;
       }
       switch (error.errorCode) {
@@ -800,6 +890,7 @@ extension AmneziaWgFlow on AppController {
     if (await _withdrawAmneziaWgProfile(
           token,
           alone: deviceIsNew,
+          afterFailedStart: true,
           current: current,
         ) &&
         deviceIsNew &&
@@ -818,6 +909,7 @@ extension AmneziaWgFlow on AppController {
     String token, {
     required bool alone,
     required bool Function() current,
+    bool afterFailedStart = false,
   }) async {
     final deviceId = currentDeviceId;
     final userId = profile?.userId;
@@ -836,6 +928,13 @@ extension AmneziaWgFlow on AppController {
           _recordAmneziaWgApiFailure('profile_revocation_failed', error);
           // Withdrawn already, by a request whose answer was lost.
           if (error.observedHttpStatus == HttpStatus.notFound) break;
+          // A move needs this withdrawal. A best-effort cleanup after a
+          // failed native start, on the other hand, keeps its original error.
+          if (!afterFailedStart &&
+              current() &&
+              _isEnrollmentAccountRefusal(error)) {
+            rethrow;
+          }
           if (current() && error.isUnauthorized && !_hasLocalApiCause(error)) {
             await _expireLocalSession();
           }

@@ -93,18 +93,27 @@ GNU_NOTICE = re.compile(r"(?is)" + GNU_NAME + r"[\s,]*(?:\([^)]{0,20}\)[\s,]*)?"
 # "Licensed under the GNU ..." in a licence file. The MPL-2.0 text names the
 # GNU licences as "Secondary Licenses" without this wording.
 GNU_UNDER = re.compile(r"(?is)\bunder\s+(?:the\s+terms\s+of\s+)?(?:the\s+)?" + GNU_NAME)
-# Any mention, in comments and embedded files, and in licence files that
-# name a GNU licence in no other way.
+# Any mention, including a second licence in a file with an SPDX identifier.
 GNU_ANY = re.compile(r"(?is)" + GNU_NAME)
 # Other names: "GNU Public License", "Lesser General Public License" without
 # "GNU", "Affero GPL".
 GNU_LOOSE = re.compile(r"(?is)(?<![A-Za-z])(?:GNU\s+(?:(LESSER|LIBRARY|AFFERO)\s+)?PUBLIC\s+LICEN[CS]E"
-                       r"|(LESSER|LIBRARY|AFFERO)\s+(?:GENERAL\s+PUBLIC\s+LICEN[CS]E|GPL)(?![A-Za-z]))")
+                       r"|(LESSER|LIBRARY|AFFERO)\s+GENERAL\s+PUBLIC\s+LICEN[CS]E(?![A-Za-z]))")
 # The MPL-2.0 text names the GNU licences as its "Secondary Licenses" (1.12).
-MPL_SECONDARY = re.compile(r'(?is)"Secondary\s+License"\s+means.*?(?=\n\s*1\.13\b|\Z)')
+MPL_SECONDARY = re.compile(r'(?is)"Secondary\s+License"\s+means.*?(?=\n\s*1\.13\b|\.(?=\s|\Z)|\Z)')
+# GPLv3 section 13 discusses combinations with the AGPL. The closing
+# instructions suggest the LGPL for libraries. Neither grants a new licence.
+GPL_REFERENCES = re.compile(
+    r"(?i)13\.\s+Use\s+with\s+the\s+GNU\s+Affero\s+General\s+Public\s+License\."
+    r"|licensed\s+under\s+version\s+3\s+of\s+the\s+GNU\s+Affero\s+General\s+Public\s+License"
+    r"\s+into\s+a\s+single\s+combined\s+work"
+    r"|special\s+requirements\s+of\s+the\s+GNU\s+Affero\s+General\s+Public\s+License,\s+section\s+13"
+    r"|use\s+the\s+GNU\s+Lesser\s+General\s+Public\s+License\s+instead\s+of\s+this\s+License"
+    r"|www\.gnu\.org/licenses/why-not-lgpl\.html")
 NEAR_VERSION = re.compile(r"(?i)(?:v|version)\s*(\d+(?:\.\d+)?)")
 # SPDX identifiers and short names: GPL-2.0-only, LGPLv3, AGPL-3.0, GNU GPL.
-GNU_SHORT = re.compile(r"(?<![A-Za-z0-9])(A|L)?GPL(?:[ \t]*-?[ \t]*v?(?:ersion[ \t]*)?(\d+(?:\.\d+)?))?(?![A-Za-z])")
+GNU_SHORT = re.compile(r"(?ai)(?<![A-Z0-9])(A|L|(?:LESSER|LIBRARY|AFFERO)\s+)?GPL"
+                       r"(?:[ \t]*-?[ \t]*v?(?:ersion[ \t]*)?(\d+(?:\.\d+)?))?(?![A-Z])")
 KINDS = {None: "gpl", "A": "agpl", "L": "lgpl", "LESSER": "lgpl", "LIBRARY": "lgpl", "AFFERO": "agpl"}
 
 SIGN = r"(?:\(c\)|©)"
@@ -532,11 +541,15 @@ def gnu_terms(text, licence_text):
         return re.sub(r"\.0$", "", value) if value else None
 
     def near(source, match, length):
-        found = NEAR_VERSION.search(source[match.end():match.end() + length])
+        tail = source[match.end():match.end() + length]
+        found = NEAR_VERSION.search(tail)
+        # A nearby version may belong to a second licence in the same file.
+        if found and any(pattern.search(tail[:found.start()]) for pattern in (GNU_ANY, GNU_LOOSE, GNU_SHORT)):
+            return None
         return version(found.group(1)) if found else None
 
     def kind(name):
-        return KINDS[(name or "").upper() or None]
+        return KINDS[(name or "").strip().upper() or None]
 
     def mentions(source):
         found = {(kind(match.group(1)), near(source, match, 80)) for match in GNU_ANY.finditer(source)}
@@ -544,25 +557,25 @@ def gnu_terms(text, licence_text):
                         for match in GNU_LOOSE.finditer(source)}
 
     if licence_text:
+        # Exclude secondary references before every pass (including short
+        # names), while retaining adjacent declarations in the same file.
+        text = MPL_SECONDARY.sub(" ", text)
         for match in GNU_HEADING.finditer(text):
             found = match.group(2)
             if not found:
                 after = NEXT_VERSION.match(text, match.end())
                 found = after.group(1) if after else None
             terms.add((kind(match.group(1)), version(found)))
+        if ("gpl", "3") in terms:
+            text = GPL_REFERENCES.sub(" ", text)
         for match in GNU_UNDER.finditer(text):
             terms.add((kind(match.group(1)), near(text, match, 80)))
     for match in GNU_NOTICE.finditer(text):
-        terms.add((kind(match.group(1)), near(text, match, 200) if not re.search(r"(?i)version\s*\d", match.group(0))
-                   else version(NEAR_VERSION.search(match.group(0)).group(1))))
+        found = NEAR_VERSION.search(match.group(0))
+        terms.add((kind(match.group(1)), version(found.group(1)) if found else near(text, match, 200)))
     for match in GNU_SHORT.finditer(text):
-        terms.add((KINDS[match.group(1)], version(match.group(2))))
-    if not licence_text:
-        terms |= mentions(text)
-    elif not terms:
-        # A licence file that names a GNU licence in other words.
-        terms = mentions(MPL_SECONDARY.sub(" ", text))
-    return terms
+        terms.add((kind(match.group(1)), version(match.group(2))))
+    return terms | mentions(text)
 
 
 PACKAGE_COMMENT = re.compile(r"//\s*Package\s+\w")

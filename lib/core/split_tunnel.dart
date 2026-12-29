@@ -242,12 +242,19 @@ class SplitTunnelDomain {
     void Function(String)? error,
   }) {
     var text = input.trim();
-    final scheme = text.indexOf('://');
-    if (scheme >= 0) text = text.substring(scheme + 3);
+    // A redirect URL in the path, query or fragment is never the authority.
+    final scheme = RegExp(r'^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?//').firstMatch(text);
+    if (scheme != null) text = text.substring(scheme.end);
     final end = text.indexOf(RegExp(r'[/?#]'));
     if (end >= 0) text = text.substring(0, end);
     final port = RegExp(r':\d{1,5}$').firstMatch(text);
-    if (port != null) text = text.substring(0, port.start);
+    if (port != null) {
+      if (int.parse(text.substring(port.start + 1)) > 65535) {
+        error?.call(invalidError);
+        return null;
+      }
+      text = text.substring(0, port.start);
+    }
     // Ideographic and fullwidth full stops separate labels too (IDNA).
     text = text.replaceAll(RegExp('[。．｡]'), '.');
     if (text.startsWith('*.')) text = text.substring(2);
@@ -431,9 +438,9 @@ class SplitTunnelSettings {
     final text = input.trim();
     final address =
         RegExp(r'^[0-9./]+$').hasMatch(text) ||
-        (text.contains(':') &&
-            !text.contains('://') &&
-            RegExp(r'^[0-9A-Fa-f:./%]+$').hasMatch(text));
+        // An IPv6 literal has at least two colons before its optional mask.
+        // A hexadecimal-looking domain with a port (cafe.de:443) has one.
+        RegExp(r'^[0-9A-Fa-f.]*:[0-9A-Fa-f.]*:').hasMatch(text);
     if (address) {
       return withAddedRange(
         text,
@@ -531,8 +538,9 @@ class SplitTunnelSettings {
     });
   }
 
-  /// Null for an unreadable record. Invalid entries are dropped rather than
-  /// trusted: the native boundary would reject the whole request otherwise.
+  /// Losing an exclusion sends more traffic through the tunnel. Losing an
+  /// inclusion sends traffic outside it. Reject the record in the latter
+  /// case, including dormant lists that could be enabled later.
   static SplitTunnelSettings? tryParse(String value) {
     final Object? decoded;
     try {
@@ -542,7 +550,8 @@ class SplitTunnelSettings {
     }
     if (decoded is! Map) return null;
     final version = decoded['v'];
-    if (version != 1 && version != 2) return null;
+    if (version is! int || (version != 1 && version != 2)) return null;
+    if (version == 1 && decoded.containsKey('includeDomains')) return null;
     final enabled = decoded['enabled'];
     final lan = decoded['lan'];
     final mode = switch (decoded['mode']) {
@@ -551,46 +560,49 @@ class SplitTunnelSettings {
       _ => null,
     };
     if (enabled is! bool || lan is! bool || mode == null) return null;
-    List<SplitTunnelRange>? ranges(Object? items) {
+    List<SplitTunnelRange>? ranges(Object? items, {required bool strict}) {
       if (items is! List) return null;
       final result = <SplitTunnelRange>[];
       for (final item in items) {
-        if (item is! String) continue;
-        final range = SplitTunnelRange.tryParse(item);
-        if (range != null &&
-            !result.contains(range) &&
-            result.length < SplitTunnelRange.maximumCount) {
-          result.add(range);
+        final range = item is String ? SplitTunnelRange.tryParse(item) : null;
+        if (range != null && result.contains(range)) continue;
+        if (range == null || result.length >= SplitTunnelRange.maximumCount) {
+          if (strict) return null;
+          continue;
         }
+        result.add(range);
       }
       return List.unmodifiable(result);
     }
 
-    List<SplitTunnelDomain>? domains(Object? items) {
+    List<SplitTunnelDomain>? domains(Object? items, {required bool strict}) {
       if (items is! List) return null;
       final result = <SplitTunnelDomain>[];
       for (final item in items) {
-        if (item is! String) continue;
-        final domain = SplitTunnelDomain._stored(item);
-        if (domain != null &&
-            !result.any((known) => known.covers(domain)) &&
-            result.length < SplitTunnelDomain.maximumCount) {
-          result
-            ..removeWhere(domain.covers)
-            ..add(domain);
+        final domain = item is String ? SplitTunnelDomain._stored(item) : null;
+        if (domain == null) {
+          if (strict) return null;
+          continue;
         }
+        if (result.any((known) => known.covers(domain))) continue;
+        result.removeWhere(domain.covers);
+        if (result.length >= SplitTunnelDomain.maximumCount) {
+          if (strict) return null;
+          continue;
+        }
+        result.add(domain);
       }
       return List.unmodifiable(result);
     }
 
-    final excluded = ranges(decoded['exclude']);
-    final included = ranges(decoded['include']);
+    final excluded = ranges(decoded['exclude'], strict: false);
+    final included = ranges(decoded['include'], strict: true);
     if (excluded == null || included == null) return null;
     final excludedNames = version == 2
-        ? domains(decoded['excludeDomains'])
+        ? domains(decoded['excludeDomains'], strict: false)
         : const <SplitTunnelDomain>[];
     final includedNames = version == 2
-        ? domains(decoded['includeDomains'])
+        ? domains(decoded['includeDomains'], strict: true)
         : const <SplitTunnelDomain>[];
     if (excludedNames == null || includedNames == null) return null;
     return SplitTunnelSettings(

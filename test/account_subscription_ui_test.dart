@@ -136,6 +136,27 @@ void main() {
     await _closeApp(tester, missingCharge);
   });
 
+  testWidgets('only equal billing instants share a row across time zones', (
+    tester,
+  ) async {
+    for (final (expiry, same) in [
+      ('2027-10-01T18:00:00+02:00', true),
+      ('2027-10-01T18:01:00+02:00', false),
+      (null, false),
+    ]) {
+      final app = _SubscriptionUiController()
+        ..response = _subscription(
+          expiresAt: expiry,
+          nextChargeAt: '2027-10-01T11:00:00-05:00',
+        );
+      await _openAccount(tester, app);
+      expect(find.text('Prochaine échéance'), findsOneWidget);
+      expect(find.text('Expiration'), same ? findsNothing : findsOneWidget);
+      if (expiry == null) expect(find.text('Indisponible'), findsOneWidget);
+      await _closeApp(tester, app);
+    }
+  });
+
   testWidgets('an unknown API status never advertises confirmed access', (
     tester,
   ) async {

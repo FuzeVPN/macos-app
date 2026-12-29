@@ -37,6 +37,7 @@ class ApiException implements Exception, DiagnosticFailureDetails {
     required this.statusCode,
     required this.errorCode,
     this.retryAfterSeconds,
+    this.hasRetryAfterHeader = false,
     this.serverRequestId,
     this.observedHttpStatus,
     this.localErrorCode,
@@ -46,6 +47,7 @@ class ApiException implements Exception, DiagnosticFailureDetails {
   final int statusCode;
   final String errorCode;
   final int? retryAfterSeconds;
+  final bool hasRetryAfterHeader;
 
   /// Bounded support reference returned by an AmneziaWG server failure.
   final String? serverRequestId;
@@ -127,11 +129,17 @@ class ApiException implements Exception, DiagnosticFailureDetails {
     required int statusCode,
     required String body,
     String? retryAfterHeader,
+    int maxRetryAfterSeconds = 86400,
     bool keepServerRequestId = false,
     DateTime? now,
   }) {
     var errorCode = 'api_error';
-    int? retryAfterSeconds = _retryAfter(retryAfterHeader, now: now);
+    int? retryAfterSeconds = _retryAfter(
+      retryAfterHeader,
+      now: now,
+      maximum: maxRetryAfterSeconds,
+    );
+    final hasRetryAfterHeader = retryAfterSeconds != null;
     String? serverRequestId;
     try {
       final decoded = jsonDecode(body);
@@ -140,7 +148,10 @@ class ApiException implements Exception, DiagnosticFailureDetails {
         if (candidate is String && _isStableErrorCode(candidate)) {
           errorCode = candidate;
         }
-        retryAfterSeconds ??= _retryAfterValue(decoded['retry_after_seconds']);
+        retryAfterSeconds ??= _retryAfterValue(
+          decoded['retry_after_seconds'],
+          maxRetryAfterSeconds,
+        );
         final reference = decoded['request_id'];
         if (keepServerRequestId &&
             statusCode == HttpStatus.internalServerError &&
@@ -157,6 +168,7 @@ class ApiException implements Exception, DiagnosticFailureDetails {
       statusCode: statusCode,
       errorCode: errorCode,
       retryAfterSeconds: retryAfterSeconds,
+      hasRetryAfterHeader: hasRetryAfterHeader,
       serverRequestId: serverRequestId,
       observedHttpStatus: statusCode,
     );
@@ -165,9 +177,13 @@ class ApiException implements Exception, DiagnosticFailureDetails {
   static bool _isStableErrorCode(String value) =>
       RegExp(r'^[a-z0-9_]{1,64}$').hasMatch(value);
 
-  static int? _retryAfter(String? value, {DateTime? now}) {
+  static int? _retryAfter(
+    String? value, {
+    DateTime? now,
+    int maximum = maxServerRetrySeconds,
+  }) {
     if (value == null) return null;
-    final numeric = _retryAfterValue(value);
+    final numeric = _retryAfterValue(value, maximum);
     if (numeric != null) return numeric;
     try {
       final clock = (now ?? DateTime.now()).toUtc();
@@ -209,10 +225,8 @@ class ApiException implements Exception, DiagnosticFailureDetails {
       final difference = date.difference(clock);
       if (difference <= Duration.zero) return 0;
       // Round up so a fractional remaining second cannot resume an upload early.
-      // Pending reports expire within 24 hours; a later date suspends them
-      // through their entire remaining lifetime without an unbounded timer.
       final seconds = (difference.inMicroseconds + 999999) ~/ 1000000;
-      return seconds > 86400 ? 86400 : seconds;
+      return seconds > maximum ? maximum : seconds;
     } on HttpException {
       return null;
     } on FormatException {
@@ -220,17 +234,16 @@ class ApiException implements Exception, DiagnosticFailureDetails {
     }
   }
 
-  static int? _retryAfterValue(Object? value) {
+  static int? _retryAfterValue(Object? value, int maximum) {
     if (value is String) {
       final text = value.trim();
       if (!RegExp(r'^[0-9]+$').hasMatch(text)) return null;
       final seconds = int.tryParse(text);
-      // An overflowing positive delay still suspends reports through their
-      // complete lifetime; it must not turn into the short fallback delay.
-      return seconds == null || seconds > 86400 ? 86400 : seconds;
+      // Positive overflow must not turn into a short fallback delay.
+      return seconds == null || seconds > maximum ? maximum : seconds;
     }
     if (value is int) {
-      return value < 0 ? null : (value > 86400 ? 86400 : value);
+      return value < 0 ? null : (value > maximum ? maximum : value);
     }
     if (value is! num ||
         !value.isFinite ||
@@ -238,13 +251,19 @@ class ApiException implements Exception, DiagnosticFailureDetails {
         value != value.truncateToDouble()) {
       return null;
     }
-    return value >= 86400 ? 86400 : value.toInt();
+    return value >= maximum ? maximum : value.toInt();
   }
 
   @override
   String toString() => retryAfterSeconds == null
       ? 'ApiException(statusCode: $statusCode, errorCode: $errorCode)'
       : 'ApiException(statusCode: $statusCode, errorCode: $errorCode, retryAfterSeconds: $retryAfterSeconds)';
+}
+
+/// A retry deadline must survive manual changes to the computer's date.
+Duration Function() startRetryClock() {
+  final clock = Stopwatch()..start();
+  return () => clock.elapsed;
 }
 
 /// Cancels one diagnostics request without closing the shared API transport.
@@ -384,6 +403,10 @@ class ApiClient {
   final int _maxResponseBytes;
   final DateTime Function() _retryAfterClock;
   final _responseClocks = Expando<Stopwatch>();
+  // Keep the time of this response independent of parallel requests and of
+  // wall-clock adjustments made while its body is being read.
+  final _responseDates = Expando<({DateTime at, Stopwatch age})>();
+  ({DateTime at, Stopwatch age})? _serverTime;
   final _responseRequestIds = Expando<int>();
   SecurityContext? _securityContext;
   Future<Uint8List?> Function(Uint8List, String)? _verifyApiCertificate;
@@ -540,14 +563,7 @@ class ApiClient {
         }
         release = WindowsUpdateRelease.fromJson(decoded, package: package);
       }
-      final cacheDirectives =
-          response.headers
-              .value(HttpHeaders.cacheControlHeader)
-              ?.toLowerCase()
-              .split(',')
-              .map((value) => value.trim())
-              .toList() ??
-          const <String>[];
+      final cacheDirectives = _cacheDirectives(response);
       if (cacheDirectives.contains('no-store')) {
         _clearWindowsUpdateCache(cache);
       } else {
@@ -865,10 +881,7 @@ class ApiClient {
     }
     try {
       final body = await _readJsonObject(response);
-      final expiresAt = body['expires_at'];
-      if (expiresAt is! String ||
-          expiresAt.length > 64 ||
-          DateTime.tryParse(expiresAt) == null) {
+      if (parseApiInstant(body['expires_at']) == null) {
         throw const FormatException('Invalid browser session response.');
       }
       return AuthSession.fromJson(body);
@@ -1026,7 +1039,7 @@ class ApiClient {
     );
     await _readResponseBody(response);
     if (response.statusCode != HttpStatus.noContent ||
-        !_hasNoStore(response.headers.value(HttpHeaders.cacheControlHeader))) {
+        !_hasNoStore(response)) {
       throw _invalidProfileResponse(response, 'invalid_amneziawg_profile');
     }
   }
@@ -1049,7 +1062,7 @@ class ApiClient {
       decode: (body) {
         final retryAfter = ApiException._retryAfter(
           response.headers.value(HttpHeaders.retryAfterHeader),
-          now: _retryAfterClock(),
+          now: _retryAfterNow(response),
         );
         final profile = AmneziaWgProfile.fromJson(
           body,
@@ -1082,8 +1095,7 @@ class ApiClient {
   }) async {
     try {
       final body = await _readJsonObject(response);
-      if (statuses.contains(response.statusCode) &&
-          _hasNoStore(response.headers.value(HttpHeaders.cacheControlHeader))) {
+      if (statuses.contains(response.statusCode) && _hasNoStore(response)) {
         return decode(body);
       }
     } on FormatException {
@@ -1145,9 +1157,7 @@ class ApiClient {
     );
     if ((response.statusCode != HttpStatus.ok &&
             response.statusCode != HttpStatus.created) ||
-        !_hasNoStore(
-          response.headers[HttpHeaders.cacheControlHeader]?.join(','),
-        )) {
+        !_hasNoStore(response)) {
       await _readResponseBody(response);
       throw const ApiException(
         statusCode: HttpStatus.badGateway,
@@ -1255,7 +1265,7 @@ class ApiClient {
     HttpClientResponse response, {
     required String expectedDeviceId,
   }) async {
-    if (!_hasNoStore(response.headers.value(HttpHeaders.cacheControlHeader))) {
+    if (!_hasNoStore(response)) {
       await _readResponseBody(response);
       throw const ApiException(
         statusCode: 502,
@@ -1272,7 +1282,7 @@ class ApiClient {
         expectedDeviceId: expectedDeviceId,
         retryAfterSeconds: ApiException._retryAfter(
           response.headers.value(HttpHeaders.retryAfterHeader),
-          now: _retryAfterClock(),
+          now: _retryAfterNow(response),
         ),
       );
     } on FormatException {
@@ -1357,7 +1367,7 @@ class ApiClient {
       },
     );
     if (response.statusCode != HttpStatus.created ||
-        !_hasNoStore(response.headers.value(HttpHeaders.cacheControlHeader))) {
+        !_hasNoStore(response)) {
       await _readResponseBody(response);
       throw const ApiException(
         statusCode: 502,
@@ -1388,13 +1398,31 @@ class ApiClient {
     }
   }
 
-  static bool _hasNoStore(String? cacheControl) =>
-      cacheControl
-          ?.toLowerCase()
-          .split(',')
-          .map((directive) => directive.trim())
-          .contains('no-store') ??
-      false;
+  // Cache-Control is a list, whether sent as one line or several. A comma
+  // inside a quoted field-name list does not start a new directive.
+  static List<String> _cacheDirectives(HttpClientResponse response) {
+    final lines = response.headers[HttpHeaders.cacheControlHeader];
+    if (lines == null) return const [];
+    final value = lines.join(',').toLowerCase();
+    final directives = <String>[];
+    var quoted = false;
+    var start = 0;
+    for (var i = 0; i < value.length; i++) {
+      if (quoted && value[i] == '\\') {
+        i++; // Quoted pair.
+      } else if (value[i] == '"') {
+        quoted = !quoted;
+      } else if (!quoted && value[i] == ',') {
+        directives.add(value.substring(start, i).trim());
+        start = i + 1;
+      }
+    }
+    directives.add(value.substring(start).trim());
+    return directives;
+  }
+
+  static bool _hasNoStore(HttpClientResponse response) =>
+      _cacheDirectives(response).contains('no-store');
 
   /// Converts a classic session ([upgrade], with its access token) or renews
   /// a renewable one (with its refresh token). Every retry of one operation
@@ -1453,6 +1481,12 @@ class ApiClient {
   Future<UserProfile> me(String token) async {
     final response = await _request('GET', '/v1/me', token: token);
     final body = await _readJsonObject(response);
+    // A verified profile becomes the saved device owner, including at launch
+    // before the native account validation of an interactive sign-in.
+    final id = body['user_id'];
+    if (id is! String || !RegExp(r'^[A-Za-z0-9_-]{1,128}$').hasMatch(id)) {
+      throw _invalidProfileResponse(response, 'invalid_api_response');
+    }
     return UserProfile.fromJson(body);
   }
 
@@ -1770,6 +1804,7 @@ class ApiClient {
       rethrow;
     }
     _noteServerClock(response);
+    _responseDates[response] = _serverTime;
     _responseClocks[response] = clock;
     _responseRequestIds[response] = traceId;
     if (path == '/v1/locations') {
@@ -1788,6 +1823,9 @@ class ApiClient {
     );
     if ((response.statusCode < 200 || response.statusCode >= 300) &&
         !(allowNotModified && response.statusCode == HttpStatus.notModified)) {
+      final retryAfter = response.headers[HttpHeaders.retryAfterHeader]?.join(
+        ',',
+      );
       final reading = _readResponseBody(response, cancellation: cancellation);
       String errorBody;
       try {
@@ -1795,23 +1833,36 @@ class ApiClient {
       } catch (_) {
         // These decisions depend on headers alone, even for an old API's
         // HTML error page or an oversized intermediary response.
-        if (!path.endsWith('/stealth') ||
-            (response.statusCode != HttpStatus.notFound &&
-                response.statusCode != HttpStatus.tooManyRequests)) {
-          rethrow;
-        }
+        cancellation?.check();
+        final status = response.statusCode;
+        final stealth =
+            path.endsWith('/stealth') &&
+            (status == HttpStatus.notFound ||
+                status == HttpStatus.tooManyRequests);
+        final delayed =
+            (status == HttpStatus.tooManyRequests ||
+                status == HttpStatus.requestTimeout ||
+                status >= 500) &&
+            ApiException._retryAfter(
+                  retryAfter,
+                  now: _retryAfterNow(response),
+                ) !=
+                null;
+        if (!stealth && !delayed) rethrow;
         errorBody = '';
       }
       throw ApiException.fromResponse(
         statusCode: response.statusCode,
         body: errorBody,
-        retryAfterHeader: response.headers[HttpHeaders.retryAfterHeader]?.join(
-          ',',
-        ),
+        retryAfterHeader: retryAfter,
+        // A pending diagnostic report expires after one day.
+        maxRetryAfterSeconds: path == '/v1/diagnostics'
+            ? 86400
+            : maxServerRetrySeconds,
         keepServerRequestId:
             path.endsWith('/amneziawg') ||
             (path == '/v1/devices' && body?['protocol'] == 'amneziawg'),
-        now: _retryAfterClock(),
+        now: _retryAfterNow(response),
       );
     }
     return response;
@@ -1820,11 +1871,22 @@ class ApiClient {
   void _noteServerClock(HttpClientResponse response) {
     // An answer kept by a cache still carries the date it was made. (value()
     // would throw if two caches each added their header.)
-    if (response.headers[HttpHeaders.ageHeader] != null) return;
+    if (response.headers[HttpHeaders.ageHeader] != null ||
+        response.headers[HttpHeaders.dateHeader]?.length != 1) {
+      return;
+    }
     final date = response.headers.date;
     if (date == null) return;
+    _serverTime = (at: date, age: Stopwatch()..start());
     final offset = _serverClockOffset = date.difference(_retryAfterClock());
     _noteClock(wrong: offset.abs() > const Duration(minutes: 5));
+  }
+
+  DateTime _retryAfterNow(HttpClientResponse response) {
+    final reference = _responseDates[response];
+    return reference == null
+        ? _retryAfterClock()
+        : reference.at.add(reference.age.elapsed);
   }
 
   Future<Map<String, dynamic>> _readJsonObject(
@@ -1874,6 +1936,7 @@ class ApiClient {
     DiagnosticRequestCancellation? cancellation,
   }) async {
     final iterator = StreamIterator<List<int>>(response);
+    var startedReading = false;
     final bytes = BytesBuilder(copy: false);
     final clock = _responseClocks[response]!;
     final traceId = _responseRequestIds[response];
@@ -1897,6 +1960,7 @@ class ApiClient {
         late final bool hasNext;
         try {
           final next = iterator.moveNext().timeout(remaining);
+          startedReading = true;
           hasNext = await (cancellation?.wait(next) ?? next);
         } on TimeoutException {
           throw _timeoutException();
@@ -1935,7 +1999,13 @@ class ApiClient {
       );
       rethrow;
     } finally {
-      await iterator.cancel();
+      if (startedReading) {
+        await iterator.cancel();
+      } else {
+        // StreamIterator subscribes only on moveNext. A rejection at the
+        // headers must also release the socket, even for a silent server.
+        await response.listen(null).cancel();
+      }
     }
   }
 

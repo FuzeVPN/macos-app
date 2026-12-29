@@ -172,7 +172,8 @@ func TestHeaderStatusMatchesTheExport(t *testing.T) {
 		}
 	}
 	want := []string{"int64_t last_handshake_unix_sec", "uint64_t rx_bytes", "uint64_t tx_bytes",
-		"int32_t probe_passed", "int32_t stopped_code", "uint64_t refused_sends"}
+		"int32_t probe_passed", "int32_t stopped_code", "uint64_t refused_sends", "uint32_t last_handshake_nsec",
+		"uint64_t received_ip_packets"}
 	if !slices.Equal(fields, want) {
 		t.Fatalf("status fields %q", fields)
 	}

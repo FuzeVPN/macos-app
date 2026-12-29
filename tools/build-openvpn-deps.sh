@@ -49,9 +49,11 @@
 source "$(dirname "$0")/lib/common.sh"
 
 force=0
+xcode_dir=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --force) force=1 ;;
+    --from-xcode) xcode_dir="$(fuze_xcode_native_dir)" ;;
     -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) fuze_die "unknown option $1" ;;
   esac
@@ -78,6 +80,9 @@ libraries=(ssl crypto lz4 fmt xxhash)
 
 vcpkg_repository="$(fuze_pin vcpkg.repository)"
 vcpkg_commit="$(fuze_pin vcpkg.commit)"
+vcpkg_tool="${FUZE_VCPKG_TOOL:-source}"
+[[ "$vcpkg_tool" == source || "$vcpkg_tool" == prebuilt ]] \
+  || fuze_die "FUZE_VCPKG_TOOL must be source or prebuilt"
 manifest="$FUZE_ROOT/$(fuze_pin vcpkg.manifest)"
 overlays="$FUZE_ROOT/$(fuze_pin vcpkg.overlays)"
 overlay_triplets="$FUZE_ROOT/$(fuze_pin vcpkg.overlay_triplets)"
@@ -92,6 +97,7 @@ downloads="$FUZE_TOOLCHAIN/downloads/vcpkg"
 binary_cache="$FUZE_TOOLCHAIN/vcpkg-binary-cache"
 installed_mirror="$(dirname "$manifest")/vcpkg_installed"
 stamp_file="$FUZE_NATIVE_DIR/lib/.openvpn-deps.stamp"
+stamp_tool="$FUZE_ROOT/tools/lib/native_stamp.py"
 
 triplet_of() {
   case "$1" in
@@ -109,11 +115,7 @@ for arch in "${architectures[@]}"; do
   [[ -f "$overlay_triplets/$triplet.cmake" ]] || fuze_die "missing triplet $overlay_triplets/$triplet.cmake"
 done
 
-if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" == "1" ]]; then
-  host_arch=arm64
-else
-  host_arch=x86_64
-fi
+host_arch="$(fuze_host_arch)"
 host_triplet="$(triplet_of "$host_arch")"
 
 # ---------------------------------------------------------------------------
@@ -132,9 +134,9 @@ stamp_inputs="$(
   {
     printf 'vcpkg=%s sdk=%s\n' "$vcpkg_commit" "$(xcrun --sdk macosx --show-sdk-version)"
     xcrun --sdk macosx clang --version | sed -n 1p
-    printf 'tool=%s\n' "${FUZE_VCPKG_TOOL:-source}"
+    printf 'tool=%s\n' "$vcpkg_tool"
     pinned_inputs
-    for file in "$FUZE_ROOT/tools/build-openvpn-deps.sh" "$FUZE_ROOT/tools/lib/common.sh" "$manifest" \
+    for file in "$FUZE_ROOT/tools/build-openvpn-deps.sh" "$FUZE_ROOT/tools/lib/common.sh" "$stamp_tool" "$manifest" \
                 "$overlay_triplets"/*.cmake; do
       printf '%s %s\n' "$(fuze_sha256 "$file")" "${file#"$FUZE_ROOT"/}"
     done
@@ -144,47 +146,27 @@ stamp_inputs="$(
   } | shasum -a 256 | awk '{print $1}'
 )"
 
-stamp_matches() {
-  [[ "$force" == "0" && -f "$stamp_file" ]] || return 1
-  [[ "$(sed -n 's/^inputs=//p' "$stamp_file")" == "$stamp_inputs" ]] || return 1
-  local built arch name
-  built=" $(sed -n 's/^archs=//p' "$stamp_file") "
-  for arch in "${architectures[@]}"; do
-    [[ "$built" == *" $arch "* ]] || return 1
-  done
-  for name in ssl crypto lz4 fmt; do
-    [[ -f "$FUZE_NATIVE_DIR/lib/lib$name.a" ]] || return 1
-  done
-  [[ -f "$FUZE_NATIVE_DIR/include/openssl/ssl.h" && -f "$FUZE_NATIVE_DIR/include/asio.hpp" ]] || return 1
-  for name in "${ports[@]}"; do
-    [[ -f "$FUZE_NATIVE_DIR/notices/$name-copyright.txt" ]] || return 1
-  done
-  return 0
+openvpn_stamp() {
+  /usr/bin/python3 -I -B "$stamp_tool" "$FUZE_NATIVE_DIR" "$stamp_inputs" "${architectures[*]}" \
+    --vcpkg-tool "$vcpkg_tool" --xcode "$xcode_dir" "$@"
 }
 
-if stamp_matches; then
+# --clean, engine publication and every reader of exported OpenVPN files
+# use the same lock. Also serialize shared vcpkg work across checkouts.
+fuze_lock_native
+fuze_prepare_native_output "$FUZE_NATIVE_DIR"
+if [[ -n "$xcode_dir" ]]; then
+  fuze_prepare_native_output "$xcode_dir"
+fi
+if [[ "$force" == "0" ]] && openvpn_stamp; then
   fuze_log "OpenVPN 3 Core dependencies are up to date"
   exit 0
 fi
 
 # One build at a time (Xcode may start the phase while a manual build runs).
 mkdir -p "$FUZE_TOOLCHAIN"
-lock_dir="$FUZE_TOOLCHAIN/.openvpn-deps.lock"
-waited=0
-until mkdir "$lock_dir" 2>/dev/null; do
-  [[ $waited -lt 900 ]] || fuze_die "another build holds $lock_dir (remove it if no build runs)"
-  [[ $waited -eq 0 ]] && fuze_log "Waiting for another OpenVPN dependency build"
-  sleep 2
-  waited=$((waited + 2))
-done
-cleanup() { rmdir "$lock_dir" 2>/dev/null || true; }
-trap cleanup EXIT
-
-# The other build may have produced exactly this.
-if stamp_matches; then
-  fuze_log "OpenVPN 3 Core dependencies are up to date"
-  exit 0
-fi
+exec 8>>"$FUZE_TOOLCHAIN/.openvpn-deps.flock"
+/usr/bin/python3 -I -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX)'
 
 # ---------------------------------------------------------------------------
 # Minimal environment of every vcpkg and CMake invocation.
@@ -319,15 +301,15 @@ acquire_cmake() {
 }
 
 build_vcpkg_tool() {
-  local mode="${FUZE_VCPKG_TOOL:-source}" tag source_sha marker
+  local tag source_sha marker
   tag="$(tool_metadata VCPKG_TOOL_RELEASE_TAG)"
   [[ "$tag" =~ ^[0-9A-Za-z._-]+$ ]] || fuze_die "no VCPKG_TOOL_RELEASE_TAG in vcpkg-tool-metadata.txt"
   marker="$vcpkg_root/.fuzevpn-vcpkg-tool"
-  if [[ -x "$vcpkg_root/vcpkg" && "$(cat "$marker" 2>/dev/null)" == "$mode $tag" ]]; then
+  if [[ -x "$vcpkg_root/vcpkg" && "$(cat "$marker" 2>/dev/null)" == "$vcpkg_tool $tag" ]]; then
     return 0
   fi
   rm -f "$marker"
-  case "$mode" in
+  case "$vcpkg_tool" in
     prebuilt)
       [[ "${FUZE_OFFLINE:-0}" == "1" ]] && fuze_die "offline build: the vcpkg tool is missing"
       fuze_log "Bootstrapping the vcpkg tool $tag (release binary)"
@@ -359,10 +341,9 @@ build_vcpkg_tool() {
       cp "$build_root/build/vcpkg" "$vcpkg_root/vcpkg"
       rm -rf "$build_root"
       ;;
-    *) fuze_die "FUZE_VCPKG_TOOL must be source or prebuilt" ;;
   esac
   [[ -x "$vcpkg_root/vcpkg" ]] || fuze_die "the vcpkg tool is missing"
-  printf '%s %s\n' "$mode" "$tag" > "$marker"
+  printf '%s %s\n' "$vcpkg_tool" "$tag" > "$marker"
 }
 
 build_vcpkg_tool
@@ -478,8 +459,11 @@ for name in "${libraries[@]}"; do
   for arch in "${architectures[@]}"; do
     triplet="$(triplet_of "$arch")"
     library="$work_root/installed-$triplet/$triplet/lib/lib$name.a"
-    if [[ ! -f "$library" ]]; then
-      [[ "$name" == "xxhash" ]] && continue 2
+    if [[ ! -s "$library" ]]; then
+      if [[ "$name" == "xxhash" ]]; then
+        rm -f "$FUZE_NATIVE_DIR/lib/libxxhash.a"
+        continue 2
+      fi
       fuze_die "lib$name.a is missing for $triplet"
     fi
     slices+=("$library")
@@ -494,13 +478,14 @@ for name in "${libraries[@]}"; do
   mv "$output.partial" "$output"
 done
 
-# Headers: the first slice's tree, then wrappers for what differs.
-for entry in "$first_tree/include"/*; do
-  [[ -e "$entry" ]] || continue
-  rm -rf "$FUZE_NATIVE_DIR/include/$(basename "$entry")"
-done
-rm -rf "$FUZE_NATIVE_DIR/include-arch"
-ditto "$first_tree/include" "$FUZE_NATIVE_DIR/include"
+# Never merge into a previous generation: a header removed upstream must
+# disappear locally too. The engine is the only other owner of include/.
+headers="$(mktemp -d "$FUZE_NATIVE_DIR/.headers.XXXXXX")"
+trap 'rm -rf "${headers:?}"' EXIT
+ditto "$first_tree/include" "$headers/include"
+if [[ -f "$FUZE_NATIVE_DIR/include/fuzeengine.h" ]]; then
+  cp "$FUZE_NATIVE_DIR/include/fuzeengine.h" "$headers/include/fuzeengine.h"
+fi
 
 write_wrapper() {
   local relative="$1" depth up="" arch condition first=1
@@ -519,7 +504,7 @@ write_wrapper() {
       printf '#include "%sinclude-arch/%s/%s"\n' "$up" "$arch" "$relative"
     done
     printf '#else\n#error "unsupported architecture"\n#endif\n'
-  } > "$FUZE_NATIVE_DIR/include/$relative"
+  } > "$headers/include/$relative"
 }
 
 if [[ ${#architectures[@]} -gt 1 ]]; then
@@ -538,19 +523,30 @@ if [[ ${#architectures[@]} -gt 1 ]]; then
     for arch in "${architectures[@]}"; do
       tree="$work_root/installed-$(triplet_of "$arch")/$(triplet_of "$arch")"
       [[ -f "$tree/include/$relative" ]] || fuze_die "$relative is missing for $arch"
-      mkdir -p "$(dirname "$FUZE_NATIVE_DIR/include-arch/$arch/$relative")"
-      cp "$tree/include/$relative" "$FUZE_NATIVE_DIR/include-arch/$arch/$relative"
+      mkdir -p "$(dirname "$headers/include-arch/$arch/$relative")"
+      cp "$tree/include/$relative" "$headers/include-arch/$arch/$relative"
     done
     write_wrapper "$relative"
   done
   [[ ${#differing[@]} -gt 0 ]] && fuze_log "Per-architecture headers: ${differing[*]}"
 fi
 
+# All readers are behind the same native lock. Rename on the same volume
+# and keep the previous directories in the temporary tree until exit.
+for folder in include include-arch; do
+  if [[ -d "$FUZE_NATIVE_DIR/$folder" ]]; then
+    mv "$FUZE_NATIVE_DIR/$folder" "$headers/old-$folder"
+  fi
+  if [[ -d "$headers/$folder" ]]; then
+    mv "$headers/$folder" "$FUZE_NATIVE_DIR/$folder"
+  fi
+done
+
 for port in "${ports[@]}"; do
   notice="$first_tree/share/$port/copyright"
-  [[ -f "$notice" ]] || fuze_die "the $port licence is missing"
+  [[ -f "$notice" && -s "$notice" ]] || fuze_die "the $port licence is missing"
   cp "$notice" "$FUZE_NATIVE_DIR/notices/$port-copyright.txt"
 done
 
-printf 'inputs=%s\narchs=%s\n' "$stamp_inputs" "${architectures[*]}" > "$stamp_file"
+openvpn_stamp --write
 fuze_log "OpenVPN 3 Core dependencies ready in $FUZE_NATIVE_DIR (${architectures[*]})"

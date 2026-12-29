@@ -79,7 +79,7 @@ final class OpenVpnChannel {
         case "getOrCreateCsr": csr(arguments, renew: false, reply: reply)
         case "renewCsr": csr(arguments, renew: true, reply: reply)
         case "importAndConnect": importAndConnect(arguments, reply: reply)
-        case "disconnect": disconnect(reply)
+        case "disconnect": disconnect(arguments, reply: reply)
         case "cancelConnect": cancelConnect(reply)
         case "suspendForMigration": suspendForMigration(reply)
         case "deleteProfile": deleteProfile(reply)
@@ -133,14 +133,20 @@ final class OpenVpnChannel {
     }
 
     private func isNetworkProtectionActive(_ reply: OnceResult) {
-        controller.networkProtectionStatus(family: .openvpn) { status in
-            reply.success(status["active"]?.boolValue ?? false)
+        controller.networkProtectionStatus(family: .openvpn) { result in
+            switch result {
+            case .success(let status): reply.success(status["active"]?.boolValue ?? false)
+            case .failure(let error): reply.failure(error)
+            }
         }
     }
 
     private func networkProtectionStatus(_ reply: OnceResult) {
-        controller.networkProtectionStatus(family: .openvpn) { status in
-            reply.success(JSONValue.object(status).anyValue)
+        controller.networkProtectionStatus(family: .openvpn) { result in
+            switch result {
+            case .success(let status): reply.success(JSONValue.object(status).anyValue)
+            case .failure(let error): reply.failure(error)
+            }
         }
     }
 
@@ -228,7 +234,7 @@ final class OpenVpnChannel {
                 reply.failure(OpenVpnChannel.failure("openvpn_signer_unavailable"))
                 return
             }
-            switch IdentityStore.readOpenVpn(pending: renew) {
+            switch IdentityStore.openVpnForCsr(renew: renew) {
             case .failure:
                 reply.failure(OpenVpnChannel.failure("openvpn_signer_unavailable"))
                 return
@@ -292,6 +298,9 @@ final class OpenVpnChannel {
                 finish(.failure(TunnelError("openvpn_local_identity_failed")))
                 return
             }
+            let transaction = selection.pending && activation.protection.killSwitch ? UUID().uuidString : nil
+            var secret = selection.identity.secret
+            if let transaction = transaction { secret[TunnelIPC.restoreTransaction] = .string(transaction) }
             let request = ConnectRequest(
                 plan: SessionPlan(owner: .openvpn, protection: activation.protection),
                 prepare: TunnelRequest(
@@ -300,7 +309,7 @@ final class OpenVpnChannel {
                 ),
                 method: TunnelMethod.openvpn("importAndConnect"),
                 arguments: .object(object),
-                secret: .object(selection.identity.secret)
+                secret: .object(secret)
             )
             self.controller.connect(request, automaticResume: automaticResume, attempt: attempt) { result in
                 guard case .success(let value) = result else {
@@ -311,20 +320,18 @@ final class OpenVpnChannel {
                 // once the tunnel is connected.
                 if !selection.pending || IdentityStore.promoteOpenVpn(selection.identity) {
                     self.reconnectInvalidated = false
-                    finish(.success(value))
+                    self.controller.commitRestore(transaction) { finish(.success(value)) }
                     return
                 }
                 // Promotion failed: stop the engine (protection kept), then
                 // the usual failure cleanup.
                 let error = TunnelError("openvpn_local_identity_failed")
-                self.controller.suspendForMigration(family: .openvpn) { _ in
-                    self.controller.endFailedConnect(
-                        error,
-                        retainsProtection: activation.protection.retainsProtectionAfterFailure,
-                        startedNow: false,
-                        completion: finish
-                    )
-                }
+                self.controller.endFailedLocalCommit(
+                    error,
+                    retainsProtection: activation.protection.retainsProtectionAfterFailure,
+                    attempt: attempt,
+                    completion: finish
+                )
             }
         }
     }
@@ -360,9 +367,17 @@ final class OpenVpnChannel {
 
     // MARK: disconnect, cancelConnect, suspendForMigration, deleteProfile
 
-    private func disconnect(_ reply: OnceResult) {
+    private func disconnect(_ arguments: ChannelArguments?, reply: OnceResult) {
+        guard let arguments = arguments, let scope = DisconnectScope(arguments.value) else {
+            reply.failure(TunnelError("invalid_argument"))
+            return
+        }
         serialized(reply) { done in
-            self.controller.disconnect(family: .openvpn, stopTimeoutCode: "openvpn_stop_timeout") { error in
+            self.controller.disconnect(
+                family: .openvpn, stopTimeoutCode: "openvpn_stop_timeout",
+                onlyCurrentUser: scope.onlyCurrentUser, sharedSession: scope.sharedSession,
+                expectedSessionGeneration: scope.expectedSessionGeneration
+            ) { error in
                 if let error = error {
                     reply.failure(OpenVpnChannel.failure(error, message: OpenVpnChannel.shutdownUnconfirmed))
                 } else {
@@ -397,18 +412,20 @@ final class OpenVpnChannel {
     /// identity records.
     private func deleteProfile(_ reply: OnceResult) {
         serialized(reply) { done in
-            let deleteRecords: () -> Void = {
+            let deleteRecords: (TunnelError?) -> Void = { invalidationError in
                 self.reconnectInvalidated = true
                 let active = IdentityStore.deleteOpenVpn(pending: false)
                 let pending = IdentityStore.deleteOpenVpn(pending: true)
-                if active && pending {
+                if active && pending && invalidationError == nil {
                     reply.success(nil)
                 } else {
                     reply.failure(OpenVpnChannel.failure("storage_error"))
                 }
                 done()
             }
-            self.controller.currentStatus { status in
+            self.controller.currentStatus(unavailable: {
+                self.controller.forgetRestoreRecord(completion: deleteRecords)
+            }) { status in
                 guard TunnelController.isRunning(status) else {
                     self.controller.forgetRestoreRecord(completion: deleteRecords)
                     return
@@ -417,11 +434,19 @@ final class OpenVpnChannel {
                     method: TunnelMethod.openvpn("deleteProfile"), args: nil, secret: nil,
                     timeout: TunnelController.Timeout.control
                 ) { result in
-                    if case .failure = result {
+                    switch result {
+                    case .success:
+                        deleteRecords(nil)
+                    case .failure(let error) where error.code == "runtime_owned_by_another_user":
+                        deleteRecords(nil)
+                    case .failure(let error) where error.code == "connection_cancelled":
+                        reply.failure(OpenVpnChannel.failure(error))
+                        done()
+                    case .failure(let error) where error.code == "runtime_status_unavailable":
+                        self.controller.forgetRestoreRecord(completion: deleteRecords)
+                    case .failure:
                         reply.failure(OpenVpnChannel.failure("storage_error"))
                         done()
-                    } else {
-                        deleteRecords()
                     }
                 }
             }

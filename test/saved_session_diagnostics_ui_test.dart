@@ -80,6 +80,9 @@ class _UiController extends AppController {
         openVpn: openVpn,
         window: fixtures.ProbeWindow(),
         diagnosticsBridge: _IdleSnapshot(),
+        // The checks run outside the widget clock and can finish seconds
+        // before the first frame when several test workers share the host.
+        now: () => DateTime.utc(2026, 12, 21, 12),
       ) {
     language = AppLanguage.french;
   }

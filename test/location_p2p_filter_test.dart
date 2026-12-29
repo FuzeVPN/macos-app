@@ -12,6 +12,8 @@ import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/main.dart';
 
 import 'connection_ux_test.dart' show ConnectionUxController;
+import 'support/location_scroll.dart';
+import 'support/material_fonts.dart';
 
 const _frankfurt = Location(
   id: 'de-1',
@@ -283,6 +285,7 @@ void main() {
           await tester.pumpAndSettle();
           await _tap(tester, 'location-filter-p2p');
           await _tap(tester, 'location-filter-favorites');
+          await revealLocationRow(tester, _key('location-server-fr-paris'));
           expect(_visibleServers(tester), ['fr-paris']);
           expect(tester.takeException(), isNull, reason: '$language/$theme');
           await tester.pumpWidget(const SizedBox.shrink());
@@ -296,12 +299,11 @@ void main() {
     // Widget tests default to Ahem squares. Use local fonts for readable
     // preview artifacts without adding fonts or dependencies to the app.
     await tester.runAsync(() async {
-      const fontFiles = {
+      final fontFiles = {
         'Archivo': 'assets/fonts/Archivo-Variable.ttf',
         'Segoe UI': 'C:/Windows/Fonts/segoeui.ttf',
         'Roboto': 'C:/Windows/Fonts/segoeui.ttf',
-        'MaterialIcons':
-            '.toolchain/flutter/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
+        'MaterialIcons': materialIconsFont().path,
       };
       for (final entry in fontFiles.entries) {
         final file = File(entry.value);

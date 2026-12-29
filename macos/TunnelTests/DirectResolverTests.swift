@@ -44,6 +44,16 @@ enum DnsReply {
         }
         return result
     }
+
+    /// One CNAME, with no address for its target yet.
+    static func alias(_ query: [UInt8], to target: String) -> [UInt8] {
+        let name = BootstrapDNS.query(id: 0, ipv6: false, host: target).dropFirst(12).dropLast(4)
+        var response = make(query, [])
+        response[7] = 1
+        response += [0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, UInt8(name.count)]
+        response += name
+        return response
+    }
 }
 
 final class DirectResolverTests: XCTestCase {
@@ -55,10 +65,8 @@ final class DirectResolverTests: XCTestCase {
 
     // MARK: Resolvers of the network
 
-    private func resolvers(_ store: [String: [String: Any]], of interface: String) -> [String] {
-        DirectResolver.serviceResolvers(interfaceName: interface, keys: { pattern in
-            store.keys.filter { $0.range(of: "^" + pattern + "$", options: .regularExpression) != nil }.sorted()
-        }, value: { store[$0] })
+    private func resolvers(_ store: [String: [String: Any]], of interface: String) -> [String]? {
+        DirectResolver.serviceResolvers(interfaceName: interface, records: store)
     }
 
     func testTheResolversTypedInSettingsComeFirst() {
@@ -71,7 +79,8 @@ final class DirectResolverTests: XCTestCase {
         ]
         XCTAssertEqual(resolvers(announced, of: "en0"), ["192.168.1.1", "2001:db8::1"])
         XCTAssertEqual(resolvers(announced, of: "en1"), ["10.0.0.1"])
-        XCTAssertEqual(resolvers(announced, of: "en5"), [])
+        // An unknown interface is distinct from a service with no DNS.
+        XCTAssertNil(resolvers(announced, of: "en5"))
 
         var typed = announced
         typed["Setup:/Network/Service/A/DNS"] = ["ServerAddresses": ["198.51.100.53", "192.168.1.1"]]
@@ -82,7 +91,66 @@ final class DirectResolverTests: XCTestCase {
         XCTAssertEqual(resolvers(typed, of: "en0"), ["198.51.100.53", "192.168.1.1"])
     }
 
+    func testOnlyAKnownServiceWithoutResolversGetsTheFallback() {
+        let path = DirectResolver.Path(interfaceIndex: 4, interfaceName: "en0", ipv6Only: false)
+        var records: [String: [String: Any]] = [:]
+        XCTAssertNil(resolvers(records, of: "en0"))
+        records["State:/Network/Service/A/IPv4"] = ["InterfaceName": "en0"]
+        XCTAssertEqual(resolvers(records, of: "en0"), [])
+        records["Setup:/Network/Service/A/DNS"] = ["ServerAddresses": 1]
+        XCTAssertNil(resolvers(records, of: "en0"))
+
+        var current: DirectResolver.Path?
+        var read: [String]?
+        let resolver = DirectResolver(currentPath: { current }, readResolvers: { _ in read })
+        XCTAssertNil(resolver.resolveApiAddresses(ipv4Only: false))
+        current = path
+        XCTAssertTrue(resolver.physicalServers(on: path, ipv4Only: false).isEmpty)
+        read = []
+        XCTAssertEqual(resolver.physicalServers(on: path, ipv4Only: false).map { $0.interfaceIndex }, [4, 4, 4])
+        for invalid in [DirectResolver.Path(interfaceIndex: 0, interfaceName: "en0", ipv6Only: false),
+                        DirectResolver.Path(interfaceIndex: 4, interfaceName: "", ipv6Only: false)] {
+            current = invalid
+            XCTAssertTrue(resolver.physicalServers(on: invalid, ipv4Only: false).isEmpty)
+        }
+    }
+
+    func testAPathChangeDuringResolutionNeverMixesTheTwoInterfaces() {
+        let wifi = DirectResolver.Path(interfaceIndex: 4, interfaceName: "en0", ipv6Only: false)
+        let ethernet = DirectResolver.Path(interfaceIndex: 7, interfaceName: "en1", ipv6Only: true)
+        var current = wifi
+        let resolver = DirectResolver(currentPath: { current }, readResolvers: { path in
+            current = ethernet
+            return path == wifi ? ["192.0.2.1"] : ["2001:db8::1"]
+        })
+        XCTAssertTrue(resolver.physicalServers(on: wifi, ipv4Only: false).isEmpty)
+        let next = resolver.physicalServers(on: ethernet, ipv4Only: false)
+        XCTAssertEqual(next.map { $0.interfaceIndex }, [7])
+        XCTAssertEqual(next.map { $0.ipv6 }, [true])
+    }
+
+    func testOnAnIpv6OnlyPathEightIpv4ResolversCannotDisplaceTheIpv6Resolver() {
+        let many = (1...8).map { "198.51.100.\($0)" }
+        var records = many + ["2001:db8::53", "2001:db8::53"]
+        var path = DirectResolver.Path(interfaceIndex: 4, interfaceName: "en0", ipv6Only: true)
+        let resolver = DirectResolver(currentPath: { path }, readResolvers: { _ in records })
+        func families(ipv4Only: Bool) -> [Bool] {
+            resolver.physicalServers(on: path, ipv4Only: ipv4Only).map { $0.ipv6 }
+        }
+        XCTAssertEqual(families(ipv4Only: false), [true] + Array(repeating: false, count: 7))
+        XCTAssertEqual(families(ipv4Only: true), Array(repeating: false, count: 8))
+        path.ipv6Only = false
+        XCTAssertEqual(families(ipv4Only: false), Array(repeating: false, count: 8))
+        records = ["198.51.100.1", "::ffff:198.51.100.1", "2001:db8::53", "198.51.100.2"]
+        XCTAssertEqual(families(ipv4Only: false), [false, true, false])
+        path.ipv6Only = true
+        XCTAssertEqual(families(ipv4Only: false), [true, false, false])
+        records = ["::ffff:198.51.100.1"]
+        XCTAssertEqual(families(ipv4Only: true), [false])
+    }
+
     func testAResolverOfThisMacIsNotAskedOnThePhysicalInterface() {
+        XCTAssertNil(DirectResolver.server("::ffff:127.0.0.1", interfaceIndex: 4))
         for text in ["127.0.0.1", "127.0.0.53", "::1", "0.0.0.0", "::", "224.0.0.251", "ff02::fb", "", "example.org"] {
             XCTAssertNil(DirectResolver.server(text, interfaceIndex: 4), text)
         }
@@ -93,6 +161,80 @@ final class DirectResolverTests: XCTestCase {
     }
 
     // MARK: Server addresses
+
+    func testBothAddressFamiliesKeepASlotAtTheCandidateLimit() throws {
+        let v4 = (1...8).map { "198.51.100.\($0)" }
+        let v6 = (1...8).map { "2001:db8::\($0)" }
+        for api in [false, true] {
+            for (preferIpv6, manyV6) in [(true, false), (false, true), (true, true), (false, false)] {
+                let addresses = manyV6 ? v6 + [v4[0]] : v4 + [v6[0]]
+                var asked: [Bool] = []
+                func lookup(ipv4Only: Bool) throws -> [String] {
+                    asked.removeAll()
+                    let result = BootstrapDNS.lookupServers(
+                        ["server"], host: api ? BootstrapDNS.apiHost : "vpn.example.org",
+                        publicOnly: api, ipv4Only: ipv4Only, deadline: deadline, preferIpv6: preferIpv6
+                    ) { _, query, _, _ in
+                        asked.append(DnsReply.asksIpv6(query))
+                        return DnsReply.make(query, addresses)
+                    }
+                    return try XCTUnwrap(result).map { $0.text }
+                }
+                let both = try lookup(ipv4Only: false)
+                XCTAssertEqual(both.count, BootstrapDNS.maximumAddresses)
+                XCTAssertEqual(Array(both.prefix(2)), preferIpv6 ? [v6[0], v4[0]] : [v4[0], v6[0]])
+                XCTAssertEqual(asked, [preferIpv6, !preferIpv6])
+                XCTAssertEqual(try lookup(ipv4Only: true), manyV6 ? [v4[0]] : v4)
+                XCTAssertEqual(asked, [false])
+            }
+        }
+    }
+
+    func testOnAnIpv6OnlyPathAnAOnlyAnswerDoesNotHideTheNextResolversAAAA() {
+        let manyA = (1...8).map { "198.51.100.\($0)" }
+        let both = ["2001:db8::42", "198.51.100.42"]
+        for api in [false, true] {
+            for silent in [false, true] {
+                var asked: [String] = []
+                func lookup(_ servers: [String], preferIpv6: Bool = true, ipv4Only: Bool = false) -> [String]? {
+                    asked.removeAll()
+                    return BootstrapDNS.lookupServers(
+                        servers, host: api ? BootstrapDNS.apiHost : "vpn.example.org",
+                        publicOnly: api, ipv4Only: ipv4Only, deadline: deadline, preferIpv6: preferIpv6
+                    ) { server, query, _, _ in
+                        let ipv6 = DnsReply.asksIpv6(query)
+                        asked.append(server + (ipv6 ? " AAAA" : " A"))
+                        if server == "first" && ipv6 && silent { return nil }
+                        return DnsReply.make(query, server == "first" ? manyA : both)
+                    }?.map { $0.text }
+                }
+                let servers = ["first", "second", "third"]
+                XCTAssertEqual(lookup(servers), both)
+                XCTAssertEqual(asked, ["first AAAA", "second AAAA", "second A"])
+                XCTAssertEqual(lookup(["first"]), manyA)
+                XCTAssertEqual(asked, ["first AAAA", "first A"])
+                XCTAssertEqual(lookup(servers, preferIpv6: false), manyA)
+                XCTAssertEqual(asked, ["first A", "first AAAA"])
+                XCTAssertEqual(lookup(servers, ipv4Only: true), manyA)
+                XCTAssertEqual(asked, ["first A"])
+            }
+        }
+    }
+
+    func testOnlyAnEndpointChecksAAAAForAnIpv4OnlyNameWithoutA() {
+        for api in [false, true] {
+            var asked: [Bool] = []
+            let result = BootstrapDNS.lookupServers(
+                ["first", "second"], host: api ? BootstrapDNS.apiHost : "vpn.example.org",
+                publicOnly: api, ipv4Only: true, deadline: deadline, preferIpv6: true
+            ) { _, query, _, _ in
+                asked.append(DnsReply.asksIpv6(query))
+                return DnsReply.make(query, ["2001:db8::42"])
+            }
+            XCTAssertEqual(asked, api ? [false, false] : [false, false, true])
+            XCTAssertEqual(result?.map { $0.text }, api ? nil : ["2001:db8::42"])
+        }
+    }
 
     func testAnEndpointIsAnAddressTheEngineTakes() {
         for text in ["198.51.100.7", "10.1.2.3", "192.168.1.9", "2001:db8::7", "fd00::9", "64:ff9b::c633:6407"] {
@@ -169,10 +311,12 @@ final class DirectResolverTests: XCTestCase {
     }
 
     func testNoPrefixIsAskedOnANetworkWithIpv4() {
-        let resolver = DirectResolver(interfaceIndex: { 0 }, interfaceName: {
+        let resolver = DirectResolver(currentPath: {
+            DirectResolver.Path(interfaceIndex: 4, interfaceName: "en0", ipv6Only: false)
+        }, readResolvers: { _ in
             XCTFail("the resolvers were read")
             return nil
-        }, ipv6Only: { false })
+        })
         XCTAssertEqual(resolver.nat64Addresses(of: "198.51.100.7", connectionDeadline: deadline), [])
     }
 }

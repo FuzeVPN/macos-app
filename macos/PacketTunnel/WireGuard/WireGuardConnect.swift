@@ -13,10 +13,143 @@ import Darwin
 import Foundation
 import os
 
+/// One uptime clock for both processes. Time spent in the provider queue
+/// consumes the attempt budget. A restore without a caller starts a new one.
+struct WireGuardDeadlines {
+    let attempts: UInt64
+    let finalSettings: UInt64
+    let cleanup: UInt64
+
+    init(replyBy: UInt64?, now: UInt64 = MonotonicClock.nowMs()) {
+        let reply = min(replyBy ?? UInt64.max, now + TunnelIPC.wireGuardReplyMs)
+        func beforeReply(_ reserve: UInt64) -> UInt64 { reply - min(reply, reserve) }
+        cleanup = beforeReply(5_000)
+        finalSettings = beforeReply(TunnelIPC.wireGuardSettingsMs + 5_000)
+        attempts = beforeReply(TunnelIPC.wireGuardReplyMs - TunnelIPC.wireGuardAttemptsMs)
+    }
+
+    struct Candidate {
+        let budget: UInt64
+        let deadline: UInt64
+
+        /// Both the handshake and traffic waits share this absolute limit.
+        func wait(windowMs: UInt64, solicit: () -> Void, read: () -> Bool, running: () -> Bool,
+                  nowMs: () -> UInt64 = MonotonicClock.nowMs, pause: (UInt64) -> Void) -> Bool {
+            let until = min(nowMs() + windowMs, deadline)
+            var nextProbe: UInt64 = 0
+            while running() {
+                let current = nowMs()
+                if current >= until { return false }
+                if current >= nextProbe {
+                    solicit()
+                    nextProbe = current + WireGuardController.solicitPeriodMs
+                }
+                let ready = read()
+                let afterRead = nowMs()
+                if afterRead >= until { return false }
+                if ready { return running() }
+                if !running() { return false }
+                pause(min(WireGuardController.pollMs, until - afterRead))
+            }
+            return false
+        }
+    }
+
+    /// Redistribute time saved by an earlier candidate over all those left.
+    func candidate(now: UInt64, remaining: Int) -> Candidate? {
+        guard remaining > 0, now < attempts else { return nil }
+        let budget = (attempts - now) / UInt64(remaining)
+        return budget > 0 ? Candidate(budget: budget, deadline: now + budget) : nil
+    }
+
+    static func settingsWait(until deadline: UInt64, now: UInt64 = MonotonicClock.nowMs()) -> TimeInterval {
+        let remaining = deadline - min(deadline, now)
+        return TimeInterval(min(TunnelIPC.wireGuardSettingsMs, remaining)) / 1000
+    }
+}
+
+/// Identity of the engine that passed the initial connection checks. A
+/// stopped engine can still answer status with the counters of its last read.
+struct WireGuardStartup {
+    let handle: Int32
+    let generation: UInt64
+
+    func accepts(_ sample: EngineStatus, currentHandle: Int32, currentGeneration: UInt64,
+                 now: UInt64, deadline: UInt64, cancelled: Bool) -> Bool {
+        !cancelled && now < deadline && handle >= 0 && currentHandle == handle && currentGeneration == generation &&
+            sample.stoppedCode == FuzeCode.ok && sample.handshake != 0
+    }
+
+    /// Validate first, then arbitrate with concurrent cancellation while
+    /// the controller still owns this engine. Only the winner can publish.
+    func commit(_ sample: EngineStatus, currentHandle: Int32, currentGeneration: UInt64,
+                now: UInt64, deadline: UInt64, cancelled: Bool, finish: () -> Bool) -> WireGuardFailure {
+        guard accepts(sample, currentHandle: currentHandle, currentGeneration: currentGeneration,
+                      now: now, deadline: deadline, cancelled: cancelled) else {
+            return cancelled ? .connectionCancelled : .serviceFailure
+        }
+        return finish() ? .none : .connectionCancelled
+    }
+
+    /// Go binds the proof to this handle and link, rearming the probe if
+    /// the utun goes down during startup. The first status sample can
+    /// already include its successful round trip.
+    static func amneziaProof(_ sample: EngineStatus) -> Bool {
+        sample.probePassed && sample.rxBytes > 0 && sample.txBytes > 0
+    }
+}
+
+/// A wake can renew the handshake while data is awaited. Compare the
+/// number of decrypted IP packets within one handshake. Raw RX also
+/// includes handshake responses and empty keepalives.
+struct WireGuardInitialTraffic {
+    var baseline: WireGuardPeerStats
+
+    mutating func hasResponse(_ sample: WireGuardPeerStats) -> Bool {
+        if !sample.sameHandshake(as: baseline) || sample.receivedIPPackets < baseline.receivedIPPackets {
+            baseline = sample
+            return false
+        }
+        return sample.handshake != 0 && sample.receivedIPPackets > baseline.receivedIPPackets
+    }
+}
+
+/// The first valid packet belongs to a particular handshake, even if a link
+/// cycle during DNS resolution leaves the handle and generation unchanged.
+struct WireGuardConnectedCandidate {
+    let startup: WireGuardStartup
+    let proof: WireGuardPeerStats
+
+    func finalSample(deadline: UInt64, read: () -> EngineStatus?, solicit: () -> Void,
+                     running: () -> Bool, nowMs: () -> UInt64 = MonotonicClock.nowMs,
+                     pause: (UInt64) -> Void) -> EngineStatus? {
+        guard running(), nowMs() < deadline, let first = read(), first.stoppedCode == FuzeCode.ok else { return nil }
+        let current = WireGuardPeerStats(first)
+        if current.handshake != 0, current.sameHandshake(as: proof),
+           current.receivedIPPackets >= proof.receivedIPPackets { return first }
+
+        // The socket might still be reopening, or a fresh handshake might
+        // already be visible. Require new traffic under one valid handshake.
+        let now = nowMs()
+        guard now < deadline else { return nil }
+        let slot = WireGuardDeadlines.Candidate(budget: deadline - now, deadline: deadline)
+        var traffic = WireGuardInitialTraffic(baseline: current)
+        var last: EngineStatus?
+        var stopped = false
+        let answered = slot.wait(windowMs: WireGuardController.initialTrafficWindowMs, solicit: solicit, read: {
+            guard let sample = read(), sample.stoppedCode == FuzeCode.ok else {
+                stopped = true
+                return false
+            }
+            last = sample
+            return traffic.hasResponse(WireGuardPeerStats(sample))
+        }, running: { !stopped && running() }, nowMs: nowMs, pause: pause)
+        return answered ? last : nil
+    }
+}
+
 extension WireGuardController {
-    static let connectionBudgetMs: UInt64 = 70_000
     static let amneziaWgBudgetMs: UInt64 = 60_000
-    static let cleanupReserveMs: UInt64 = 5_000
     static let handshakeWindowMs: UInt64 = 8_000
     static let initialTrafficWindowMs: UInt64 = 15_000
     static let pollMs: UInt64 = 100
@@ -71,15 +204,12 @@ extension WireGuardController {
         if let attempt = attempt, attempt.account != binding.account || attempt.clientPublicKey != binding.publicKey {
             return .failure(request.id, WireGuardFailure.keyUnavailable.error())
         }
-        let failure = runTunnel(configuration, secret: secret, stealth: attempt)
+        let failure = runTunnel(configuration, secret: secret, stealth: attempt, replyBy: request.wireGuardDeadlineMs)
         if failure != .none { return .failure(request.id, failure.error()) }
         // Included ranges of a family the tunnel does not carry are reported:
         // their routes enter the tunnel, which drops their traffic
         // (RoutePlanner.tunnelPlan).
-        let halves = configuration.allowedIps.flatMap { route -> [String] in
-            route == "0.0.0.0/0" ? ["0.0.0.0/1", "128.0.0.0/1"] : route == "::/0" ? ["::/1", "8000::/1"] : [route]
-        }
-        return .success(request.id, configuration.protection.split.connectReply(fullTunnel: halves))
+        return .success(request.id, configuration.protection.split.connectReply(fullTunnel: configuration.fullTunnel))
     }
 
     func connectAmneziaWg(_ request: TunnelRequest) -> TunnelReply {
@@ -92,7 +222,8 @@ extension WireGuardController {
             return .failure(request.id, WireGuardFailure.keyUnavailable.error())
         }
         defer { secret.wipe() }
-        let failure = runAmneziaWg(configuration, ipv4Only: configuration.protection.ipv4Only, secret: secret)
+        let failure = runAmneziaWg(configuration, ipv4Only: configuration.protection.ipv4Only, secret: secret,
+                                   replyBy: request.wireGuardDeadlineMs)
         if failure != .none { return .failure(request.id, failure.error(amneziaWg: true)) }
         lock.lock()
         amneziaWgCache = AmneziaWgCache(configuration: configuration, binding: binding)
@@ -143,7 +274,8 @@ extension WireGuardController {
             cached.configuration.protection = protection
             // AmneziaWG has no split tunnel.
             cached.configuration.protection.split = SplitTunnelPolicy()
-            let failure = runAmneziaWg(cached.configuration, ipv4Only: protection.ipv4Only, secret: key)
+            let failure = runAmneziaWg(cached.configuration, ipv4Only: protection.ipv4Only, secret: key,
+                                       replyBy: request.wireGuardDeadlineMs)
             if failure != .none { return .failure(request.id, failure.error(amneziaWg: true)) }
             lock.lock()
             amneziaWgCache = cached
@@ -165,7 +297,8 @@ extension WireGuardController {
         }
         defer { secret.wipe() }
         cached.configuration.protection = protection
-        let failure = runTunnel(cached.configuration, secret: secret, stealth: nil)
+        let failure = runTunnel(cached.configuration, secret: secret, stealth: nil,
+                                replyBy: request.wireGuardDeadlineMs)
         if failure != .none { return .failure(request.id, failure.error()) }
         lock.lock()
         reconnectCount += 1
@@ -177,16 +310,19 @@ extension WireGuardController {
 
     /// ConnectTunnel, then the failure cleanup when the attempt committed.
     private func runTunnel(_ configuration: WireGuardConfiguration, secret: SecretKey,
-                           stealth: StealthAttempt?) -> WireGuardFailure {
+                           stealth: StealthAttempt?, replyBy: UInt64?) -> WireGuardFailure {
+        let deadlines = WireGuardDeadlines(replyBy: replyBy)
+        guard MonotonicClock.nowMs() < deadlines.attempts else { return .serviceFailure }
         var committed = false
-        var failure = connectTunnel(configuration, secret: secret, stealth: stealth, committed: &committed)
+        var failure = connectTunnel(configuration, secret: secret, stealth: stealth,
+                                    deadlines: deadlines, committed: &committed)
         if failure != .none && committed {
-            failure = cleanUpFailedConnect(failure)
+            failure = cleanUpFailedConnect(failure, deadline: deadlines.cleanup)
         }
         return failure
     }
 
-    private func cleanUpFailedConnect(_ failure: WireGuardFailure) -> WireGuardFailure {
+    private func cleanUpFailedConnect(_ failure: WireGuardFailure, deadline: UInt64) -> WireGuardFailure {
         stopEngines()
         services.domainRoutes.clear()
         host.updatePeerHealth(nil)
@@ -196,15 +332,16 @@ extension WireGuardController {
         // The protection prepared for the attempt is kept (G-8: without the
         // kill switch the application then stops the session).
         host.updateSession(owner: services.sessionOwner(), phase: .standby, engineRunning: false)
-        if let error = enterStandbyAndWait() {
+        if let error = enterStandbyAndWait(deadline: deadline) {
             return .networkProtectionFailure(osError: WireGuardController.osError(of: error))
         }
         return failure
     }
 
     private func connectTunnel(_ configuration: WireGuardConfiguration, secret: SecretKey,
-                               stealth: StealthAttempt?, committed: inout Bool) -> WireGuardFailure {
-        let connectionDeadline = MonotonicClock.nowMs() + WireGuardController.connectionBudgetMs
+                               stealth: StealthAttempt?, deadlines: WireGuardDeadlines,
+                               committed: inout Bool) -> WireGuardFailure {
+        let connectionDeadline = deadlines.attempts
         guard configuration.isValid,
               let endpoint = WireGuardEndpoint.parse(configuration.endpoint),
               let ipv4Address = IpPrefix.parseInterfaceAddress(configuration.address) else {
@@ -221,21 +358,30 @@ extension WireGuardController {
 
         // Commit: take the session from every other engine, then arm the
         // standby protection of the new options.
-        committed = true
-        if services.isOpenVpnRunning() { services.stopOpenVpn() }
-        stopEngines()
-        services.domainRoutes.clear()
-        lock.lock()
-        amneziaWgCache = nil
-        if stealth != nil { reconnectCache = nil }
-        diagnosticPhase = "tunnel_start"
-        cleanupState = "not_requested"
-        lock.unlock()
-        services.options.current = protection
-        host.updateSession(owner: owner, phase: .standby, engineRunning: false)
-        if let error = enterStandbyAndWait() {
+        if cancellation.isRequested { return .connectionCancelled }
+        let previous = services.isOpenVpnRunning() ? TunnelOwner.openvpn : services.sessionOwner()
+        if let error = EngineHandoff.prepare(
+            from: previous, to: owner, publish: host.updateSession,
+            stop: {
+                if previous == .openvpn && !services.stopOpenVpn() { return false }
+                stopEngines()
+                services.domainRoutes.clear()
+                return true
+            }, configure: {
+                committed = true
+                lock.lock()
+                amneziaWgCache = nil
+                if stealth != nil { reconnectCache = nil }
+                diagnosticPhase = "tunnel_start"
+                cleanupState = "not_requested"
+                lock.unlock()
+                services.options.current = protection
+            }, armStandby: { enterStandbyAndWait(deadline: connectionDeadline) }
+        ) {
+            if error.code == "tunnel_active" { return .tunnelActive }
             return .networkProtectionFailure(osError: WireGuardController.osError(of: error))
         }
+        if cancellation.isRequested { return .connectionCancelled }
 
         // Endpoint candidates (PrepareWireGuardEndpoints) or the Stealth relay.
         var candidates: [String] = []
@@ -318,37 +464,33 @@ extension WireGuardController {
         lock.lock()
         diagnosticPhase = "addresses_apply"
         lock.unlock()
-        if let code = applySettingsAndWait(plan) {
+        if cancellation.isRequested { return .connectionCancelled }
+        if let code = applySettingsAndWait(plan, deadline: connectionDeadline) {
             return .networkProtectionFailure(osError: code)
         }
         guard let descriptor = host.utunFileDescriptor() else { return .serviceFailure }
 
-        // Candidates share one deadline and end early by the cleanup reserve.
-        let attemptsDeadline = connectionDeadline - WireGuardController.cleanupReserveMs
+        // The two waits of a candidate share its own part of the budget.
         let keepalive = stealth.map { Int64($0.transport.persistentKeepalive) } ?? WireGuardController.plainKeepaliveSeconds
         var failure: WireGuardFailure = .none
-        var connectedStats = WireGuardPeerStats()
         lock.lock()
         diagnosticPhase = "handshake"
         lock.unlock()
-        var connected = false
+        var connected: WireGuardConnectedCandidate?
         for (index, candidate) in candidates.enumerated() {
             let started = MonotonicClock.nowMs()
-            if started >= attemptsDeadline { break }
-            let budget = (attemptsDeadline - started) / UInt64(candidates.count - index)
-            if budget == 0 { break }
+            guard let slot = deadlines.candidate(now: started, remaining: candidates.count - index) else { break }
             let outcome = attemptCandidate(
-                candidate, index: index, count: candidates.count, budget: budget,
-                attemptsDeadline: attemptsDeadline, descriptor: descriptor,
+                candidate, index: index, count: candidates.count, slot: slot, descriptor: descriptor,
                 configuration: configuration, effectiveDns: effectiveDns, keepalive: keepalive,
-                secret: secret, owner: owner, failure: &failure, stats: &connectedStats)
+                secret: secret, owner: owner, failure: &failure, connected: &connected)
             if outcome == .connected {
-                connected = true
                 break
             }
             if outcome == .failed { break }
         }
-        if !connected { return failure == .none ? .handshakeFailure : failure }
+        guard let candidate = connected else { return failure == .none ? .handshakeFailure : failure }
+        let startup = candidate.startup
 
         // The listed names, before the session is announced, for the
         // applications that do not ask the system's resolver. Best effort,
@@ -358,7 +500,7 @@ extension WireGuardController {
         if !protection.split.domains.isEmpty {
             if cancellation.isRequested { return .connectionCancelled }
             let holding = RoutePlanner.holdsUntilLookup(protection)
-            let lookupDeadline = min(MonotonicClock.nowMs() + DirectResolver.lookupBudgetMs, attemptsDeadline)
+            let lookupDeadline = min(MonotonicClock.nowMs() + DirectResolver.lookupBudgetMs, connectionDeadline)
             let token = cancellation
             var connecting = domainContext
             connecting.cancelled = { token.isRequested }
@@ -366,7 +508,7 @@ extension WireGuardController {
             let settled = services.domainRoutes.resolve(connecting, deadline: lookupDeadline, settle: holding, apply: {
                 let domainPlan = RoutePlanner.tunnelPlan(protection, addressing: addressing,
                                                          learned: services.domainRoutes.prefixes)
-                guard let code = applySettingsAndWait(domainPlan) else { return true }
+                guard let code = applySettingsAndWait(domainPlan, deadline: deadlines.finalSettings) else { return true }
                 TunnelLog.wireguard.error("wireguard domain_routes_apply_failed")
                 services.trace.record(area: "wireguard", event: "domain_routes_failed")
                 refusal = code
@@ -376,12 +518,29 @@ extension WireGuardController {
             if holding && !settled { return .networkProtectionFailure(osError: refusal) }
         }
 
-        // Connected: activate peer health and the runtime.
-        let now = MonotonicClock.nowMs()
+        // The resolver and the last settings application may have outlived
+        // the engine. A fresh sample of this same handle is required.
+        if cancellation.isRequested { return .connectionCancelled }
+        guard let sample = candidate.finalSample(deadline: deadlines.finalSettings, read: {
+            try? FuzeEngine.status(startup.handle).get()
+        }, solicit: { FuzeEngine.solicit(startup.handle) }, running: {
+            !cancellation.isRequested && isGeneration(startup.generation)
+        }, pause: { _ = cancellation.waitUnlessCancelled(milliseconds: $0) }) else {
+            return cancellation.isRequested ? .connectionCancelled : .serviceFailure
+        }
         lock.lock()
+        let now = MonotonicClock.nowMs()
+        let result = startup.commit(sample, currentHandle: tunnelHandle, currentGeneration: generation,
+                                    now: now, deadline: deadlines.finalSettings, cancelled: cancellation.isRequested,
+                                    finish: { cancellation.finishSuccessfulConnect() })
+        guard result == .none else {
+            lock.unlock()
+            return result
+        }
         let expected = generation
-        activePeer.activate(publicKey: configuration.serverPublicKey, stats: connectedStats, nowMs: now)
+        activePeer.activate(publicKey: configuration.serverPublicKey, stats: WireGuardPeerStats(sample), nowMs: now)
         peerHealthy = true
+        lastStatus = sample
         connectedAt = now
         lastStatusAt = now
         diagnosticPhase = "completed"
@@ -411,10 +570,10 @@ extension WireGuardController {
 
     /// One candidate (the TryWireGuardEndpoints attempt of ConnectTunnel).
     private func attemptCandidate(
-        _ candidate: String, index: Int, count: Int, budget: UInt64, attemptsDeadline: UInt64,
+        _ candidate: String, index: Int, count: Int, slot: WireGuardDeadlines.Candidate,
         descriptor: Int32, configuration: WireGuardConfiguration, effectiveDns: [String],
         keepalive: Int64, secret: SecretKey, owner: TunnelOwner,
-        failure: inout WireGuardFailure, stats connectedStats: inout WireGuardPeerStats
+        failure: inout WireGuardFailure, connected: inout WireGuardConnectedCandidate?
     ) -> AttemptOutcome {
         let started = MonotonicClock.nowMs()
         var stage = "starting"
@@ -430,12 +589,10 @@ extension WireGuardController {
                 ("handshake", observation.stats.handshake != 0 ? "1" : "0"),
                 ("success", outcome == .connected ? "1" : "0"),
                 ("elapsed_ms", String(min(MonotonicClock.nowMs() &- started, 0xffff_ffff))),
-                ("budget_ms", String(min(budget, 0xffff_ffff))),
+                ("budget_ms", String(min(slot.budget, 0xffff_ffff))),
                 ("service_start_ms", String(min(serviceStartMs, 0xffff_ffff))),
                 ("handshake_wait_ms", String(min(handshakeWaitMs, 0xffff_ffff))),
                 ("stop_ms", String(min(stopMs, 0xffff_ffff))),
-                ("tx_bytes", String(min(observation.stats.tx, 0xffff_ffff))),
-                ("rx_bytes", String(min(observation.stats.rx, 0xffff_ffff))),
                 ("stats_reads", String(min(observation.reads, 0xffff_ffff))),
             ]
             services.trace.record(area: "wireguard", event: "connection_attempt_snapshot", fields: fields)
@@ -481,13 +638,14 @@ extension WireGuardController {
         lock.lock()
         tunnelHandle = handle
         activeKind = owner
+        let startup = WireGuardStartup(handle: handle, generation: generation)
         lock.unlock()
         renewPath(ifChangedFrom: boundInterface)
 
         // The utun was found before the start: the adapter is open.
         stage = "peer_ready"
         let waitStarted = MonotonicClock.nowMs()
-        let authenticated = waitForTraffic(handle, attemptsDeadline: attemptsDeadline, observation: observation)
+        let authenticated = waitForTraffic(handle, slot: slot, observation: observation)
         handshakeWaitMs = MonotonicClock.nowMs() &- waitStarted
         if !authenticated || cancellation.isRequested {
             // A cancelled candidate is cleaned up like a failed one; the
@@ -497,42 +655,25 @@ extension WireGuardController {
             failure = cancelled ? .connectionCancelled : .handshakeFailure
             return finish(cancelled ? .failed : .retry)
         }
-        connectedStats = observation.stats
+        connected = WireGuardConnectedCandidate(startup: startup, proof: observation.stats)
         stage = "connected"
         return finish(.connected)
     }
 
     // MARK: Waits (wireguard_endpoint.h)
 
-    /// WaitForWireGuardHandshake with the connect token as the sleep.
-    private func waitForHandshake(windowMs: UInt64, attemptDeadline: UInt64, solicit: () -> Void,
-                                  read: () -> Bool, running: () -> Bool) -> Bool {
-        let deadline = min(MonotonicClock.nowMs() + windowMs, attemptDeadline)
-        var nextProbe: UInt64 = 0
-        repeat {
-            let current = MonotonicClock.nowMs()
-            if current >= deadline { return false }
-            if current >= nextProbe {
-                solicit()
-                nextProbe = current + WireGuardController.solicitPeriodMs
-            }
-            if read() { return true }
-            if !running() { return false }
-            let afterRead = MonotonicClock.nowMs()
-            if afterRead >= deadline { return false }
-            _ = cancellation.waitUnlessCancelled(milliseconds: min(WireGuardController.pollMs, deadline - afterRead))
-        } while MonotonicClock.nowMs() < deadline
-        return false
-    }
-
-    /// One engine reading (ObserveWireGuardPeer).
+    /// A valid reading includes a zero handshake during a link transition.
+    /// The traffic wait must see that transition to invalidate its baseline.
     private func observe(_ handle: Int32, _ observation: PeerObservation) -> Bool {
         switch FuzeEngine.status(handle) {
         case .success(let sample):
-            if sample.stoppedCode != FuzeCode.ok { observation.stopped = true }
+            if sample.stoppedCode != FuzeCode.ok {
+                observation.stopped = true
+                return false
+            }
             observation.stats = WireGuardPeerStats(sample)
             observation.reads += 1
-            return sample.handshake != 0
+            return true
         case .failure(let error):
             if error.code == FuzeCode.unknownHandle { observation.stopped = true }
             return false
@@ -541,22 +682,20 @@ extension WireGuardController {
 
     /// WaitForWireGuardTraffic: a handshake, then received traffic under
     /// that same handshake.
-    private func waitForTraffic(_ handle: Int32, attemptsDeadline: UInt64,
+    private func waitForTraffic(_ handle: Int32, slot: WireGuardDeadlines.Candidate,
                                 observation: PeerObservation) -> Bool {
         let solicit = { FuzeEngine.solicit(handle) }
         let running = { () -> Bool in
             !self.cancellation.isRequested && !observation.stopped
         }
-        guard waitForHandshake(windowMs: WireGuardController.handshakeWindowMs, attemptDeadline: attemptsDeadline,
-                               solicit: solicit, read: { self.observe(handle, observation) },
-                               running: running) else { return false }
-        let first = observation.stats
-        guard running() else { return false }
-        return waitForHandshake(windowMs: WireGuardController.initialTrafficWindowMs,
-                                attemptDeadline: attemptsDeadline, solicit: solicit, read: {
-            self.observe(handle, observation) &&
-                observation.stats.handshake == first.handshake && observation.stats.rx > first.rx
-        }, running: running)
+        let pause = { (ms: UInt64) in _ = self.cancellation.waitUnlessCancelled(milliseconds: ms) }
+        guard slot.wait(windowMs: WireGuardController.handshakeWindowMs, solicit: solicit, read: {
+            self.observe(handle, observation) && observation.stats.handshake != 0
+        }, running: running, pause: pause) else { return false }
+        var traffic = WireGuardInitialTraffic(baseline: observation.stats)
+        return slot.wait(windowMs: WireGuardController.initialTrafficWindowMs, solicit: solicit, read: {
+            self.observe(handle, observation) && traffic.hasResponse(observation.stats)
+        }, running: running, pause: pause)
     }
 
     // MARK: Stealth relay
@@ -636,39 +775,48 @@ extension WireGuardController {
     }
 
     private func runAmneziaWg(_ configuration: AmneziaWgConfiguration, ipv4Only: Bool,
-                              secret: SecretKey) -> WireGuardFailure {
+                              secret: SecretKey, replyBy: UInt64?) -> WireGuardFailure {
+        let now = MonotonicClock.nowMs()
+        let deadlines = WireGuardDeadlines(replyBy: replyBy, now: now)
+        let deadline = min(now + WireGuardController.amneziaWgBudgetMs, deadlines.attempts)
+        guard now < deadline else { return .serviceFailure }
         var committed = false
-        var failure = connectAmneziaWgEngine(configuration, ipv4Only: ipv4Only, secret: secret, committed: &committed)
+        var failure = connectAmneziaWgEngine(configuration, ipv4Only: ipv4Only, secret: secret,
+                                             deadline: deadline, committed: &committed)
         if failure != .none && committed {
-            failure = cleanUpFailedConnect(failure)
+            failure = cleanUpFailedConnect(failure, deadline: deadlines.cleanup)
         }
         return failure
     }
 
     /// ConnectAmneziaWg.
     private func connectAmneziaWgEngine(_ configuration: AmneziaWgConfiguration, ipv4Only: Bool,
-                                        secret: SecretKey, committed: inout Bool) -> WireGuardFailure {
+                                        secret: SecretKey, deadline: UInt64, committed: inout Bool) -> WireGuardFailure {
         if services.isOpenVpnRunning() { return .tunnelActive }
         guard let ipv4Address = IpPrefix.parseInterfaceAddress(configuration.address) else {
             return .awgConfiguration
         }
         var protection = configuration.protection
         protection.ipv4Only = ipv4Only
-        let deadline = MonotonicClock.nowMs() + WireGuardController.amneziaWgBudgetMs
 
-        committed = true
-        stopEngines()
-        // AmneziaWG has no split tunnel: whatever a previous WireGuard tunnel
-        // learned is removed.
-        services.domainRoutes.clear()
-        lock.lock()
-        reconnectCache = nil
-        diagnosticPhase = "tunnel_start"
-        cleanupState = "not_requested"
-        lock.unlock()
-        services.options.current = protection
-        host.updateSession(owner: .amneziawg, phase: .standby, engineRunning: false)
-        if let error = enterStandbyAndWait() {
+        if cancellation.isRequested { return .connectionCancelled }
+        if let error = EngineHandoff.prepare(
+            from: services.sessionOwner(), to: .amneziawg, publish: host.updateSession,
+            stop: {
+                // A previous Stealth relay can take time to stop. AmneziaWG
+                // also never keeps domains learned by the earlier tunnel.
+                stopForHandoff()
+                return true
+            }, configure: {
+                committed = true
+                lock.lock()
+                reconnectCache = nil
+                diagnosticPhase = "tunnel_start"
+                cleanupState = "not_requested"
+                lock.unlock()
+                services.options.current = protection
+            }, armStandby: { enterStandbyAndWait(deadline: deadline) }
+        ) {
             return .networkProtectionFailure(osError: WireGuardController.osError(of: error))
         }
         if cancellation.isRequested { return .connectionCancelled }
@@ -687,7 +835,8 @@ extension WireGuardController {
         lock.lock()
         diagnosticPhase = "addresses_apply"
         lock.unlock()
-        if applySettingsAndWait(plan) != nil { return .awgAdapterConfig }
+        if applySettingsAndWait(plan, deadline: deadline) != nil { return .awgAdapterConfig }
+        if cancellation.isRequested { return .connectionCancelled }
         guard let descriptor = host.utunFileDescriptor() else { return .awgAdapterCreate }
 
         var profile = EngineProfile.amneziaWg(privateKey: secret.privateKey, configuration: configuration,
@@ -708,11 +857,11 @@ extension WireGuardController {
         lock.lock()
         tunnelHandle = handle
         activeKind = .amneziawg
+        let startup = WireGuardStartup(handle: handle, generation: generation)
         diagnosticPhase = "handshake"
         lock.unlock()
         renewPath(ifChangedFrom: boundInterface)
 
-        var initial: WireGuardPeerStats?
         var last: EngineStatus?
         var window = StartupWindow()
         while MonotonicClock.nowMs() < deadline && !cancellation.isRequested {
@@ -728,14 +877,19 @@ extension WireGuardController {
             }
             last = sample
             let stats = WireGuardPeerStats(sample)
-            let first = initial ?? stats
-            if initial == nil { initial = stats }
             let nowUnix = WireGuardController.unixSeconds()
             let fresh = stats.handshake >= startedAt && stats.handshake <= nowUnix + 1
             if window.expired(MonotonicClock.nowMs(), freshHandshake: fresh) { break }
-            if fresh && sample.probePassed && stats.rx > first.rx && stats.tx > first.tx {
-                let now = MonotonicClock.nowMs()
+            if fresh && WireGuardStartup.amneziaProof(sample) {
                 lock.lock()
+                let now = MonotonicClock.nowMs()
+                let result = startup.commit(sample, currentHandle: tunnelHandle, currentGeneration: generation,
+                                            now: now, deadline: deadline, cancelled: cancellation.isRequested,
+                                            finish: { cancellation.finishSuccessfulConnect() })
+                guard result == .none else {
+                    lock.unlock()
+                    return result
+                }
                 activePeer.activate(publicKey: configuration.serverPublicKey, stats: stats, nowMs: now)
                 peerHealthy = true
                 lastStatus = sample

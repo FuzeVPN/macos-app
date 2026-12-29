@@ -23,9 +23,12 @@
 # Options:
 #   --initialize   download and verify the locked module graph, then stop
 #   --offline      never download (same as FUZE_OFFLINE=1)
-#   --test         run go vet and the engine tests (patched Xray, host
+#   --test         run go vet and the engine tests (-race, patched Xray, host
 #                  architecture) before building
 #   --test-only    run the tests and stop
+#   --with-patched-sources COMMAND [ARGS...]
+#                  run a Go tool in the checkout with the verified Xray
+#                  replacement and build tag, leaving go.mod untouched
 #   --force        rebuild even when the stamp matches the inputs
 #
 # The linking target needs: -lfuzeengine -framework CoreFoundation
@@ -37,13 +40,21 @@ initialize=0
 run_tests=0
 build=1
 force=0
+from_xcode=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --initialize) initialize=1 ;;
     --offline) export FUZE_OFFLINE=1 ;;
     --test) run_tests=1 ;;
     --test-only) run_tests=1; build=0 ;;
+    --with-patched-sources)
+      shift
+      [[ $# -gt 0 ]] || fuze_die "missing command for --with-patched-sources"
+      [[ "$initialize$run_tests$force$from_xcode" == 0000 ]] || fuze_die "choose only one engine operation"
+      build=0
+      break ;;
     --force) force=1 ;;
+    --from-xcode) from_xcode=1 ;;
     *) fuze_die "unknown option $1" ;;
   esac
   shift
@@ -63,22 +74,18 @@ patch="$FUZE_ROOT/$(fuze_pin xray.patch)"
 notices_dir="$FUZE_ROOT/build/notices/fuzeengine"
 library="$FUZE_NATIVE_DIR/lib/libfuzeengine.a"
 header="$FUZE_NATIVE_DIR/include/fuzeengine.h"
-stamp_file="$FUZE_NATIVE_DIR/lib/.fuzeengine.stamp"
 
-case "$(uname -m)" in
-  arm64) go_host=arm64 ;;
-  x86_64) go_host=amd64 ;;
-  *) fuze_die "unsupported build host $(uname -m)" ;;
-esac
+host_arch="$(fuze_host_arch)"
+go_host="$(fuze_go_arch "$host_arch")"
 
 # The pinned Go SDK installed by tools/bootstrap-macos.sh, nothing else.
 [[ -x "$go" ]] || fuze_die "Go $go_version is missing: run tools/bootstrap-macos.sh"
 [[ "$(cat "$goroot/.fuze-archive-sha256" 2>/dev/null)" == "$(fuze_pin "go.darwin.$go_host.hash")" ]] \
   || fuze_die "$goroot was not installed from the pinned archive: run tools/bootstrap-macos.sh"
 
-# Do not inherit machine-specific Go settings. Downloads are verified by
-# go.sum (-mod=readonly); GOSUMDB only matters for modules go.sum lacks,
-# which -mod=readonly refuses anyway.
+# Do not inherit machine-specific Go settings. "go mod download" ignores
+# -mod=readonly and can consult the checksum service even with GOPROXY=off.
+# Validate both sums of each requirement before any download command.
 unset GOFLAGS GOEXPERIMENT GOPRIVATE GONOPROXY GONOSUMDB GOINSECURE GOBIN GODEBUG \
   GOOS GOARCH GOARM64 GOAMD64 CGO_ENABLED CGO_CFLAGS CGO_CPPFLAGS CGO_CXXFLAGS CGO_LDFLAGS CC CXX
 export GOROOT="$goroot" GOENV=off GOWORK=off GOTOOLCHAIN=local
@@ -87,7 +94,7 @@ export GOCACHE="$FUZE_TOOLCHAIN/go-build-cache"
 export GOFLAGS=-mod=readonly GOSUMDB=sum.golang.org GONOPROXY=none GONOSUMDB=none
 export GOAMD64=v1 GOARM64=v8.0
 if [[ "${FUZE_OFFLINE:-0}" == "1" ]]; then
-  export GOPROXY=off
+  export GOPROXY=off GOSUMDB=off
 else
   export GOPROXY=https://proxy.golang.org
 fi
@@ -106,6 +113,42 @@ architectures=()
 while read -r arch; do architectures+=("$arch"); done < <(fuze_architectures)
 [[ ${#architectures[@]} -gt 0 ]] || fuze_die "no architecture to build"
 
+# Xcode links after this phase returns. Keep its input in its own build
+# configuration, where a simultaneous command-line build cannot replace it.
+# A single-slice Debug build must not overwrite the universal release notices.
+xcode_dir=""
+if [[ "$from_xcode" == 1 ]]; then
+  xcode_dir="$(fuze_xcode_native_dir)"
+  mkdir -p "$xcode_dir"
+  if [[ ${#architectures[@]} == 1 ]]; then
+    FUZE_NATIVE_DIR="$xcode_dir"
+    library="$xcode_dir/lib/libfuzeengine.a"
+    header="$xcode_dir/include/fuzeengine.h"
+    notices_dir="$xcode_dir/notices/fuzeengine"
+    xcode_dir=""
+  fi
+fi
+
+stamp_tool="$FUZE_ROOT/tools/lib/native_stamp.py"
+engine_stamp() {
+  /usr/bin/python3 -I -B "$stamp_tool" "$FUZE_NATIVE_DIR" "$inputs" "${architectures[*]}" \
+    --engine-notices "$notices_dir" --xcode "$xcode_dir" "$@"
+}
+
+# Keep the check, replacement of all outputs and publication of the stamp
+# in one critical section. A locked reader sees one complete generation.
+if [[ "$build" == 1 && "$initialize" == 0 ]]; then
+  fuze_lock_native
+  fuze_prepare_native_output "$FUZE_NATIVE_DIR"
+  if [[ -n "$xcode_dir" ]]; then
+    fuze_prepare_native_output "$xcode_dir"
+  fi
+  [[ ! -L "$FUZE_ROOT/build/notices" && ! -L "$notices_dir" ]] || fuze_die "symbolic link in native notices"
+fi
+pins_tool="$FUZE_ROOT/tools/lib/engine_pins.py"
+requirements="$(/usr/bin/python3 -I "$pins_tool" "$FUZE_PINS" "$go")" \
+  || fuze_die "engine dependency pins could not be verified"
+
 # Everything that determines the library (tests do not). A matching stamp
 # skips the build.
 inputs="$(
@@ -115,16 +158,22 @@ inputs="$(
     "$cc" --version | sed -n 1p
     # The notices depend on the tool, its review, and the two guides it checks.
     for file in "$FUZE_ROOT/tools/build-engine.sh" "$FUZE_ROOT/tools/lib/common.sh" "$FUZE_ROOT/licenses/GPL-3.0.txt" \
+                "$FUZE_PINS" "$pins_tool" "$stamp_tool" "$FUZE_ROOT/tools/check-engine.py" \
                 "$FUZE_ROOT/tools/engine-notices.py" "$FUZE_ROOT"/tools/engine-notices/* \
                 "$FUZE_ROOT/LICENSING.md" "$FUZE_ROOT/THIRD_PARTY_NOTICES.md" \
                 go.mod go.sum include/fuzeengine.h "$patch" *.go; do
       case "$file" in (*_test.go) continue ;; esac
-      printf '%s %s\n' "$(fuze_sha256 "$file")" "$(basename "$file")"
+      digest="$(fuze_sha256 "$file")" || exit 1
+      printf '%s %s\n' "$digest" "$(basename "$file")"
     done
   } | shasum -a 256 | awk '{print $1}'
 )"
-if [[ "$initialize" == "0" && "$force" == "0" && "$run_tests" == "0" && -f "$library" && -f "$header" \
-      && -d "$notices_dir" && "$(cat "$stamp_file" 2>/dev/null)" == "$inputs" ]]; then
+if [[ "$build" == 1 && "$initialize" == "0" && "$force" == "0" && "$run_tests" == "0" && -s "$library" && -s "$header" \
+      && -s "$notices_dir/fuzeengine-NOTICES.txt" ]] \
+    && cmp -s include/fuzeengine.h "$header" \
+    && cmp -s "$patch" "$notices_dir/Xray-core-FuzeVPN.patch" \
+    && cmp -s "$FUZE_ROOT/licenses/GPL-3.0.txt" "$notices_dir/GPL-3.0.txt" \
+    && engine_stamp; then
   fuze_log "Go engine is up to date"
   exit 0
 fi
@@ -138,13 +187,7 @@ fi
 while read -r module version; do
   actual="$("$go" list -m -f '{{.Version}}' "$module")" || fuze_die "could not resolve $module"
   [[ "$actual" == "$version" ]] || fuze_die "go.mod requires $module $actual, pinned $version"
-done < <(/usr/bin/python3 -I - "$FUZE_PINS" <<'PY'
-import json, sys
-pins = json.load(open(sys.argv[1]))
-for module, version in pins["go_modules"]["require"].items():
-    print(module, version)
-PY
-)
+done <<<"$requirements"
 [[ "$("$go" list -m -f '{{.Version}}' "$xray_module")" == "$xray_version" ]] \
   || fuze_die "go.mod does not pin $xray_module $xray_version"
 amneziawg_version="$("$go" list -m -f '{{.Version}}' github.com/amnezia-vpn/amneziawg-go/v3)"
@@ -193,16 +236,22 @@ chmod -R u+w "$stage/xray"
   GIT_CEILING_DIRECTORIES="$(dirname "$stage")" \
     git -c core.autocrlf=false apply --unidiff-zero --directory=xray "$patch"
 ) || fuze_die "xray-macos.patch does not apply to $xray_module $xray_version"
-while read -r file expected; do
-  actual="$(fuze_sha256 "$stage/xray/$file")"
-  [[ "$actual" == "$expected" ]] || fuze_die "patched Xray file $file has SHA-256 $actual, pinned $expected"
-done < <(/usr/bin/python3 -I - "$FUZE_PINS" <<'PY'
-import json, sys
-pins = json.load(open(sys.argv[1]))
-for path, digest in sorted(pins["xray"]["patched_files_sha256"].items()):
-    print(path, digest)
-PY
-)
+/usr/bin/python3 -I "$pins_tool" "$FUZE_PINS" "$go" "$stage/xray" \
+  || fuze_die "could not verify patched Xray files"
+
+if [[ $# -gt 0 ]]; then
+  # Keep first-party source paths under macos/engine for the analysis tools.
+  # The alternate module and its matching .sum live only for this command.
+  cp go.mod "$stage/engine.mod"
+  cp go.sum "$stage/engine.sum"
+  "$go" mod edit -modfile="$stage/engine.mod" -replace="$xray_module=$stage/xray"
+  export PATH="$goroot/bin:$PATH" GOOS=darwin GOARCH="$go_host" CGO_ENABLED=1
+  export GOFLAGS="-mod=readonly -tags=fuzevpn_xray_patched '-modfile=$stage/engine.mod'"
+  export FUZE_XRAY_SOURCE="$stage/xray"
+  /usr/bin/python3 -I -B "$FUZE_ROOT/tools/check-engine.py" sources "$FUZE_XRAY_SOURCE"
+  "$@"
+  exit 0
+fi
 
 for file in *.go; do
   case "$file" in *_test.go) [[ "$run_tests" == "1" ]] || continue ;; esac
@@ -226,13 +275,32 @@ if [[ "$run_tests" == "1" ]]; then
   fuze_log "Testing the engine (darwin/$go_host, patched Xray $stealth_build)"
   GOOS=darwin GOARCH=$go_host CGO_ENABLED=1 "$go" vet -tags fuzevpn_xray_patched ./...
   # In a test binary the package under test keeps its import path.
-  GOOS=darwin GOARCH=$go_host CGO_ENABLED=1 "$go" test -count=1 -tags fuzevpn_xray_patched \
-    -ldflags="-X $(fuze_pin go_modules.module).stealthBuild=$stealth_build" ./...
+  module="$(fuze_pin go_modules.module)"
+  report="$FUZE_ROOT/build/engine-tests-$go_host.jsonl"
+  # Concurrent --test-only invocations share no build lock. Check our own
+  # stream, then publish the complete report in one rename, even on failure.
+  events="$stage/events.jsonl"
+  result=0
+  GOOS=darwin GOARCH=$go_host CGO_ENABLED=1 "$go" test -race -count=1 -json \
+    -tags fuzevpn_xray_patched -ldflags="-X $module.stealthBuild=$stealth_build" ./... > "$events" || result=$?
+  /usr/bin/python3 -I -B "$FUZE_ROOT/tools/check-engine.py" tests "$module" < "$events" || result=$?
+  if [[ "$result" != 0 ]]; then cat "$events" >&2; fi
+  mv -f "$events" "$report"
+  [[ "$result" == 0 ]] || fuze_die "patched engine tests failed"
+  # Negative control: an absent linker stamp must fail the positive test
+  # explicitly, even though the same test is skipped on unpatched modules.
+  if GOOS=darwin GOARCH=$go_host CGO_ENABLED=1 "$go" test -race -count=1 \
+      -tags fuzevpn_xray_patched -run '^TestStampedRelayLifecycle$' . > "$stage/unstamped.log" 2>&1 ||
+      ! grep -Fq 'patched Xray requires a matching Stealth stamp' "$stage/unstamped.log"; then
+    cat "$stage/unstamped.log" >&2
+    fuze_die "the patched engine's missing-stamp control did not fail as expected"
+  fi
+  fuze_log "Patched engine race tests passed ($report)"
   [[ "$build" == "1" ]] || exit 0
 fi
 
 # A build that stops half-way must not leave a stamp that matches its inputs.
-rm -f "$stamp_file"
+rm -f "$FUZE_NATIVE_DIR/lib/.fuzeengine.stamp"
 
 # One c-archive per architecture, then one universal library.
 work="$stage/out"
@@ -269,6 +337,7 @@ PY
 )
 [[ ${#exports[@]} -eq 25 ]] || fuze_die "unexpected function list in fuzeengine.h"
 cat > "$work/link-check.c" <<'C'
+#include <stdio.h>
 #include "fuzeengine.h"
 int main(void) {
   void *const functions[] = {
@@ -281,7 +350,12 @@ int main(void) {
     (void *)fuze_split_outbound, (void *)fuze_split_next, (void *)fuze_split_done,
     (void *)fuze_split_take, (void *)fuze_split_close,
   };
-  return functions[0] == 0;
+  fuze_set_logger(NULL, NULL);
+  char *info = fuze_engine_info();
+  if (!info) return 1;
+  int result = puts(info);
+  fuze_free(info);
+  return functions[0] == 0 || result == EOF;
 }
 C
 for arch in "${architectures[@]}"; do
@@ -293,6 +367,10 @@ for arch in "${architectures[@]}"; do
     -Iinclude "$work/link-check.c" "$work/libfuzeengine.a" \
     -framework CoreFoundation -framework Security -lresolv -o "$work/link-check-$arch" \
     || fuze_die "fuzeengine.h does not link against libfuzeengine.a ($arch)"
+  if [[ "$(fuze_go_arch "$arch")" == "$go_host" ]]; then
+    "$work/link-check-$arch" | /usr/bin/python3 -I -B "$FUZE_ROOT/tools/check-engine.py" info "$stealth_build" \
+      || fuze_die "unverified Stealth version in libfuzeengine.a ($arch)"
+  fi
 done
 
 # Notices of everything linked: Go, every module, and the Xray changes.
@@ -332,13 +410,16 @@ mkdir -p "$work/notices"
 cp "$patch" "$work/notices/Xray-core-FuzeVPN.patch"
 cp "$FUZE_ROOT/licenses/GPL-3.0.txt" "$work/notices/GPL-3.0.txt"
 # Replaced only once complete: a failed check keeps the previous notices.
-rm -rf "$notices_dir"
-mkdir -p "$(dirname "$notices_dir")"
-mv "$work/notices" "$notices_dir"
+mkdir -p "$notices_dir"
+for notice in "$work/notices"/*; do
+  destination="$notices_dir/${notice##*/}"
+  [[ ! -d "$destination" && ! -L "$destination" ]] || fuze_die "invalid native notice $destination"
+  mv "$notice" "$destination"
+done
 
 mkdir -p "$(dirname "$library")" "$(dirname "$header")"
 cp "$work/libfuzeengine.a" "$library.partial"
 mv "$library.partial" "$library"
 cp include/fuzeengine.h "$header"
-printf '%s\n' "$inputs" > "$stamp_file"
+engine_stamp --write
 fuze_log "libfuzeengine.a ($(lipo -archs "$library")) and fuzeengine.h in $FUZE_NATIVE_DIR"

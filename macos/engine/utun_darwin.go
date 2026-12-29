@@ -19,7 +19,7 @@ import (
 // non-blocking before os.NewFile: the file is then pollable (and its Fd
 // method leaves it non-blocking), and the poller's read deadline wakes an
 // idle read for the engine's own DNS questions (dnstap.go). The interface
-// lookup below only checks that the utun exists.
+// lookup below also supplies the initial link state of the existing utun.
 func openUtun(fd int32) (tun.Device, error) {
 	if fd < 0 {
 		return nil, errors.New("invalid descriptor")
@@ -51,5 +51,5 @@ func openUtun(fd int32) (tun.Device, error) {
 		device.Close()
 		return nil, errors.New("utun interface not found")
 	}
-	return device, nil
+	return &attachedUtun{Device: device, up: iface.Flags&net.FlagUp != 0}, nil
 }

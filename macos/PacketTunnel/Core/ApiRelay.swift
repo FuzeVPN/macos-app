@@ -119,7 +119,12 @@ struct ApiRelayTargets {
 
     var ordered: [String] {
         let untried = addresses.filter { $0 != working && !failing.contains($0) }
-        return (working.map { [$0] } ?? []) + untried + failing
+        let ranked = (working.map { [$0] } ?? []) + untried + failing
+        // DirectResolver puts an IPv6 address ahead of an IPv4 one only
+        // on a path without IPv4. A success on the old path cannot take
+        // precedence over that, even if its reply arrives after refresh.
+        guard addresses.first?.contains(":") == true else { return ranked }
+        return ranked.filter { $0.contains(":") } + ranked.filter { !$0.contains(":") }
     }
 
     mutating func replace(with newAddresses: [String]) {
@@ -142,6 +147,28 @@ struct ApiRelayTargets {
     }
 }
 
+/// Idle time uses the same monotonic clock as the dispatch timer. A clock
+/// adjustment must neither abort a request nor keep a silent pair alive.
+struct ApiRelayActivity {
+    private static let idleTimeoutMs: UInt64 = 60_000
+    private let nowMs: () -> UInt64
+    private var lastActivityMs: UInt64
+
+    init(nowMs: @escaping () -> UInt64 = MonotonicClock.nowMs) {
+        self.nowMs = nowMs
+        lastActivityMs = nowMs()
+    }
+
+    mutating func record() {
+        lastActivityMs = nowMs()
+    }
+
+    var idle: Bool {
+        let now = nowMs()
+        return now >= lastActivityMs && now - lastActivityMs >= ApiRelayActivity.idleTimeoutMs
+    }
+}
+
 final class ApiRelay {
     /// Connections of the application.
     private static let maximumPairs = 16
@@ -150,7 +177,6 @@ final class ApiRelay {
     private static let greetingTimeout: TimeInterval = 5
     /// Per address. The application gives up on a connection after 10 s.
     private static let connectTimeout: TimeInterval = 3
-    private static let idleTimeout: TimeInterval = 60
     private static let chunk = 65536
     private static let apiPort: Network.NWEndpoint.Port = 443
 
@@ -161,7 +187,10 @@ final class ApiRelay {
         var greeting: [UInt8] = []
         var admitted = false
         var connected = false
-        var lastActivity = Date()
+        /// A TCP handshake says nothing about whether the server will
+        /// answer the ClientHello. Only its first bytes earn preference.
+        var awaitingReply: String?
+        var activity = ApiRelayActivity()
         var closed = false
         var inboundFinished = false
         var outboundFinished = false
@@ -361,7 +390,7 @@ final class ApiRelay {
         }
         waiting.removeAll { $0 === pair }
         pair.admitted = true
-        pair.lastActivity = Date()
+        pair.activity.record()
         connect(pair, addresses: targets.ordered[...])
     }
 
@@ -380,7 +409,7 @@ final class ApiRelay {
             switch state {
             case .ready:
                 if !pair.connected {
-                    self.targets.answered(address)
+                    pair.awaitingReply = address
                     self.splice(pair, outbound)
                 }
             case .waiting, .failed:
@@ -416,7 +445,13 @@ final class ApiRelay {
     /// Sends the ClientHello on, then every byte both ways.
     private func splice(_ pair: Pair, _ outbound: NWConnection) {
         pair.connected = true
-        pair.lastActivity = Date()
+        pair.activity.record()
+        // A slow first reply affects only the next connection. The current
+        // stream continues, and no part of it is replayed by the relay.
+        queue.asyncAfter(deadline: .now() + ApiRelay.connectTimeout) { [weak self, weak pair] in
+            guard let self = self, let pair = pair, !pair.closed, let address = pair.awaitingReply else { return }
+            self.targets.failed(address)
+        }
         let hello = Data(pair.greeting.dropFirst(ApiRelayGreeting.tokenBytes))
         pair.greeting = []
         outbound.send(content: hello, completion: .contentProcessed { [weak self, weak pair] error in
@@ -435,7 +470,11 @@ final class ApiRelay {
             [weak self, weak pair] data, _, isComplete, error in
             guard let self = self, let pair = pair, !pair.closed else { return }
             if let data = data, !data.isEmpty {
-                pair.lastActivity = Date()
+                if !inbound, let address = pair.awaitingReply {
+                    pair.awaitingReply = nil
+                    self.targets.answered(address)
+                }
+                pair.activity.record()
                 destination.send(content: data, completion: .contentProcessed { [weak self, weak pair] sendError in
                     guard let self = self, let pair = pair else { return }
                     if sendError != nil {
@@ -447,7 +486,7 @@ final class ApiRelay {
             } else if !isComplete && error == nil {
                 self.pump(from: source, to: destination, pair: pair, inbound: inbound)
             }
-            if error != nil {
+            if error != nil || (!inbound && isComplete && pair.awaitingReply != nil) {
                 self.close(pair)
                 return
             }
@@ -464,6 +503,7 @@ final class ApiRelay {
     private func close(_ pair: Pair) {
         guard !pair.closed else { return }
         pair.closed = true
+        if let address = pair.awaitingReply { targets.failed(address) }
         pair.inbound.stateUpdateHandler = nil
         pair.outbound?.stateUpdateHandler = nil
         pair.inbound.cancel()
@@ -479,8 +519,7 @@ final class ApiRelay {
         timer.schedule(deadline: .now() + 15, repeating: 15)
         timer.setEventHandler { [weak self] in
             guard let self = self else { return }
-            let limit = Date().addingTimeInterval(-ApiRelay.idleTimeout)
-            for pair in Array(self.pairs.values) where pair.lastActivity < limit {
+            for pair in Array(self.pairs.values) where pair.activity.idle {
                 self.close(pair)
             }
         }

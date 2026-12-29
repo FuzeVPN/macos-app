@@ -139,7 +139,7 @@ void main() {
     await mount(tester, app);
     final seen = <String>{};
     for (final (preference, opening) in [
-      (VpnProtocolPreference.automatic, 'Recommandé.'),
+      (VpnProtocolPreference.automatic, 'FuzeVPN privilégie le dernier protocole'),
       (VpnProtocolPreference.wireGuard, 'Le plus rapide.'),
       (VpnProtocolPreference.openVpn, 'La valeur sûre.'),
       (VpnProtocolPreference.amneziaWg, 'Pour les réseaux qui bloquent WireGuard.'),
@@ -152,8 +152,12 @@ void main() {
         find.byKey(const ValueKey('protocol-description')),
       );
       expect(description.data, startsWith(opening));
-      // An advantage, never the order in which protocols are tried.
+      // Automatic does not promise a fixed fallback order or a speed test.
       expect(description.data, isNot(contains(', puis ')));
+      if (preference == VpnProtocolPreference.automatic) {
+        expect(description.data, contains('premier qui fonctionne'));
+        expect(description.data, isNot(contains('rapide')));
+      }
       seen.add(description.data!);
     }
     expect(seen, hasLength(5));

@@ -16,6 +16,17 @@ const protectionInformation =
     'La préparation continue. Internet reste bloqué jusqu’à la connexion ou à l’arrêt des protections.';
 
 class ConnectionUxController extends AppController {
+  @override
+  NetworkProtectionStatus? appliedTunnel;
+
+  @override
+  bool runtimeVerificationPending = false;
+
+  void loseVerification() {
+    runtimeVerificationPending = true;
+    notifyListeners();
+  }
+
   ConnectionUxController() {
     isInitialized = true;
     isLoadingLocations = false;
@@ -194,20 +205,41 @@ void main() {
       mode: SplitTunnelMode.include,
       includedRanges: [range],
     );
-    for (final (settings, partial) in [
-      (inclusion, true),
-      (inclusion.copyWith(includedRanges: const []), false),
-      (inclusion.copyWith(enabled: false), false),
-      (
-        inclusion.copyWith(
-          mode: SplitTunnelMode.exclude,
-          excludedRanges: [range],
-        ),
-        false,
-      ),
+    final exclusion = SplitTunnelSettings.disabled.copyWith(
+      enabled: true,
+      excludedRanges: [range],
+    );
+    final lan = SplitTunnelSettings.disabled.copyWith(
+      enabled: true,
+      allowLocalNetwork: true,
+    );
+    tester.view
+      ..physicalSize = const Size(1200, 4000)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    for (final (settings, mode) in [
+      (inclusion, 'include'),
+      (inclusion.copyWith(includedRanges: const []), 'off'),
+      (inclusion.copyWith(enabled: false), 'off'),
+      (exclusion, 'exclude'),
+      (lan, 'exclude'),
+      // Restored rules can differ from those for the next connection.
+      (exclusion, 'include'),
+      (inclusion, 'exclude'),
+      (inclusion, 'off'),
     ]) {
+      final partial = mode != 'off';
       final app = ConnectionUxController()
         ..splitTunnel = settings
+        ..appliedTunnel = NetworkProtectionStatus(
+          active: true,
+          phase: 'tunnel',
+          killSwitch: true,
+          killSwitchVerified: true,
+          sessionGeneration: 'session',
+          appliedSplitMode: mode,
+          hasRouteExceptions: partial,
+        )
         ..vpnStatus = VpnStatus.connected;
       await tester.pumpWidget(FuzeVpnApp(controller: app));
       await tester.pump();
@@ -215,15 +247,43 @@ void main() {
         find.text('Protection partielle'),
         partial ? findsOneWidget : findsNothing,
       );
-      expect(
-        find.text('Seules les adresses de votre liste passent par le VPN.'),
-        partial ? findsOneWidget : findsNothing,
-      );
+      final scope = switch (mode) {
+        'include' => 'Seules certaines destinations passent par le VPN.',
+        'exclude' => 'Certaines destinations passent hors du VPN.',
+        _ => 'Votre connexion est protégée par FuzeVPN.',
+      };
+      expect(find.text(scope), findsOneWidget);
+      expect(find.textContaining('votre liste'), findsNothing);
+      expect(find.textContaining('sauf les adresses de la liste'), findsNothing);
       expect(find.text('Protégé'), partial ? findsNothing : findsOneWidget);
       expect(
         find.text('Votre connexion est protégée par FuzeVPN.'),
         partial ? findsNothing : findsOneWidget,
       );
+      await tester.tap(find.byTooltip('Réglages'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('settings-category-privacy')));
+      await tester.pumpAndSettle();
+      final active = find.byKey(const ValueKey('settings-active-routing'));
+      expect(active, findsOneWidget);
+      expect(
+        find.descendant(of: active, matching: find.textContaining(scope)),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('Certaines demandes DNS peuvent passer hors du VPN.'),
+        mode == 'include' ? findsOneWidget : findsNothing,
+      );
+      expect(find.textContaining('votre liste'), findsNothing);
+      expect(find.text('Réglages de la prochaine connexion'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('split-tunnel-range-198.51.100.0/24')),
+        settings.enabled && settings.ranges.isNotEmpty ? findsOne : findsNothing,
+      );
+      app.loseVerification();
+      await tester.pumpAndSettle();
+      expect(find.text('Portée de la protection inconnue'), findsOne);
+      expect(find.textContaining(scope), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
       app.dispose();
     }

@@ -219,7 +219,225 @@ void main() {
       });
     });
 
+    group('a device binding that could not be stored', () {
+      test('revocation still retires the pending first enrollment', () async {
+        final h = await lab(killSwitch: false);
+        h.store.failDeviceIdWrite = true;
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        await app.refreshDevices();
+        await settle();
+        expect(app.currentDeviceId, h.computers.single.id);
+        expect(h.store.deviceId, isNull);
+        expect(
+          await h.store.pendingDeviceEnrollment(accountA.userId),
+          isNotNull,
+        );
+        expect(
+          await app.revokeDevice(app.devices.single),
+          DeviceRevocationResult.revoked,
+        );
+        expect(await h.store.pendingDeviceEnrollment(accountA.userId), isNull);
+        expect(h.computers, isEmpty);
+      });
+
+      test('an answer after cancellation cannot bypass '
+          'durable storage', () async {
+        final h = await lab(
+          preference: VpnProtocolPreference.wireGuard,
+          killSwitch: false,
+        );
+        h.openVpn.available = true;
+        h.store.removedDeviceAccountValue = accountA.userId;
+        h.store.failDeviceIdWrite = true;
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        cut(h, 'register source', Cut.cancelled);
+        await app.quickConnect();
+        await settle();
+        expect(app.currentDeviceId, h.computers.single.id);
+        expect(h.store.deviceId, isNull);
+        expect(h.store.cache, isNotNull);
+        expect(app.canResumeOffline, isTrue);
+        final cancelled = h.store.deviceIdWrites;
+        await app.quickConnect();
+        await settle();
+        expect(h.bridge.attempts, isEmpty);
+        expect(h.store.deviceIdWrites, greaterThan(cancelled));
+        expect(app.vpnStatus, VpnStatus.error);
+
+        final attempts = h.store.deviceIdWrites;
+        await app.renewOpenVpnProfile();
+        expect(h.store.deviceIdWrites, greaterThan(attempts));
+        expect(h.openVpn.importCalls, 0);
+        expect(app.vpnStatus, VpnStatus.error);
+
+        h.store.failDeviceIdWrite = false;
+        await connectTo(app, serverA);
+        expectOn(h, serverA);
+      });
+
+      for (final recalled in [false, true]) {
+        test('OpenVPN waits for a successful write after '
+            '${recalled ? 'recall' : 'background preparation'}', () async {
+          final h = await lab(killSwitch: false);
+          h.openVpn.available = true;
+          if (recalled) {
+            await h.open().initialize();
+            await settle();
+            expect(h.store.deviceId, h.computers.single.id);
+            expect((await h.store.deviceOwner())?.deviceId, h.store.deviceId);
+            h.store.deviceId = null;
+          }
+          h.store.failDeviceIdWrite = true;
+          final before = h.store.deviceIdWrites;
+          final app = h.open();
+          await app.initialize();
+          await settle();
+          expect(app.currentDeviceId, h.computers.single.id);
+          expect(h.store.deviceIdWrites, greaterThan(before));
+          expect(h.store.deviceId, isNull);
+
+          await app.setProtocolPreference(VpnProtocolPreference.openVpn);
+          await settle();
+          final attempts = h.store.deviceIdWrites;
+          await app.quickConnect();
+          await settle();
+          expect(h.store.deviceIdWrites, greaterThan(attempts));
+          expect(h.store.deviceId, isNull);
+          expect(h.server.openVpnRequests, 0);
+          expect(h.openVpn.importCalls, 0);
+          expect(app.vpnStatus, VpnStatus.error);
+
+          h.store.failDeviceIdWrite = false;
+          await app.retryConnection();
+          await settle();
+          expectOn(h, serverA);
+          expect(app.activeProtocol, VpnProtocol.openVpn);
+          expect(h.openVpn.importCalls, 1);
+        });
+      }
+    });
+
     group('a first enrollment whose answer is missing', () {
+      for (final removed in [false, true]) {
+        test('automatic AmneziaWG can recover the original WireGuard '
+            'enrollment but cannot replace it (removed: $removed)', () async {
+          final h = await lab(
+            preference: VpnProtocolPreference.amneziaWg,
+            killSwitch: false,
+          );
+          cut(h, 'register source', Cut.dropped);
+          await h.open().initialize();
+          await settle();
+          final original = h.computers.single.id;
+          expect(h.store.deviceId, isNull);
+          expect(h.store.removedDeviceAccountValue, isNull);
+          expect(await h.store.pendingDeviceEnrollment(accountA.userId), (
+            protocol: VpnProtocol.wireGuard,
+            locationId: serverA.id,
+          ));
+          if (removed) {
+            h.server.removeDevice(original);
+            // The list alone cannot distinguish keys on the same node.
+            h.server.addOtherComputer();
+            h.server.devicesOfAccount.single.wireGuardKey = 'another-key';
+          }
+          h.store.autoConnect = true;
+          final app = h.open();
+          await app.initialize();
+          await settle();
+          if (removed) {
+            expect(h.computers, isEmpty);
+            expect(app.currentDeviceId, isNull);
+            expect(h.bridge.attempts, isEmpty);
+            expect(app.vpnStatus, isNot(VpnStatus.connected));
+            await connectTo(app, serverA);
+            expect(h.computers.single.id, isNot(original));
+          } else {
+            expect(h.computers.single.id, original);
+          }
+          expectOn(h, serverA);
+          expect(app.activeProtocol, VpnProtocol.amneziaWg);
+        });
+      }
+
+      test('no request is sent without a durable first enrollment', () async {
+        final h = await lab(preference: VpnProtocolPreference.wireGuard);
+        h.store.failEnrollmentJournal = true;
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        await app.quickConnect();
+        await settle();
+        expect(h.server.requests, isEmpty);
+        expect(app.vpnStatus, isNot(VpnStatus.connected));
+        h.store.failEnrollmentJournal = false;
+        await connectTo(app, serverA);
+        expectOn(h, serverA);
+      });
+
+      test('WireGuard then AmneziaWG after a restart '
+          'share the same device', () async {
+        final h = await lab(preference: VpnProtocolPreference.wireGuard);
+        h.store.removedDeviceAccountValue = accountA.userId;
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        cut(h, 'register source', Cut.dropped);
+        await app.quickConnect();
+        await settle();
+        expect(h.computers, hasLength(1));
+        expect(app.currentDeviceId, isNull);
+        if (app.requiresExplicitDisconnect) await app.disconnectVpn();
+        final reopened = h.open();
+        await reopened.initialize();
+        await settle();
+        expect(reopened.currentDeviceId, isNull);
+        await reopened.setProtocolPreference(VpnProtocolPreference.amneziaWg);
+        await connectTo(reopened, serverA);
+        expectOn(h, serverA);
+        expect(reopened.activeProtocol, VpnProtocol.amneziaWg);
+        expect(h.computers.single.wireGuardKey, isNotNull);
+        expect(h.computers.single.amneziaKey, isNotNull);
+      });
+
+      test('a WireGuard enrollment that never reached the service '
+          'allows an AmneziaWG-only destination', () async {
+        final h = await lab(
+          preference: VpnProtocolPreference.wireGuard,
+          killSwitch: false,
+        );
+        h.store.removedDeviceAccountValue = accountA.userId;
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        h.server.beforeRequest['register source'] = () =>
+            throw const SocketException('Simulated');
+        await app.quickConnect();
+        await settle();
+        expect(h.computers, isEmpty);
+        final reopened = h.open();
+        await reopened.initialize();
+        await settle();
+        await reopened.setProtocolPreference(VpnProtocolPreference.amneziaWg);
+        await settle();
+        const only = Location(
+          id: 'target',
+          city: 'Target',
+          countryCode: 'DE',
+          displayName: 'Target',
+          supportedProtocols: {VpnProtocol.amneziaWg},
+        );
+        reopened.locations = const [serverA, only];
+        await connectTo(reopened, only);
+        expectOn(h, only);
+        expect(reopened.activeProtocol, VpnProtocol.amneziaWg);
+        expect(h.server.requests, isNot(contains('register target')));
+      });
+
       for (final kind in Cut.values) {
         test(
           'then AmneziaWG: this computer takes one place (${kind.name})',
@@ -290,6 +508,117 @@ void main() {
         return h;
       }
 
+      test('audit quota - restart after lost response and change protocol', () async {
+        final h = await unanswered(otherComputers: 1);
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        await app.setProtocolPreference(VpnProtocolPreference.wireGuard);
+        await settle();
+        await connectTo(app, serverA);
+        expectOn(h, serverA);
+        expect(app.activeProtocol, VpnProtocol.wireGuard);
+        expect(h.server.devicesOfAccount, hasLength(2));
+      });
+
+      for (final status in [HttpStatus.unauthorized, HttpStatus.forbidden]) {
+        test('a cancelled replay ignores a late HTTP$status', () async {
+          final h = await unanswered();
+          final app = h.open();
+          await app.initialize();
+          await settle();
+          await app.setProtocolPreference(VpnProtocolPreference.wireGuard);
+          final pending = await h.store.pendingDeviceEnrollment(
+            accountA.userId,
+          );
+          final replay = Completer<void>();
+          final answer = Completer<void>();
+          h.server.beforeRequest['create amneziawg source'] = () async {
+            replay.complete();
+            await answer.future;
+            throw status == HttpStatus.unauthorized
+                ? refusal(status, 'unauthorized')
+                : refusal(status, 'subscription_required');
+          };
+          final connecting = app.quickConnect();
+          await replay.future;
+          final stopping = app.disconnectVpn();
+          answer.complete();
+          await Future.wait([connecting, stopping]);
+          await settle();
+          expect(app.profile, accountA);
+          expect(app.vpnStatus, VpnStatus.disconnected);
+          expect(app.subscriptionErrorMessage, isNull);
+          expect(app.deviceEnrollmentIssue, isNull);
+          expect(h.computers, hasLength(1));
+          expect(
+            await h.store.pendingDeviceEnrollment(accountA.userId),
+            pending,
+          );
+          await connectTo(app, serverA);
+          expectOn(h, serverA);
+        });
+      }
+
+      for (final restart in [false, true]) {
+        test('two lost responses never consume the spare place '
+            '(restart: $restart)', () async {
+          final h = await unanswered();
+          h.server.limit = 2;
+          if (restart) {
+            // Only the journal can prevent background preparation here.
+            h.store.removedDeviceAccountValue = null;
+            await h.open().initialize();
+            await settle();
+            expect(h.computers, hasLength(1));
+            expect(h.app.currentDeviceId, isNull);
+          }
+          final app = h.app;
+          await app.setProtocolPreference(VpnProtocolPreference.wireGuard);
+          await settle();
+          cut(h, 'create amneziawg source', Cut.timedOut);
+          await connectTo(app, serverB);
+          expect(h.computers, hasLength(1));
+          expect(h.computers.single.wireGuardKey, isNull);
+          expect(app.currentDeviceId, isNull);
+          expect(app.vpnStatus, isNot(VpnStatus.connected));
+          expect(await h.store.pendingDeviceEnrollment(accountA.userId), (
+            protocol: VpnProtocol.amneziaWg,
+            locationId: serverA.id,
+          ));
+
+          await connectTo(app, serverB);
+          expectOn(h, serverB);
+          expect(app.activeProtocol, VpnProtocol.wireGuard);
+          expect(
+            await h.store.pendingDeviceEnrollment(accountA.userId),
+            isNull,
+          );
+        });
+      }
+
+      for (final protocol in [VpnProtocol.wireGuard, VpnProtocol.amneziaWg]) {
+        test('a removed AmneziaWG enrollment is not recreated '
+            'by automatic ${protocol.name} at restart', () async {
+          final h = await unanswered();
+          h.server.removeDevice(h.computers.single.id);
+          h.store
+            ..removedDeviceAccountValue = null
+            ..preference = protocol.name.toLowerCase()
+            ..autoConnect = true;
+          final app = h.open();
+          await app.initialize();
+          await settle();
+          expect(h.computers, isEmpty);
+          expect(app.currentDeviceId, isNull);
+          expect(h.bridge.attempts, isEmpty);
+          expect(app.vpnStatus, isNot(VpnStatus.connected));
+          await connectTo(app, serverA);
+          expectOn(h, serverA);
+          expect(app.activeProtocol, protocol);
+        });
+      }
+
       for (final otherComputers in const [0, 2]) {
         test('is found again, then moved to another server '
             '($otherComputers other computers)', () async {
@@ -332,6 +661,123 @@ void main() {
           });
         }
       }
+
+      for (final preference in const [
+        VpnProtocolPreference.wireGuard,
+        VpnProtocolPreference.amneziaWg,
+        VpnProtocolPreference.openVpn,
+        VpnProtocolPreference.stealth,
+      ]) {
+        for (final received in [false, true]) {
+          test('a hidden enrollment server after restart, '
+              '${preference.name} (request received: $received)', () async {
+            final h = await lab(
+              preference: VpnProtocolPreference.amneziaWg,
+              killSwitch: false,
+            );
+            h.server.limit = 1;
+            h.store.removedDeviceAccountValue = accountA.userId;
+            h.openVpn.available = true;
+            final app = h.open();
+            await app.initialize();
+            await settle();
+            if (received) {
+              cut(h, 'create amneziawg source', Cut.dropped);
+            } else {
+              h.server.beforeRequest['create amneziawg source'] = () =>
+                  throw const SocketException('Simulated');
+            }
+            await app.quickConnect();
+            await settle();
+            expect(h.computers, hasLength(received ? 1 : 0));
+            h.server.hidden.add(serverA.id);
+            final reopened = h.open();
+            await reopened.initialize();
+            await settle();
+            await reopened.setProtocolPreference(preference);
+            await settle();
+            await connectTo(reopened, serverB);
+            expectOn(h, serverB);
+            if (received) {
+              // The old device holds AmneziaWG alone. Giving that profile
+              // back frees its single place before moving to another node.
+              expect(
+                h.server.requests,
+                containsAllInOrder([
+                  'create amneziawg source',
+                  'create amneziawg source',
+                  'release amneziawg',
+                ]),
+              );
+            } else {
+              expect(
+                h.server.requests,
+                isNot(contains('create amneziawg source')),
+              );
+            }
+            expect(
+              await h.store.pendingDeviceEnrollment(accountA.userId),
+              isNull,
+            );
+          });
+        }
+      }
+
+      test('a missing enrollment server and a different computer '
+          'without AmneziaWG do not block a new enrollment', () async {
+        final h = await lab(
+          preference: VpnProtocolPreference.amneziaWg,
+          killSwitch: false,
+          otherComputers: 1,
+        );
+        h.server.devicesOfAccount.single.location = serverB.id;
+        h.store.removedDeviceAccountValue = accountA.userId;
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        h.server.beforeRequest['create amneziawg source'] = () =>
+            throw const SocketException('Simulated');
+        await app.quickConnect();
+        await settle();
+        expect(h.computers, isEmpty);
+        h.server.hidden.add(serverA.id);
+        final reopened = h.open();
+        await reopened.initialize();
+        await settle();
+        await reopened.setProtocolPreference(VpnProtocolPreference.wireGuard);
+        await connectTo(reopened, serverB);
+        expectOn(h, serverB);
+        expect(h.server.devicesOfAccount, hasLength(2));
+      });
+
+      test('a failed enrollment check cannot rely on '
+          'a cached empty list', () async {
+        final h = await lab(killSwitch: false);
+        h.server.hidden.add(serverA.id);
+        await h.store.beginDeviceEnrollment(accountA.userId, (
+          protocol: VpnProtocol.amneziaWg,
+          locationId: serverA.id,
+        ));
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        await app.setProtocolPreference(VpnProtocolPreference.wireGuard);
+        await app.selectLocation(serverB);
+        await settle();
+        expect(app.devices, isEmpty);
+        h.server.beforeRequest['devices'] = () =>
+            throw const SocketException('Simulated');
+        await app.quickConnect();
+        await settle();
+        expect(h.computers, isEmpty);
+        expect(app.vpnStatus, isNot(VpnStatus.connected));
+        expect(
+          await h.store.pendingDeviceEnrollment(accountA.userId),
+          isNotNull,
+        );
+        await connectTo(app, serverB);
+        expectOn(h, serverB);
+      });
 
       test('never received by the service is not in the way', () async {
         final h = await lab(preference: VpnProtocolPreference.amneziaWg);
@@ -429,6 +875,41 @@ void main() {
         await settle();
         expectOn(h, serverB);
       });
+
+      for (final request in ['release amneziawg', 'release openvpn']) {
+        for (final status in [HttpStatus.unauthorized, HttpStatus.forbidden]) {
+          test('$request preserves the HTTP$status account refusal', () async {
+            final h = await used();
+            h.computers.single.openVpn = request == 'release openvpn';
+            await h.app.refreshSubscription();
+            expect(h.app.subscription?.hasAccess, isTrue);
+            h.server.beforeRequest[request] = () =>
+                throw status == HttpStatus.unauthorized
+                    ? refusal(status, 'unauthorized')
+                    : refusal(status, 'subscription_required');
+            await connectTo(h.app, serverB);
+            expect(h.computers.single.location, serverA.id);
+            expect(h.bridge.attempts, isEmpty);
+            expect(h.app.isConnectionBusy, isFalse);
+            expect(h.app.vpnStatus, isNot(VpnStatus.connected));
+            if (status == HttpStatus.unauthorized) {
+              expect(h.app.profile, isNull);
+              expect(h.app.subscription, isNull);
+            } else {
+              expect(h.app.profile, accountA);
+              expect(h.app.subscriptionErrorMessage, 'Abonnement requis');
+              expect(
+                h.app.deviceEnrollmentIssue?.kind,
+                DeviceEnrollmentIssueKind.subscriptionRequired,
+              );
+              await h.app.refreshSubscription();
+              expect(h.app.deviceEnrollmentIssue, isNull);
+              await connectTo(h.app, serverB);
+              expectOn(h, serverB);
+            }
+          });
+        }
+      }
 
       for (final killSwitch in const [true, false]) {
         for (final failure in <Object>[
@@ -1391,6 +1872,464 @@ void main() {
         expect(h.bridge.hasWireGuardKey, isFalse);
       });
 
+      for (final refused in [true, false]) {
+        test('forget owns a concurrent sign-out and a repeated forget '
+            '(refused: $refused)', () async {
+          final h = await used();
+          final started = Completer<void>();
+          final release = Completer<void>();
+          h.server.beforeRequest['remove'] = () async {
+            started.complete();
+            await release.future;
+            if (refused) {
+              throw refusal(HttpStatus.serviceUnavailable, 'server_error');
+            }
+          };
+          final first = h.app.signOutAndForgetDevice();
+          await started.future;
+          final second = h.app.signOutAndForgetDevice();
+          final signOut = h.app.signOut();
+          expect(h.app.isRemovingDevice, isTrue);
+          expect(h.app.isSigningOut, isFalse);
+          expect(second, same(first));
+          release.complete();
+          await signOut;
+          final result = await first;
+          expect(await second, result);
+          expect(h.app.isRemovingDevice, isFalse);
+          if (refused) {
+            expect(result, DeviceForgetResult.failed);
+            expect(h.app.profile, accountA);
+            expect(h.app.deviceErrorMessage, contains('pu être retiré'));
+            expect(h.computers, hasLength(1));
+          } else {
+            expect(result, DeviceForgetResult.forgotten);
+            expect(h.app.profile, isNull);
+            expect(h.computers, isEmpty);
+            expect(h.server.requests.where((r) => r == 'remove'), hasLength(1));
+          }
+        });
+      }
+
+      for (final stage in ['lost', 'refused', 'quota', 'lost AWG']) {
+        test('A01 local forget blocks automatic re-enrollment ($stage)', () async {
+          final awg = stage == 'lost AWG';
+          final h = await lab(
+            preference: awg
+                ? VpnProtocolPreference.amneziaWg
+                : VpnProtocolPreference.wireGuard,
+            killSwitch: false,
+          );
+          if (awg) {
+            h.bridge.stealthVersion = null;
+            cut(h, 'create amneziawg source', Cut.dropped);
+          } else if (stage == 'lost') {
+            cut(h, 'register source', Cut.dropped);
+          } else if (stage == 'refused') {
+            h.server.beforeRequest['register source'] = () =>
+                throw refusal(HttpStatus.conflict, 'device_limit');
+          } else {
+            h.server.limit = 1;
+            h.server.addOtherComputer();
+          }
+          var app = h.open();
+          await app.initialize();
+          await settle();
+          if (awg) {
+            await app.quickConnect();
+            await settle();
+          }
+          expect(app.currentDeviceId, isNull);
+          final lost = stage.startsWith('lost');
+          expect(h.computers, hasLength(lost ? 1 : 0));
+          expect(
+            await h.store.pendingDeviceEnrollment(accountA.userId),
+            lost ? isNotNull : isNull,
+          );
+          final old = h.computers.firstOrNull?.id;
+          final other = (protocol: VpnProtocol.wireGuard, locationId: serverB.id);
+          await h.store.beginDeviceEnrollment(accountB.userId, other);
+          expect(
+            await app.signOutAndForgetDevice(),
+            DeviceForgetResult.forgottenLocallyOnly,
+          );
+          expect(h.store.removedDeviceAccountValue, accountA.userId);
+          expect(await h.store.pendingDeviceEnrollment(accountA.userId), isNull);
+          expect(await h.store.pendingDeviceEnrollment(accountB.userId), other);
+          expect(h.bridge.hasWireGuardKey, isFalse);
+          expect(h.server.requests, isNot(contains('remove')));
+          if (stage == 'quota') {
+            h.server.removeDevice(h.server.accounts.single.id);
+            h.server.limit = 5;
+          }
+          final before = h.server.requests.toList();
+          expect(
+            await app.signIn(email: accountA.email, password: 'synthetic'),
+            isTrue,
+          );
+          await settle();
+          expect(app.currentDeviceId, isNull);
+          h.store.autoConnect = true;
+          app = h.open();
+          await app.initialize();
+          await settle();
+          expect(app.vpnStatus, isNot(VpnStatus.connected));
+          expect(app.currentDeviceId, isNull);
+          expect(h.server.requests, before);
+          expect(h.computers.firstOrNull?.id, old);
+
+          await connectTo(app, serverA);
+          expect(app.vpnStatus, VpnStatus.connected, reason: app.errorMessage);
+          expect(app.currentDeviceId, isNot(old));
+          expect(h.computers, hasLength(lost ? 2 : 1));
+          expect(h.computers.last.id, app.currentDeviceId);
+          expect(h.store.removedDeviceAccountValue, isNull);
+        });
+      }
+
+      for (final failure in ['withdrawal', 'journal']) {
+        test('A01 failed $failure write preserves the unbound key', () async {
+          final h = await lab(killSwitch: false);
+          cut(h, 'register source', Cut.dropped);
+          final app = h.open();
+          await app.initialize();
+          await settle();
+          expect(app.currentDeviceId, isNull);
+          final pending = await h.store.pendingDeviceEnrollment(accountA.userId);
+          expect(pending, isNotNull);
+          final key = h.computers.single.wireGuardKey;
+          h.store
+            ..failRemovalWrite = failure == 'withdrawal'
+            ..failEnrollmentClear = failure == 'journal';
+          expect(await app.signOutAndForgetDevice(), DeviceForgetResult.failed);
+          expect(app.deviceErrorMessage, isNotNull);
+          expect(app.profile?.userId, accountA.userId);
+          expect(app.isConnectionBusy, isFalse);
+          expect(app.vpnStatus, VpnStatus.disconnected);
+          expect(h.bridge.hasWireGuardKey, isTrue);
+          expect(
+            await h.bridge.getOrCreatePublicKey(accountId: accountA.userId),
+            key,
+          );
+          expect(await h.store.pendingDeviceEnrollment(accountA.userId), pending);
+          h.store
+            ..failRemovalWrite = false
+            ..failEnrollmentClear = false;
+          expect(
+            await app.signOutAndForgetDevice(),
+            DeviceForgetResult.forgottenLocallyOnly,
+          );
+          expect(h.bridge.hasWireGuardKey, isFalse);
+          expect(await h.store.pendingDeviceEnrollment(accountA.userId), isNull);
+          expect(h.store.removedDeviceAccountValue, accountA.userId);
+        });
+      }
+
+      test('A01 failed withdrawal write prevents the DELETE', () async {
+        final h = await used();
+        h.store.failRemovalWrite = true;
+        expect(await h.app.signOutAndForgetDevice(), DeviceForgetResult.failed);
+        expect(h.server.requests, isNot(contains('remove')));
+        expect(h.app.currentDeviceId, h.computers.single.id);
+        expect(h.bridge.hasWireGuardKey, isTrue);
+        h.store.failRemovalWrite = false;
+        expect(
+          await h.app.signOutAndForgetDevice(),
+          DeviceForgetResult.forgotten,
+        );
+        expect(h.computers, isEmpty);
+      });
+
+      test('A01 a failed removal read prevents background creation', () async {
+        final h = await lab();
+        h.store
+          ..removedDeviceAccountValue = accountA.userId
+          ..failRemovalRead = true;
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        await app.prepareConnectionProfiles();
+        expect(h.computers, isEmpty);
+        expect(h.store.removedDeviceAccountValue, accountA.userId);
+      });
+
+      test('A01 failed write retains evidence of a remote removal', () async {
+        final h = await used();
+        final id = h.computers.single.id;
+        h.store.failRemovalWrite = true;
+        h.server.removeDevice(id);
+        await h.app.refreshDevices();
+        await settle();
+        expect(h.store.owner?.deviceId, id);
+        expect(h.computers, isEmpty);
+        h.store.failRemovalWrite = false;
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        expect(h.store.removedDeviceAccountValue, accountA.userId);
+        expect(h.computers, isEmpty);
+      });
+
+      test('A01 failed withdrawal write recovers on refresh', () async {
+        final h = await used();
+        h.store.failRemovalWrite = true;
+        h.server.removeDevice(h.computers.single.id);
+        await h.app.refreshDevices();
+        await settle();
+        expect(h.computers, isEmpty);
+        h.store.failRemovalWrite = false;
+        await h.app.refreshDevices();
+        await settle();
+        expect(h.computers, isEmpty);
+        expect(h.store.removedDeviceAccountValue, accountA.userId);
+        await connectTo(h.app, serverB);
+        expectOn(h, serverB);
+      });
+
+      test('A04 cleanup waits for a connected tunnel to stop', () async {
+        final h = await used();
+        await h.app.quickConnect();
+        await settle();
+        cut(h, 'remove', Cut.dropped);
+        expect(
+          await h.app.revokeDevice(listed(h)),
+          DeviceRevocationResult.failed,
+        );
+        await h.app.refreshDevices();
+        await settle();
+        expect(h.app.vpnStatus, VpnStatus.connected);
+        expect(h.app.currentDeviceId, isNull);
+        expect(h.bridge.hasWireGuardKey, isTrue);
+        await h.app.disconnectVpn();
+        await settle();
+        expect(h.bridge.hasWireGuardKey, isFalse);
+        await h.open().initialize();
+        await settle();
+        expect(h.computers, isEmpty);
+        expect(h.bridge.hasWireGuardKey, isFalse);
+      });
+
+      test('A04 cleanup survives restart before the confirming GET', () async {
+        final h = await used();
+        cut(h, 'remove', Cut.dropped);
+        expect(
+          await h.app.revokeDevice(listed(h)),
+          DeviceRevocationResult.failed,
+        );
+        expect(h.bridge.hasWireGuardKey, isTrue);
+        await h.open().initialize();
+        await settle();
+        expect(h.app.currentDeviceId, isNull);
+        expect(h.bridge.hasWireGuardKey, isFalse);
+        expect(h.computers, isEmpty);
+      });
+
+      test('A04 local forget erases AWG without its runtime', () async {
+        final h = await used();
+        final old = h.computers.single.amneziaKey;
+        expect(old, isNotNull);
+        h.server.removeDevice(h.computers.single.id);
+        h.bridge.awgAvailable = false;
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        expect(app.currentDeviceId, isNull);
+        expect(
+          await app.signOutAndForgetDevice(),
+          DeviceForgetResult.forgottenLocallyOnly,
+        );
+        expect(
+          await h.bridge.getOrCreateAmneziaWgPublicKey(accountA.userId),
+          isNot(old),
+        );
+      });
+
+      test('A04 unavailable runtime at restart still erases AWG', () async {
+        final h = await used();
+        final old = h.computers.single.amneziaKey;
+        expect(old, isNotNull);
+        cut(h, 'remove', Cut.dropped);
+        expect(
+          await h.app.revokeDevice(listed(h)),
+          DeviceRevocationResult.failed,
+        );
+        h.bridge.awgAvailable = false;
+        await h.open().initialize();
+        await settle();
+        expect(h.bridge.hasWireGuardKey, isFalse);
+        expect(
+          await h.bridge.getOrCreateAmneziaWgPublicKey(accountA.userId),
+          isNot(old),
+        );
+      });
+
+      for (final preference in [
+        VpnProtocolPreference.wireGuard,
+        VpnProtocolPreference.amneziaWg,
+        VpnProtocolPreference.openVpn,
+        VpnProtocolPreference.stealth,
+      ]) {
+        test(
+          'A07 lost POST after DELETE blocks ${preference.name} on launch',
+          () async {
+            final h = await lab(preference: preference, killSwitch: false);
+            h.openVpn.available = true;
+            final held = Completer<void>();
+            final registered = Completer<void>();
+            h.server.beforeAnswer['register source'] = () async {
+              registered.complete();
+              await held.future;
+              throw const HttpException('Connection closed');
+            };
+            final app = h.open();
+            await app.initialize();
+            await registered.future;
+            await app.refreshDevices();
+            expect(app.currentDeviceId, isNull);
+            expect(
+              await app.revokeDevice(app.devices.single),
+              DeviceRevocationResult.revoked,
+            );
+            await app.refreshDevices();
+            expect(app.devices, isEmpty);
+            held.complete();
+            await settle();
+            h.store.autoConnect = true;
+            await h.open().initialize();
+            await settle();
+            expect(h.app.currentDeviceId, isNull);
+            expect(h.app.vpnStatus, isNot(VpnStatus.connected));
+            expect(h.computers, isEmpty);
+            expect(h.bridge.attempts, isEmpty);
+          },
+        );
+
+        for (final refresh in [true, false]) {
+          test(
+            'A07 lost DELETE before late ${preference.name} response, '
+            'refresh $refresh',
+            () async {
+              final h = await lab(preference: preference, killSwitch: false);
+              h.store.removedDeviceAccountValue = accountA.userId;
+              h.openVpn.available = true;
+              final app = h.open();
+              await app.initialize();
+              await settle();
+              final registered = Completer<void>();
+              final held = Completer<void>();
+              final request = preference == VpnProtocolPreference.amneziaWg
+                  ? 'create amneziawg source'
+                  : 'register source';
+              h.server.beforeAnswer[request] = () {
+                registered.complete();
+                return held.future;
+              };
+              final command = app.quickConnect();
+              await registered.future;
+              await app.refreshDevices();
+              expect(app.currentDeviceId, isNull);
+              cut(h, 'remove', Cut.dropped);
+              expect(
+                await app.revokeDevice(app.devices.single),
+                DeviceRevocationResult.failed,
+              );
+              if (refresh) {
+                await app.refreshDevices();
+                expect(app.devices, isEmpty);
+              }
+              held.complete();
+              await command;
+              await settle();
+              expect(h.bridge.attempts, isEmpty);
+              expect(h.server.openVpnRequests, 0);
+              expect(app.currentDeviceId, isNull);
+              expect(h.store.deviceId, isNull);
+              expect(h.computers, isEmpty);
+              expect(app.isConnectionBusy, isFalse);
+            },
+          );
+        }
+      }
+
+      test('A07 deleting a different device allows the POST to bind', () async {
+        final h = await lab(otherComputers: 1);
+        final registered = Completer<void>();
+        final held = Completer<void>();
+        h.server.beforeAnswer['register source'] = () {
+          registered.complete();
+          return held.future;
+        };
+        final app = h.open();
+        await app.initialize();
+        await registered.future;
+        await app.refreshDevices();
+        final other = app.devices.firstWhere((d) => d.deviceId == 'other-0');
+        expect(await app.revokeDevice(other), DeviceRevocationResult.revoked);
+        held.complete();
+        await settle();
+        expect(app.currentDeviceId, h.computers.single.id);
+        expect(h.store.removedDeviceAccountValue, isNull);
+      });
+
+      test('A07 lost first AWG POST after removal blocks auto start', () async {
+        final h = await lab(
+          preference: VpnProtocolPreference.amneziaWg,
+          killSwitch: false,
+        );
+        h.bridge.stealthVersion = null;
+        final registered = Completer<void>();
+        final held = Completer<void>();
+        h.server.beforeAnswer['create amneziawg source'] = () async {
+          registered.complete();
+          await held.future;
+          throw const HttpException('Connection closed');
+        };
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        final command = app.quickConnect();
+        await registered.future;
+        await app.refreshDevices();
+        expect(
+          await app.revokeDevice(app.devices.single),
+          DeviceRevocationResult.revoked,
+        );
+        held.complete();
+        await command;
+        await settle();
+        expect(h.store.removedDeviceAccountValue, accountA.userId);
+        h.store.autoConnect = true;
+        await h.open().initialize();
+        await settle();
+        expect(h.computers, isEmpty);
+        expect(h.app.currentDeviceId, isNull);
+      });
+
+      test('A07 revoke before the enrollment response arrives', () async {
+        final h = await lab();
+        final held = Completer<void>();
+        final registered = Completer<void>();
+        h.server.beforeAnswer['register source'] = () {
+          registered.complete();
+          return held.future;
+        };
+        final app = h.open();
+        await app.initialize();
+        await registered.future;
+        await app.refreshDevices();
+        expect(app.currentDeviceId, isNull);
+        expect(
+          await app.revokeDevice(app.devices.single),
+          DeviceRevocationResult.revoked,
+        );
+        held.complete();
+        await settle();
+        await app.prepareConnectionProfiles();
+        expect(app.currentDeviceId, isNull);
+        expect(h.store.deviceId, isNull);
+        expect(h.computers, isEmpty);
+      });
+
       test('a computer the list lost without a request here keeps its '
           'identity', () async {
         final h = await used();
@@ -1540,6 +2479,48 @@ void main() {
       }
     });
 
+    for (final status in [
+      HttpStatus.forbidden,
+      HttpStatus.unauthorized,
+      HttpStatus.serviceUnavailable,
+    ]) {
+      test('automatic mode handles HTTP$status when attaching AmneziaWG '
+          'after a direct timeout', () async {
+        final h = await lab(killSwitch: false);
+        h.store.removedDeviceAccountValue = accountA.userId;
+        h.bridge.wireGuardBlocked = true;
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        h.server.beforeRequest['attach amneziawg'] = () =>
+            throw refusal(status, switch (status) {
+              HttpStatus.forbidden => 'subscription_required',
+              HttpStatus.unauthorized => 'unauthorized',
+              _ => 'server_error',
+            });
+        await app.quickConnect();
+        await settle();
+        expect(h.server.beforeRequest, isEmpty);
+        expect(app.isConnectionBusy, isFalse);
+        if (status == HttpStatus.serviceUnavailable) {
+          expect(app.activeProtocol, VpnProtocol.stealth);
+          expect(app.profile, accountA);
+        } else {
+          expect(h.bridge.attempts, hasLength(1));
+          expect(app.vpnStatus, isNot(VpnStatus.connected));
+          if (status == HttpStatus.unauthorized) {
+            expect(app.profile, isNull);
+          } else {
+            expect(app.subscriptionErrorMessage, 'Abonnement requis');
+            expect(
+              app.deviceEnrollmentIssue?.kind,
+              DeviceEnrollmentIssueKind.subscriptionRequired,
+            );
+          }
+        }
+      });
+    }
+
     test('no key is created while the VPN of another user runs', () async {
       final h = await lab();
       h.bridge
@@ -1588,7 +2569,462 @@ void main() {
       });
     });
 
+    for (final explicit in [false, true]) {
+      test('a protocol change can replace only an incompatible suggestion '
+          '(explicit $explicit)', () async {
+        final h = await lab(preference: VpnProtocolPreference.wireGuard);
+        h.bridge.stealthVersion = null;
+        h.openVpn.available = true;
+        h.store.location = explicit ? serverA.id : null;
+        h.server.catalogueOverrides[serverA.id] = const Location(
+          id: 'source',
+          city: 'Source',
+          countryCode: 'DE',
+          displayName: 'Source',
+          supportedProtocols: {VpnProtocol.wireGuard},
+        );
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        expect(app.selectedLocation?.id, serverA.id);
+        await app.setProtocolPreference(VpnProtocolPreference.openVpn);
+        expect(app.selectedLocation?.id, explicit ? serverA.id : serverB.id);
+        expect(h.store.location, explicit ? serverA.id : null);
+        await app.quickConnect();
+        if (explicit) {
+          expect(app.locationRefusal, isNotNull);
+          expect(h.server.requests, isEmpty);
+        } else {
+          expectOn(h, serverB);
+        }
+      });
+    }
+
+    for (final preference in VpnProtocolPreference.values) {
+      for (final explicit in [false, true]) {
+        test('catalogue changes after choosing ${preference.name} '
+            '(explicit $explicit)', () async {
+          final h = await lab(preference: VpnProtocolPreference.wireGuard);
+          h.openVpn.available = true;
+          h.store.location = explicit ? serverA.id : null;
+          // Keep the first suggestion free of an existing device or grant.
+          h.store.removedDeviceAccountValue = accountA.userId;
+          final app = h.open();
+          await app.initialize();
+          await settle();
+          await app.setProtocolPreference(preference);
+          expect(app.selectedLocation?.id, serverA.id);
+          h.server.catalogueOverrides[serverA.id] = Location(
+            id: serverA.id,
+            city: serverA.city,
+            countryCode: serverA.countryCode,
+            displayName: serverA.displayName,
+            supportedProtocols: {
+              if (preference == VpnProtocolPreference.openVpn)
+                VpnProtocol.wireGuard
+              else
+                VpnProtocol.openVpn,
+            },
+          );
+          await app.refreshLocations();
+          await settle();
+          expect(app.selectedLocation?.id, explicit ? serverA.id : serverB.id);
+          expect(h.store.location, explicit ? serverA.id : null);
+          await app.quickConnect();
+          await settle();
+          if (explicit) {
+            expect(app.locationRefusal, isNotNull);
+            expect(h.server.requests, isEmpty);
+          } else {
+            expectOn(h, serverB);
+          }
+        });
+      }
+    }
+
+    for (final (source, last) in [
+      ('locations', 'locations'),
+      ('locations', 'stealth'),
+      ('devices', 'devices'),
+      ('devices', 'stealth'),
+    ]) {
+      for (final explicit in [false, true]) {
+        test('Stealth availability revises a suggestion '
+            '($source refresh, $last last, explicit $explicit)', () async {
+          final h = await lab(preference: VpnProtocolPreference.wireGuard);
+          h.store
+            ..location = explicit ? serverA.id : null
+            ..removedDeviceAccountValue = accountA.userId;
+          final app = h.open();
+          await app.initialize();
+          await app.setProtocolPreference(VpnProtocolPreference.stealth);
+          expect(app.selectedLocation, serverA);
+          expect(app.currentDeviceId, isNull);
+
+          // Both public nodes still offer WireGuard. Only Stealth changed.
+          h.server.stealthLocations = [serverB.id];
+          final gate = Completer<void>();
+          h.server.beforeRequest[last] = () => gate.future;
+          final read = source == 'devices'
+              ? app.refreshDevices()
+              : app.refreshLocations();
+          await settle();
+          gate.complete();
+          await read;
+          await settle();
+          expect(h.server.beforeRequest, isEmpty);
+          expect(app.orderedLocations, [serverB]);
+          expect(app.selectedLocation?.id, explicit ? serverA.id : serverB.id);
+          expect(h.store.location, explicit ? serverA.id : null);
+          await app.quickConnect();
+          await settle();
+          if (explicit) {
+            expect(app.locationRefusal, isNotNull);
+            expect(h.server.requests, isEmpty);
+          } else {
+            expectOn(h, serverB);
+            expect(app.activeProtocol, VpnProtocol.stealth);
+          }
+        });
+      }
+    }
+
     group('a full server, with OpenVPN', () {
+      test('a server vanishes while the first enrollment is in flight',
+          () async {
+        final h = await lab(preference: VpnProtocolPreference.openVpn);
+        h.bridge.stealthVersion = null;
+        h.openVpn.available = true;
+        h.store.location = null;
+        final app = h.open();
+        await app.initialize();
+        h.server.beforeAnswer['register source'] = () async {
+          h.server.hidden.add(serverA.id);
+          await app.refreshLocations();
+        };
+        await app.quickConnect();
+        await settle();
+        expectOn(h, serverA);
+        await app.disconnectVpn();
+        expect(app.locations, [serverB]);
+        expect(app.selectedLocation, serverA);
+        await app.quickConnect();
+        await settle();
+        expectOn(h, serverA);
+        expect(h.server.openVpnRequests, 2);
+        expect(h.store.location, isNull);
+      });
+
+      for (final timing in [
+        'restart',
+        'empty catalogue',
+        'manual refresh',
+        'cancel',
+        'retry',
+        'connected',
+      ]) {
+        test('checks the inventory before following a public suggestion '
+            '($timing)', () async {
+          final h = await lab(
+            preference: VpnProtocolPreference.openVpn,
+            killSwitch: false,
+          );
+          h.bridge.stealthVersion = null;
+          h.openVpn.available = true;
+          h.store.location = null;
+          var app = h.open();
+          await app.initialize();
+          await app.quickConnect();
+          await settle();
+          expectOn(h, serverA);
+          if (timing != 'connected') await app.disconnectVpn();
+          h.server.hidden.add(serverA.id);
+          if (timing == 'empty catalogue') h.server.hidden.add(serverB.id);
+          void failInventory() => throw const SocketException('unavailable');
+          if (timing != 'connected') {
+            h.server.beforeRequest['devices'] = failInventory;
+          }
+          if (timing == 'manual refresh' || timing == 'connected') {
+            await app.refreshDevices();
+            await app.refreshLocations();
+            if (timing == 'connected') await app.disconnectVpn();
+          } else {
+            app = h.open();
+            await app.initialize();
+          }
+          if (timing != 'connected') expect(app.devicesReachable, isFalse);
+          if (timing == 'cancel') {
+            final gate = Completer<void>();
+            h.server.beforeRequest['devices'] = () => gate.future;
+            final attempt = app.quickConnect();
+            await settle();
+            expect(h.server.beforeRequest, isEmpty);
+            final stop = app.disconnectVpn();
+            await settle();
+            gate.complete();
+            await stop;
+            await attempt;
+          } else if (timing == 'retry') {
+            h.server.beforeRequest['devices'] = failInventory;
+            await app.quickConnect();
+            expect(app.errorMessage, isNotNull);
+          }
+          await settle();
+          expect(h.store.location, isNull);
+          expect(h.server.openVpnRequests, 1);
+          await app.quickConnect();
+          await settle();
+          expectOn(h, serverA);
+          expect(h.server.openVpnRequests, 2);
+          expect(h.store.location, isNull);
+        });
+      }
+
+      for (final timing in ['enrollment', 'inventory', 'restart', 'alone']) {
+        for (final explicit in [false, true]) {
+          test('keeps the admitted suggestion without a cache '
+              '($timing, newer choice $explicit)', () async {
+            final h = await lab(preference: VpnProtocolPreference.openVpn);
+            h.bridge.stealthVersion = null;
+            h.openVpn.available = true;
+            h.store.location = null;
+            var app = h.open();
+            await app.initialize();
+            await app.quickConnect();
+            await settle();
+            expectOn(h, serverA);
+            expect(h.store.cache, isNull);
+            expect(h.store.location, isNull);
+            await app.disconnectVpn();
+            if (explicit) await app.prepareLocationChange(serverB);
+            h.server.hidden.add(serverA.id);
+            if (timing == 'alone') h.server.hidden.add(serverB.id);
+            if (timing == 'inventory') await app.refreshDevices();
+            if (timing == 'restart') {
+              app = h.open();
+              await app.initialize();
+            } else {
+              await app.refreshLocations();
+            }
+            await settle();
+            expect(app.orderedLocations, contains(serverA));
+            expect(h.store.location, explicit ? serverB.id : null);
+            if (explicit) {
+              expect(app.selectedLocation, timing == 'alone' ? isNull : serverB);
+              return;
+            }
+            expect(app.selectedLocation, serverA);
+            await app.quickConnect();
+            await settle();
+            expectOn(h, serverA);
+            expect(h.server.openVpnRequests, 2);
+            expect(h.store.location, isNull);
+          });
+        }
+      }
+
+      for (final explicit in [false, true]) {
+        test('the inventory publishes a withdrawal and readmission '
+            '(explicit $explicit)', () async {
+          final h = await lab(preference: VpnProtocolPreference.openVpn);
+          h.bridge.stealthVersion = null;
+          h.openVpn.available = true;
+          h.store.location = explicit ? serverA.id : null;
+          final app = h.open();
+          await app.initialize();
+          await app.quickConnect();
+          await settle();
+          expectOn(h, serverA);
+          await app.disconnectVpn();
+          h.server.hidden.add(serverA.id);
+          await app.refreshLocations();
+          expect(app.selectedLocation, serverA);
+
+          String? published;
+          app.addListener(() => published = app.selectedLocation?.id);
+          h.server.deviceOverrides[serverA.id] = const Location(
+            id: 'source',
+            city: 'Source',
+            countryCode: 'DE',
+            displayName: 'Source',
+            supportedProtocols: {VpnProtocol.wireGuard},
+          );
+          await app.refreshDevices();
+          expect(app.orderedLocations, [serverB]);
+          expect(app.selectedLocation?.id, explicit ? null : serverB.id);
+          expect(published, app.selectedLocation?.id);
+          h.server.deviceOverrides.clear();
+          await app.refreshDevices();
+          expect(app.selectedLocation, serverA);
+          expect(published, serverA.id);
+          expect(h.store.location, explicit ? serverA.id : null);
+        });
+      }
+
+      test('keeps a newly enrolled device before its first inventory row',
+          () async {
+        final h = await lab(preference: VpnProtocolPreference.openVpn);
+        h.bridge.stealthVersion = null;
+        h.openVpn.available = true;
+        final app = h.open();
+        await app.initialize();
+        await app.quickConnect();
+        await settle();
+        expectOn(h, serverA);
+        expect(app.devices, isEmpty);
+        expect(h.store.cache, isNull);
+        await app.disconnectVpn();
+        h.server.hidden.add(serverA.id);
+        await app.refreshLocations();
+        expect(app.selectedLocation?.id, serverA.id);
+        expect(
+          app.orderedLocations.map((node) => node.id),
+          contains(serverA.id),
+        );
+        final reads = h.server.deviceReads;
+        await app.quickConnect();
+        await settle();
+        expect(h.server.deviceReads, greaterThan(reads));
+        expect(h.server.openVpnRequests, 2);
+        expectOn(h, serverA);
+      });
+
+      for (final changed in [false, true]) {
+        test('a refusal after signing in again preserves a choice that '
+            '${changed ? "changed" : "could not be read"}', () async {
+          final h = await lab(
+            preference: VpnProtocolPreference.openVpn,
+            killSwitch: false,
+          );
+          h.openVpn.available = true;
+          h.bridge.stealthVersion = null;
+          const ordered = '{"version":1,"id":"source","after":"previous"}';
+          h.store.location = ordered;
+          final app = h.open();
+          await app.initialize();
+          await settle();
+          await app.quickConnect();
+          await settle();
+          expectOn(h, serverA);
+          await app.disconnectVpn();
+          await app.signOut();
+          expect(
+            await app.signIn(email: accountA.email, password: 'synthetic'),
+            isTrue,
+          );
+          await settle();
+          h.server.full.add(serverA.id);
+          var reads = 0;
+          h.store.readLocation = () async {
+            reads++;
+            if (!changed) throw StateError('unavailable choice');
+            return h.store.location = serverB.id;
+          };
+          await app.quickConnect();
+          await settle();
+          expect(
+            app.deviceEnrollmentIssue?.kind,
+            DeviceEnrollmentIssueKind.serverFull,
+          );
+          expect(reads, 1);
+          expect(h.store.location, changed ? serverB.id : ordered);
+        });
+      }
+
+      for (final (cached, signInAgain) in [
+        (false, false),
+        (true, false),
+        (false, true),
+        (true, true),
+      ]) {
+        test('a successful readmission clears the old refusal across launches '
+            '(cached $cached, sign in again $signInAgain)', () async {
+          final h = await lab(
+            preference: VpnProtocolPreference.openVpn,
+            killSwitch: false,
+          );
+          h.openVpn.available = true;
+          if (!cached) h.bridge.stealthVersion = null;
+          final choice = switch ((cached, signInAgain)) {
+            (false, _) => '{"version":1,"id":"source","after":"previous"}',
+            (true, true) => '{"version":1,"id":"source","reading":"device-1"}',
+            _ => serverA.id,
+          };
+          h.store.location = choice;
+          final app = h.open();
+          await app.initialize();
+          await settle();
+          await app.quickConnect();
+          await settle();
+          expectOn(h, serverA);
+          await app.disconnectVpn();
+          await app.refreshDevices();
+          h.server.hidden.add(serverA.id);
+          h.server.full.add(serverA.id);
+          await app.refreshLocations();
+          await app.quickConnect();
+          await settle();
+          expect(
+            app.deviceEnrollmentIssue?.kind,
+            DeviceEnrollmentIssueKind.serverFull,
+          );
+          expect(h.store.location, contains('"full":true'));
+          if (signInAgain) {
+            await app.signOut();
+            expect(
+              await app.signIn(email: accountA.email, password: 'synthetic'),
+              isTrue,
+            );
+            await settle();
+            expect(app.selectedLocation, isNull);
+          }
+          h.server.hidden.clear();
+          h.server.full.clear();
+          await app.refreshLocations();
+          // Discovery alone cannot prove this device was readmitted.
+          expect(h.store.location, contains('"full":true'));
+          await app.quickConnect();
+          await settle();
+          expectOn(h, serverA);
+          expect(h.store.location, choice);
+          await app.disconnectVpn();
+          h.server.hidden.add(serverA.id);
+          await app.refreshLocations();
+          expect(app.selectedLocation?.id, serverA.id);
+          final reopened = h.open();
+          await reopened.initialize();
+          await settle();
+          expect(reopened.selectedLocation?.id, serverA.id);
+          await reopened.quickConnect();
+          await settle();
+          expectOn(h, serverA);
+          expect(h.server.openVpnRequests, 4);
+        });
+      }
+
+      test('changing protocol resolves an unlisted server from the inventory',
+          () async {
+        final h = await lab(preference: VpnProtocolPreference.wireGuard);
+        h.bridge.stealthVersion = null;
+        h.openVpn.available = true;
+        final first = h.open();
+        await first.initialize();
+        await connectTo(first, serverA);
+        await first.disconnectVpn();
+        h.server.hidden.add(serverA.id);
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        expect(app.selectedLocation, isNull);
+        expect(h.store.cache, isNull);
+        final reads = h.server.deviceReads;
+        await app.setProtocolPreference(VpnProtocolPreference.openVpn);
+        expect(app.selectedLocation?.id, serverA.id);
+        expect(h.server.deviceReads, reads);
+        await app.quickConnect();
+        expectOn(h, serverA);
+      });
+
       Future<DeviceLab> hidden({bool full = false}) async {
         final h = await lab(preference: VpnProtocolPreference.openVpn);
         h.openVpn.available = true;
@@ -1874,6 +3310,276 @@ void main() {
         await signIn(app, accountA);
         await connectTo(app, serverB);
         expectOn(h, serverB);
+      });
+
+      test('A01 two voluntary removals survive a restart independently', () async {
+        final h = await lab();
+        var app = await used(h);
+        expect(await app.signOutAndForgetDevice(), DeviceForgetResult.forgotten);
+        await signIn(app, accountB);
+        expect(await app.signOutAndForgetDevice(), DeviceForgetResult.forgotten);
+        app = h.open();
+        await app.initialize();
+        await signIn(app, accountA);
+        expect(h.computers, isEmpty);
+        await connectTo(app, serverA);
+        expectOn(h, serverA);
+        await app.disconnectVpn();
+        await app.signOut();
+        await signIn(app, accountB);
+        expect(app.currentDeviceId, isNull);
+        expect(h.computers.single.account, accountA.userId);
+      });
+
+      for (final cleared in [false, true]) {
+        test('A05 restart with B token and A owner, cleared id $cleared', () async {
+          final h = await lab();
+          await used(h);
+          final id = h.computers.single.id;
+          h.close();
+          h.server.signedIn = accountB;
+          await h.bridge.prepareIdentityForAccount(accountB.userId);
+          h.store.savedToken = 'synthetic-B';
+          if (cleared) h.store.deviceId = null;
+          final app = h.open();
+          await app.initialize();
+          await settle();
+          expect(app.profile?.userId, accountB.userId);
+          expect(h.store.removedDeviceAccountValue, isNull);
+          expect(h.store.owner?.accountId, accountB.userId);
+          expect(app.currentDeviceId, isNot(id));
+          expect(app.currentDeviceId, h.server.devicesOfAccount.single.id);
+          expect(h.computers.first.id, id);
+        });
+      }
+
+      for (final cache in [true, false]) {
+        test('A05 unowned id cannot mark B removed (cache $cache)', () async {
+          final h = await lab();
+          await used(h);
+          final id = h.computers.single.id;
+          h.close();
+          h.store.owner = null;
+          if (!cache) h.store.cache = null;
+          h.server.signedIn = accountB;
+          await h.bridge.prepareIdentityForAccount(accountB.userId);
+          h.store.savedToken = 'synthetic-B';
+          final app = h.open();
+          await app.initialize();
+          await settle();
+          expect(app.profile?.userId, accountB.userId);
+          expect(h.store.removedDeviceAccountValue, isNull);
+          expect(app.currentDeviceId, h.server.devicesOfAccount.single.id);
+          expect(app.currentDeviceId, isNot(id));
+        });
+      }
+
+      test('A05 interrupt a legacy sign-in before B lists devices', () async {
+        final h = await lab();
+        await used(h);
+        h.close();
+        h.store.owner = null;
+        h.server.beforeRequest['me'] = () =>
+            throw refusal(HttpStatus.unauthorized, 'unauthorized');
+        var app = h.open();
+        await app.initialize();
+        await settle();
+        expect(app.profile, isNull);
+        expect(h.store.deviceId, isNotNull);
+        final reading = Completer<void>();
+        final held = Completer<void>();
+        h.server.beforeRequest['devices'] = () {
+          reading.complete();
+          return held.future;
+        };
+        final command = app.signIn(email: accountB.email, password: 'synthetic');
+        await reading.future;
+        h.close();
+        held.complete();
+        await command;
+        app = h.open();
+        await app.initialize();
+        await settle();
+        expect(app.profile?.userId, accountB.userId);
+        expect(h.store.removedDeviceAccountValue, isNull);
+        expect(app.currentDeviceId, h.server.devicesOfAccount.single.id);
+      });
+
+      test('A06 retry a transient id read in the same session', () async {
+        final h = await lab();
+        h.store.failDeviceRead = true;
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        expect(h.computers, isEmpty);
+        expect(await app.signOutAndForgetDevice(), DeviceForgetResult.failed);
+        h.store.failDeviceRead = false;
+        await app.refreshDevices();
+        await settle();
+        await connectTo(app, serverB);
+        expectOn(h, serverB);
+      });
+
+      test('A06 an old read failure does not follow a new session', () async {
+        final h = await lab();
+        h.store.failDeviceRead = true;
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        h.store.failDeviceRead = false;
+        await app.signOut();
+        await signIn(app, accountB);
+        await connectTo(app, serverB);
+        expectOn(h, serverB);
+      });
+
+      test('A06 the owner recovers the unreadable id at quota', () async {
+        final h = await lab();
+        h.server.limit = 1;
+        await used(h);
+        h.store.failDeviceRead = true;
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        expect(app.currentDeviceId, h.computers.single.id);
+        expect(await app.signOutAndForgetDevice(), DeviceForgetResult.forgotten);
+        expect(h.computers, isEmpty);
+      });
+
+      test('A06 unknown owner and id never authorize local erasure', () async {
+        final h = await lab();
+        await used(h);
+        h.store
+          ..failDeviceRead = true
+          ..failOwnerRead = true;
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        expect(await app.signOutAndForgetDevice(), DeviceForgetResult.failed);
+        expect(app.deviceErrorMessage, isNotNull);
+        expect(h.bridge.hasWireGuardKey, isTrue);
+        expect(h.store.owner?.deviceId, h.computers.single.id);
+        expect(h.server.requests, isNot(contains('remove')));
+      });
+
+      test('A07 lost POST after deletion survives a key change', () async {
+        final h = await lab(
+          preference: VpnProtocolPreference.wireGuard,
+          killSwitch: false,
+        );
+        final registered = Completer<void>();
+        final held = Completer<void>();
+        h.server.beforeAnswer['register source'] = () async {
+          registered.complete();
+          await held.future;
+          throw const HttpException('Connection closed');
+        };
+        final app = h.open();
+        await app.initialize();
+        await registered.future;
+        await app.refreshDevices();
+        expect(
+          await app.revokeDevice(app.devices.single),
+          DeviceRevocationResult.revoked,
+        );
+        held.complete();
+        await settle();
+        await app.signOut();
+        await signIn(app, accountB);
+        await app.signOut();
+        await signIn(app, accountA);
+        expect(h.store.removedDeviceAccountValue, accountA.userId);
+        h.store.autoConnect = true;
+        await h.open().initialize();
+        await settle();
+        expect(h.server.devicesOfAccount, isEmpty);
+        expect(h.app.currentDeviceId, isNull);
+      });
+
+      for (final restart in [true, false]) {
+        test(
+          'A01 storage recovers after sign-out before B, restart $restart',
+          () async {
+            final h = await lab();
+            var app = await used(h);
+            h.store.failRemovalWrite = true;
+            h.server.removeDevice(h.computers.single.id);
+            await app.refreshDevices();
+            await settle();
+            await app.signOut();
+            expect(await h.store.deferredDeviceRemovals(), {accountA.userId});
+            h.store.failRemovalWrite = false;
+            if (restart) {
+              app = h.open();
+              await app.initialize();
+              await settle();
+            }
+            await signIn(app, accountB);
+            expect(h.server.devicesOfAccount, hasLength(1));
+            expect(await h.store.deferredDeviceRemovals(), isEmpty);
+            app = h.open();
+            await app.initialize();
+            await settle();
+            await app.signOut();
+            await signIn(app, accountA);
+            expect(h.server.devicesOfAccount, isEmpty);
+            expect(h.store.removedDeviceAccountValue, accountA.userId);
+          },
+        );
+      }
+
+      test('A01 failed withdrawal write survives B and restart', () async {
+        final h = await lab();
+        var app = await used(h);
+        h.store.failRemovalWrite = true;
+        h.server.removeDevice(h.computers.single.id);
+        await app.refreshDevices();
+        await settle();
+        h.store.failRemovalWrite = false;
+        await app.signOut();
+        await signIn(app, accountB);
+        expect(h.server.devicesOfAccount, hasLength(1));
+        app = h.open();
+        await app.initialize();
+        await settle();
+        await app.signOut();
+        await signIn(app, accountA);
+        expect(h.server.devicesOfAccount, isEmpty);
+        expect(h.store.removedDeviceAccountValue, accountA.userId);
+      });
+
+      test('audit device removal survives signing in to another account', () async {
+        final h = await lab();
+        final app = await used(h);
+        h.server.removeDevice(h.computers.single.id);
+        await app.refreshDevices();
+        await settle();
+        expect(h.computers, isEmpty);
+        expect(h.store.removedDeviceAccountValue, accountA.userId);
+
+        await app.signOut();
+        await signIn(app, accountB);
+        expect(h.computers.single.account, accountB.userId);
+        await app.signOut();
+
+        // No VPN connection was requested on account A after removal.
+        await signIn(app, accountA);
+        expect(h.computers.where((d) => d.account == accountA.userId), isEmpty);
+        expect(app.currentDeviceId, isNull);
+      });
+
+      test('audit forget - a voluntary withdrawal survives a switch to B', () async {
+        final h = await lab();
+        final app = await used(h);
+        expect(await app.signOutAndForgetDevice(), DeviceForgetResult.forgotten);
+        expect(h.computers, isEmpty);
+        expect(h.store.removedDeviceAccountValue, accountA.userId);
+        await signIn(app, accountB);
+        expect(h.computers.single.account, accountB.userId);
+        await app.signOut();
+        await signIn(app, accountA);
+        expect(h.computers.where((d) => d.account == accountA.userId), isEmpty);
+        expect(app.currentDeviceId, isNull);
       });
 
       test('a removed or forgotten computer is not found again', () async {

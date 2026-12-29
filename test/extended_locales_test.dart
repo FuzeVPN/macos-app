@@ -2,7 +2,9 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fuzevpn_macos/app_controller.dart' show AppSection;
 import 'package:fuzevpn_macos/app_theme.dart';
+import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/l10n/date_time_format.dart';
 import 'package:fuzevpn_macos/l10n/framework_editing_labels.dart';
@@ -148,6 +150,41 @@ void main() {
       );
     }
   });
+
+  for (final (code, open, popup) in const [
+    ('ha', 'Buɗe menu na kewayawa', 'Menu mai tasowa'),
+    ('mg', 'Sokafy ny menio fitetezana', 'Menio mipoitra'),
+    ('so', 'Fur liiska hagidda', 'Liiska soo baxa'),
+    ('yo', 'Ṣí àkójọ ìtọ́sọ́nà', 'Àkójọ tó yọ jáde'),
+    ('ig', 'Mepee menu njikwa', 'Menu na-apụta'),
+    ('rw', 'Fungura menu yo kugendamo', 'Menu yigaragaza'),
+  ]) {
+    testWidgets('compact navigation and menus speak $code', (tester) async {
+      withHostPlatform(HostPlatform.macos);
+      await tester.binding.setSurfaceSize(const Size(580, 850));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final app = ConnectionUxController()
+        ..language = AppLanguageLocale.fromStorage(code)
+        ..section = AppSection.settings;
+      addTearDown(app.dispose);
+      await tester.pumpWidget(FuzeVpnApp(controller: app));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip(open), findsOneWidget);
+      expect(find.byTooltip('Open navigation menu'), findsNothing);
+      for (final selector in [
+        find.byKey(const ValueKey('settings-category-selector')),
+        find.byType(DropdownButtonFormField<AppLanguage>),
+      ]) {
+        await tester.ensureVisible(selector);
+        await tester.tap(selector);
+        await tester.pumpAndSettle();
+        expect(find.bySemanticsLabel(popup), findsOneWidget);
+        expect(find.bySemanticsLabel('Popup menu'), findsNothing);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+      }
+    });
+  }
 
   testWidgets('all 70 locales load application and framework controls', (
     tester,

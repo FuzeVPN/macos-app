@@ -7,12 +7,17 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
+import 'package:fuzevpn_macos/app_exit.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/platform_features.dart';
+import 'package:fuzevpn_macos/core/stealth_cache.dart';
 import 'package:fuzevpn_macos/core/windows_update_controller.dart';
+import 'package:fuzevpn_macos/l10n/app_localizations.dart';
+import 'package:fuzevpn_macos/l10n/framework_localizations.dart';
 
 import 'support/audit_fixtures.dart';
 import 'support/desktop_platforms.dart';
@@ -24,6 +29,58 @@ const _silentServer =
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => withHostPlatform(HostPlatform.macos));
+
+  testWidgets(
+    'audit exit - silent OpenVPN must not claim an inactive kill switch',
+    (tester) async {
+      final h = await _open(killSwitch: false);
+      try {
+        h.engine.goSilent();
+        await _elapse(tester, const Duration(seconds: 30));
+        expect(h.engine.session, isTrue);
+        expect(h.engine.appliedKillSwitch, isFalse);
+        expect(h.app.killSwitchEnabled, isFalse);
+        expect(h.app.vpnStatus, VpnStatus.error);
+        expect(h.app.errorMessage, _silentServer);
+        expect(h.app.canDisconnectVpn, isTrue);
+        expect(h.app.confirmedBlockingProtection, isFalse);
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: const Locale('fr'),
+            supportedLocales: AppStrings.supportedLocales,
+            localizationsDelegates: [
+              AppLocalizations.delegate,
+              ...appFrameworkLocalizationsDelegates,
+            ],
+            home: const Scaffold(body: Text('Exit fixture')),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final ctx = tester.element(find.text('Exit fixture'));
+        unawaited(requestAppExit(ctx, h.app));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.byType(AlertDialog), findsOneWidget);
+        final disconnect = find.byKey(const ValueKey('exit-disconnect'));
+        expect(tester.widget<OutlinedButton>(disconnect).onPressed, isNotNull);
+        expect(
+          find.text(
+            'FuzeVPN va se fermer. Le VPN peut rester actif grâce à l’extension réseau.',
+          ),
+          findsOneWidget,
+        );
+        final status = find.byKey(const ValueKey('exit-protection-status'));
+        expect(
+          tester.widget<Text>(status).data,
+          'Cette protection n’est pas confirmée. Ne supposez pas que le trafic est bloqué. Vérifiez les réglages et contactez l’assistance si le problème persiste.',
+        );
+        expect(find.textContaining('kill switch'), findsNothing);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        h.app.dispose();
+      }
+    },
+  );
 
   for (final opened in [false, true]) {
     final when = opened ? 'before FuzeVPN opened' : 'while FuzeVPN runs';
@@ -115,6 +172,50 @@ void main() {
     expect(h.wireguard.connectCalls, greaterThan(0));
     h.app.dispose();
   });
+
+  for (final choice in ['auto', 'openvpn', 'unreadable', 'stop']) {
+    testWidgets(
+      'a silent OpenVPN at launch retries the local choice ($choice)',
+      (tester) async {
+        final store = _CachedStore(choice == 'openvpn' ? choice : 'auto')
+          ..failures = choice == 'unreadable' ? 100 : 1
+          ..gate = choice == 'stop' ? Completer<void>() : null;
+        final h = await _open(silent: true, cached: store);
+        try {
+          expect(h.app.protocolPreferenceUnreadable, isTrue);
+          expect(h.wireguard.connectCalls, 0);
+          final accountReads = h.api.meCalls;
+          await _elapse(tester, const Duration(seconds: 6));
+          expect(store.reads, greaterThan(1));
+          if (choice == 'stop') {
+            await h.app.disconnectVpn();
+            store.gate!.complete();
+          }
+          await _elapse(tester, const Duration(seconds: 30));
+          expect(h.engine.reconnectCalls, 0);
+          expect(h.api.requestedServers, isEmpty);
+          expect(h.app.protocolPreferenceUnreadable, choice == 'unreadable');
+          if (choice == 'auto') {
+            expect(h.wireguard.connectCalls, 1);
+            expect(h.app.activeProtocol, VpnProtocol.wireGuard);
+            expect(h.app.tunnelLocationId, source.id);
+          } else {
+            expect(h.wireguard.connectCalls, 0);
+            expect(h.engine.session, choice != 'stop');
+            if (choice == 'stop') {
+              expect(h.app.vpnStatus, VpnStatus.disconnected);
+            } else {
+              expect(h.api.meCalls, accountReads);
+              expect(h.app.errorMessage, _silentServer);
+            }
+          }
+        } finally {
+          if (store.gate?.isCompleted == false) store.gate!.complete();
+          h.app.dispose();
+        }
+      },
+    );
+  }
 }
 
 typedef _Harness = ({
@@ -128,17 +229,19 @@ Future<_Harness> _open({
   bool killSwitch = false,
   bool silent = false,
   String preference = 'openvpn',
+  _CachedStore? cached,
 }) async {
   final engine = _OpenVpn()
     ..appliedKillSwitch = killSwitch
     ..session = true
     ..connected = !silent
     ..outage = silent;
-  final wireguard = ProbeWireGuard()..appliedKillSwitch = killSwitch;
+  final wireguard = (cached == null ? ProbeWireGuard() : _Fallback(engine))
+    ..appliedKillSwitch = killSwitch;
   final api = _Api(engine);
   final app = AppController(
     api: api,
-    store: _Store(preference)..killSwitchSetting = killSwitch,
+    store: (cached ?? _Store(preference))..killSwitchSetting = killSwitch,
     wireguard: wireguard,
     openVpn: engine,
     window: ProbeWindow(),
@@ -205,6 +308,10 @@ class _OpenVpn extends ProbeOpenVpn {
       NetworkProtectionStatus(
         active: session,
         killSwitch: appliedKillSwitch,
+        killSwitchVerified: session && appliedKillSwitch,
+        sessionGeneration: 'session',
+        appliedSplitMode: 'off',
+        hasRouteExceptions: false,
         phase: session ? 'tunnel' : 'inactive',
       );
 }
@@ -214,6 +321,13 @@ class _Api extends ProbeApi {
 
   final _OpenVpn engine;
   final requestedServers = <String>[];
+
+  @override
+  Future<Never> getAmneziaWgProfile({
+    required String token,
+    required String deviceId,
+    String? locationId,
+  }) async => throw const SocketException('No remote profile');
 
   /// The routes of the silent session hold the requests as well.
   @override
@@ -274,6 +388,55 @@ class _Store extends ProbeStore {
   Future<String?> vpnProtocol() async => preference;
   @override
   Future<String?> menuBarIcon() async => null;
+}
+
+// Automatic can switch engines without contacting the account service.
+class _Fallback extends ProbeWireGuard {
+  _Fallback(this.engine);
+  final _OpenVpn engine;
+
+  @override
+  Future<bool> isAmneziaWgAvailable() async => true;
+
+  @override
+  Future<void> connect(DeviceConfiguration configuration) async {
+    engine.end();
+    await super.connect(configuration);
+  }
+}
+
+class _CachedStore extends _Store {
+  _CachedStore(super.preference) {
+    owner = (accountId: account.userId, deviceId: device.deviceId);
+  }
+
+  int reads = 0;
+  int failures = 0;
+  Completer<void>? gate;
+
+  @override
+  Future<String?> vpnProtocol() async {
+    if (++reads <= failures) {
+      throw PlatformException(code: 'storage_access_denied');
+    }
+    await gate?.future;
+    return preference;
+  }
+
+  @override
+  Future<StealthCache?> stealthCache() async => StealthCache(
+    accountId: account.userId,
+    publicKey: 'public-key-not-logged',
+    location: serverA,
+    configuration: const DeviceConfiguration(
+      deviceId: 'device-test',
+      address: '10.0.0.1/32',
+      dns: ['1.1.1.1'],
+      serverPublicKey: 'server-material',
+      endpoint: '198.51.100.10:51820',
+      allowedIps: ['0.0.0.0/0'],
+    ),
+  );
 }
 
 class _NoUpdates extends WindowsUpdateController {

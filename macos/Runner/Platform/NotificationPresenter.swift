@@ -10,10 +10,76 @@ import AppKit
 import Foundation
 import UserNotifications
 
+/// Main queue, including the authorization and posting callbacks. The system
+/// can answer two permissions out of order. An add already handed to it
+/// cannot be cancelled, so hold the next add until that one can be removed.
+final class StatusNotificationQueue {
+    typealias Completion = (Bool) -> Void
+    typealias Operation = (@escaping Completion) -> Void
+
+    private let remove: () -> Void
+    private(set) var generation: UInt64 = 0
+    private var posting = false
+    private var waiting: (post: Operation, completion: Completion)?
+
+    init(remove: @escaping () -> Void) {
+        self.remove = remove
+    }
+
+    func show(authorize: Operation, post: @escaping Operation, completion: @escaping Completion) {
+        let ticket = invalidate()
+        authorize { granted in
+            guard granted, ticket == self.generation else {
+                completion(false)
+                return
+            }
+            self.waiting = (post, completion)
+            self.postNext()
+        }
+    }
+
+    func clear() {
+        _ = invalidate()
+        remove()
+    }
+
+    private func invalidate() -> UInt64 {
+        generation &+= 1
+        let ticket = generation
+        let previous = waiting
+        waiting = nil
+        previous?.completion(false)
+        return ticket
+    }
+
+    private func postNext() {
+        guard !posting, let next = waiting else { return }
+        waiting = nil
+        posting = true
+        let ticket = generation
+        next.post { posted in
+            let current = ticket == self.generation
+            // A clear may have reached the system before this add. Repeat
+            // it before submitting a newer status with the same identifier.
+            if !current { self.remove() }
+            self.posting = false
+            next.completion(current && posted)
+            self.postNext()
+        }
+    }
+}
+
 final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NotificationPresenter()
 
     static let requestIdentifier = "vpn-status"
+
+    private let notifications = StatusNotificationQueue {
+        let center = UNUserNotificationCenter.current()
+        let identifiers = [NotificationPresenter.requestIdentifier]
+        center.removePendingNotificationRequests(withIdentifiers: identifiers)
+        center.removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
 
     private override init() {
         super.init()
@@ -29,39 +95,41 @@ final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
     /// to the system.
     func show(title: String, message: String, completion: @escaping (Bool) -> Void) {
         let center = UNUserNotificationCenter.current()
-        let finish: (Bool) -> Void = { posted in DispatchQueue.main.async { completion(posted) } }
-        center.getNotificationSettings { settings in
-            switch settings.authorizationStatus {
-            case .authorized, .provisional:
-                Self.post(center, title: title, message: message, completion: finish)
-            case .notDetermined:
-                center.requestAuthorization(options: [.alert]) { granted, _ in
-                    if granted {
-                        Self.post(center, title: title, message: message, completion: finish)
-                    } else {
-                        finish(false)
+        notifications.show(authorize: { reply in
+            center.getNotificationSettings { settings in
+                switch settings.authorizationStatus {
+                case .authorized, .provisional:
+                    DispatchQueue.main.async { reply(true) }
+                case .notDetermined:
+                    center.requestAuthorization(options: [.alert]) { granted, _ in
+                        DispatchQueue.main.async { reply(granted) }
                     }
+                default:
+                    DispatchQueue.main.async { reply(false) }
                 }
-            default:
-                finish(false)
             }
-        }
+        }, post: { reply in
+            Self.post(center, title: title, message: message, generation: self.notifications.generation) { posted in
+                DispatchQueue.main.async { reply(posted) }
+            }
+        }, completion: completion)
     }
 
-    private static func post(_ center: UNUserNotificationCenter, title: String, message: String,
+    private static func post(_ center: UNUserNotificationCenter, title: String, message: String, generation: UInt64,
                              completion: @escaping (Bool) -> Void) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = message
         content.sound = nil
         content.interruptionLevel = .active
+        content.userInfo = ["statusGeneration": NSNumber(value: generation)]
         let request = UNNotificationRequest(identifier: requestIdentifier, content: content, trigger: nil)
         center.add(request) { error in completion(error == nil) }
     }
 
     /// `clearNotification`: what the last one said is over.
     func clear() {
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [Self.requestIdentifier])
+        notifications.clear()
     }
 
     /// `granted`, `denied` or `not_determined`.
@@ -115,7 +183,11 @@ final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
                                 willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler:
                                 @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .list])
+        // The system can ask to present an in-flight request after clear.
+        let generation = (notification.request.content.userInfo["statusGeneration"] as? NSNumber)?.uint64Value
+        DispatchQueue.main.async {
+            completionHandler(generation == self.notifications.generation ? [.banner, .list] : [])
+        }
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter,

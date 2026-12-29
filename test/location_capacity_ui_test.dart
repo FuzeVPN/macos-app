@@ -7,6 +7,7 @@ import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/main.dart';
 
 import 'connection_ux_test.dart' show ConnectionUxController;
+import 'support/location_scroll.dart';
 
 void main() {
   testWidgets('capacity refusals offer the filtered locations in all languages', (
@@ -61,14 +62,14 @@ void main() {
         await tester.pumpAndSettle();
         expect(controller.section, AppSection.locations);
         final country = find.byKey(const ValueKey('location-open-country-DE'));
-        await tester.ensureVisible(country);
-        await tester.pumpAndSettle();
+        await revealLocationRow(tester, country);
         await tester.tap(country);
         await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('location-select-city-DE-frankfurt')),
-          findsOneWidget,
+        final city = find.byKey(
+          const ValueKey('location-select-city-DE-frankfurt'),
         );
+        await revealLocationRow(tester, city);
+        expect(city, findsOneWidget);
         expect(find.textContaining('Frankfurt 1'), findsOneWidget);
         expect(find.text('Frankfurt 2'), findsNothing);
         expect(

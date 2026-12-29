@@ -7,6 +7,8 @@ import 'package:fuzevpn_macos/core/automatic_network_memory.dart';
 import 'package:fuzevpn_macos/core/secure_store.dart';
 import 'package:fuzevpn_macos/core/window_bridge.dart';
 
+import 'support/device_store.dart';
+
 class _Network extends WindowBridge {
   String? id = 'wifi';
   Completer<String?>? pending;
@@ -16,7 +18,7 @@ class _Network extends WindowBridge {
       pending == null ? id : pending!.future;
 }
 
-class _Store extends SecureStore {
+class _Store extends SecureStore with FakeDeviceStore {
   String? removedDeviceAccountValue;
   @override
   Future<String?> removedDeviceAccount() async => removedDeviceAccountValue;

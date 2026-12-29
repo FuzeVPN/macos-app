@@ -18,6 +18,8 @@
 // its own byte buffers after use, but not the message nor the strings decoded
 // from it, which Swift cannot clear.
 
+import CryptoKit
+import Darwin
 import Foundation
 import NetworkExtension
 
@@ -25,6 +27,9 @@ enum TunnelIPC {
     static let version = 1
     /// Key of the JSON request in the start options of the tunnel session.
     static let startOptionKey = "fuzevpn.request"
+    /// There is no live generation before startTunnel. Match the user of
+    /// these start options and the request's epoch to the saved manager.
+    static let startUserKey = "fuzevpn.user"
     /// Start option beside the request: `true` when the application, without
     /// the user, resumes a session that ended without it. The extension then
     /// refuses a start that would undo a stop made outside the application
@@ -35,6 +40,11 @@ enum TunnelIPC {
     /// Resolvers of an AmneziaWG profile, the limit of the engine and of the
     /// Dart validation too.
     static let maximumAmneziaWgResolvers = 8
+    // The attempts, final routes, a possible return to standby and margin
+    // for stopping the engines, saving the record and delivering the reply.
+    static let wireGuardAttemptsMs: UInt64 = 65_000
+    static let wireGuardSettingsMs: UInt64 = 20_000
+    static let wireGuardReplyMs = wireGuardAttemptsMs + 2 * wireGuardSettingsMs + 10_000
     /// Error domain of the NSError the provider passes to `startTunnel`'s
     /// completion handler; read back by the app with `fetchLastDisconnectError`.
     static let errorDomain = "com.fuzevpn.tunnel"
@@ -50,6 +60,11 @@ enum TunnelIPC {
     /// then refused; the next prepare or connect saves a new
     /// providerConfiguration without it.
     static let configurationReleasedKey = "released"
+    /// An interrupted release may only resume on the activation it targeted.
+    static let configurationReleasedGenerationKey = "releasedGeneration"
+    /// The provider may still see this epoch if Runner exited after saving
+    /// its release and before sending the corresponding stop.
+    static let configurationReleasedEpochKey = "releasedEpoch"
     /// The macOS account (its uid, as text) whose application last prepared
     /// or connected: every account of the Mac sees this one configuration
     /// (AutomaticResume). Missing in one saved by an earlier version.
@@ -61,6 +76,9 @@ enum TunnelIPC {
     /// (TunnelRequest.epoch), and a restore record or a start of an earlier
     /// one is not used any more (RestorePolicy.isCurrent, isAbandoned).
     static let configurationEpochKey = "epoch"
+    /// Optional transaction identifier inside the connect secret. Only a
+    /// local Keychain commit for this identifier can publish that record.
+    static let restoreTransaction = "restoreTransaction"
 }
 
 /// Protocol families that can own the tunnel session.
@@ -73,6 +91,24 @@ enum TunnelOwner: String, Codable, CaseIterable {
 
     var isWireGuardFamily: Bool {
         self == .wireguard || self == .amneziawg || self == .stealth
+    }
+
+    /// Only the engine running now may return counters. A restore can
+    /// belong to another family than the most recent prepare.
+    func reportsTraffic(for method: String, phase: TunnelPhase, running: Bool) -> Bool {
+        guard phase == .tunnel, running else { return false }
+        return isWireGuardFamily && method == TunnelMethod.wireguard("trafficStatistics") ||
+            self == .openvpn && method == TunnelMethod.openvpn("trafficStatistics")
+    }
+
+    /// Both channels may release an unowned standby. Neither can stop the
+    /// other family's engine, or discard the record it is about to commit.
+    func isOtherFamilyStop(_ method: String) -> Bool {
+        switch method {
+        case "wireguard.disconnect", "wireguard.suspendForMigration": return self == .openvpn
+        case "openvpn.disconnect", "openvpn.suspendForMigration": return isWireGuardFamily
+        default: return false
+        }
     }
 }
 
@@ -88,6 +124,8 @@ enum TunnelPhase: String, Codable {
 enum TunnelMethod {
     // Session-wide, answered on the concurrent status queue.
     static let sessionStatus = "session.status"
+    /// Ask whether the exact timed-out request owns a live tunnel.
+    static let sessionWireGuardResult = "session.wireGuardResult"
     static let sessionSnapshot = "session.snapshot"   // diagnostics snapshot
     static let sessionTrace = "session.trace"         // native local trace
     // The application stops the session next, to start it again with other
@@ -97,12 +135,21 @@ enum TunnelMethod {
     // restore record follows (RestorePolicy.renewStealth). Unlike the others,
     // served on the work queue, in turn with the connections.
     static let sessionRenewStealth = "session.renewStealth"
+    static let sessionCommitRestore = "session.commitRestore"
 
     static let wireguardPrefix = "wireguard."
     static let openvpnPrefix = "openvpn."
 
     static func wireguard(_ name: String) -> String { wireguardPrefix + name }
     static func openvpn(_ name: String) -> String { openvpnPrefix + name }
+
+    static func usesWireGuardDeadline(_ method: String) -> Bool {
+        switch method {
+        case "wireguard.connect", "wireguard.connectAmneziaWg", "wireguard.connectStealth", "wireguard.reconnect":
+            return true
+        default: return false
+        }
+    }
 }
 
 /// A JSON value restricted to what Flutter's standard method codec carries:
@@ -252,6 +299,122 @@ extension JSONValue: Codable {
     }
 }
 
+/// A connection, suspension or key change sent to a running provider acts
+/// only on this user's session. Unlike a saved epoch, the generation also
+/// changes on a successful handover within the same running extension.
+struct SessionMutation: Codable, Equatable {
+    let user: String
+    let generation: String
+
+    /// Settings can be reused by a new connection, while a running engine
+    /// can replace its routes without a handover. Both events invalidate
+    /// consent based on the displayed session. Two compact UUIDs fit the
+    /// existing 64-character channel limit and carry no desktop identifier.
+    static func displayedGeneration(plan: UUID, live: SessionMutation?) -> String {
+        guard let live = live, let activation = UUID(uuidString: live.generation) else {
+            return plan.uuidString
+        }
+        return (plan.uuidString + activation.uuidString).replacingOccurrences(of: "-", with: "")
+    }
+
+    static func probeRefusal(expectedUser: String?, live: SessionMutation?) -> TunnelError? {
+        guard let expected = expectedUser else { return nil }
+        guard let live = live, !live.user.isEmpty, !live.generation.isEmpty else {
+            return TunnelError("runtime_status_unavailable")
+        }
+        return live.user == expected ? nil : TunnelError("runtime_owned_by_another_user")
+    }
+
+    /// Only a stable, known live owner can identify the desktop to which
+    /// measured traffic belongs. The reply never includes a user identifier.
+    static func otherDesktop(_ requester: String?, before: SessionMutation?, after: SessionMutation?) -> Bool? {
+        guard let requester = requester, !requester.isEmpty, let before = before,
+              !before.user.isEmpty, !before.generation.isEmpty, before == after else { return nil }
+        return requester != before.user
+    }
+
+    /// The provider uses the same sets to start a session, arm cancellation
+    /// and interrupt recovery. A newly supported connect cannot silently
+    /// bypass the ownership check.
+    static let prepareMethods: Set<String> = [
+        "wireguard.prepareConnection", "wireguard.prepareAmneziaWgConnection", "openvpn.prepareConnection",
+    ]
+    static let connectMethods: Set<String> = [
+        "wireguard.connect", "wireguard.reconnect", "wireguard.connectAmneziaWg",
+        "wireguard.connectStealth", "openvpn.importAndConnect", "openvpn.reconnect",
+    ]
+
+    static func protects(_ method: String, automaticRestart: Bool = false) -> Bool {
+        switch method {
+        case TunnelMethod.sessionRestarting:
+            // Only a deliberate change of desktop may announce a restart
+            // to a foreign provider. A resume carries its usual mutation.
+            return automaticRestart
+        case "wireguard.suspendForMigration", "openvpn.suspendForMigration",
+             "wireguard.resetIdentity", "wireguard.recreateIdentityForAccount",
+             "wireguard.resetAmneziaWgIdentity", "openvpn.deleteProfile", TunnelMethod.sessionRenewStealth:
+            return true
+        default:
+            // Explicit Disconnect remains available to every user. A manual
+            // takeover replaces the NE session before preparing or connecting.
+            return prepareMethods.contains(method) || connectMethods.contains(method)
+        }
+    }
+
+    static let releases: Set<String> = ["wireguard.disconnect", "openvpn.disconnect"]
+
+    static func protects(_ request: TunnelRequest) -> Bool {
+        protects(request.method, automaticRestart: request.mutation != nil) ||
+            (request.mutation != nil && releases.contains(request.method))
+    }
+
+    static func matchesStart(_ request: TunnelRequest, user: String?, saved: [String: Any]?) -> Bool {
+        guard let user = user, !user.isEmpty, let saved = saved else { return false }
+        return user == saved[TunnelIPC.configurationUserKey] as? String &&
+            request.epoch == saved[TunnelIPC.configurationEpochKey] as? String &&
+            saved[TunnelIPC.configurationReleasedKey] as? Bool != true
+    }
+
+    static func refusal(
+        _ request: TunnelRequest, live: SessionMutation?, saved: [String: Any]?, plan: UUID? = nil
+    ) -> TunnelError? {
+        guard protects(request) else { return nil }
+        guard let target = request.mutation, let live = live, !live.user.isEmpty,
+              let saved = saved, let user = saved[TunnelIPC.configurationUserKey] as? String else {
+            return TunnelError("runtime_status_unavailable")
+        }
+        // A reconnect can carry a WireGuard identity and an AmneziaWG
+        // profile together. Neither may name a different desktop.
+        let bindings = [request.secret?["binding"], request.secret?["amneziaWgProfile"]?["binding"]]
+        guard target.user == live.user, target.user == user,
+              bindings.compactMap({ $0 }).allSatisfy({ $0["user"]?.stringValue == user }) else {
+            return TunnelError("runtime_owned_by_another_user")
+        }
+        guard !target.generation.isEmpty, target.generation == live.generation else {
+            return TunnelError("connection_cancelled")
+        }
+        let epoch = saved[TunnelIPC.configurationEpochKey] as? String
+        if releases.contains(request.method) {
+            // Runner saves the release before the stop. The provider may
+            // still see the previous epoch or already see that exact save.
+            guard request.epoch == epoch || request.args?["previousEpoch"] == (epoch.map(JSONValue.string) ?? .null) else {
+                return TunnelError("connection_cancelled")
+            }
+            if let expected = request.args?["expectedSessionGeneration"] {
+                guard let plan = plan, expected.stringValue == displayedGeneration(plan: plan, live: live) else {
+                    return TunnelError("connection_cancelled")
+                }
+            }
+            return nil
+        }
+        guard request.epoch == epoch,
+              saved[TunnelIPC.configurationReleasedKey] as? Bool != true else {
+            return TunnelError("connection_cancelled")
+        }
+        return nil
+    }
+}
+
 /// Request envelope:
 /// `{"v":1,"id":"…","method":"…","args":{…},"secret":{…},"epoch":"…"}`.
 struct TunnelRequest: Codable {
@@ -262,6 +425,11 @@ struct TunnelRequest: Codable {
     var secret: JSONValue?
     /// See TunnelIPC.configurationEpochKey; nil when none was saved.
     var epoch: String?
+    /// Only for SessionMutation.protects. Never part of a restore record.
+    var mutation: SessionMutation?
+    /// Absolute monotonic reply deadline on this boot. Only for a WireGuard
+    /// family connect or reconnect over IPC. Never part of a restore record.
+    var wireGuardDeadlineMs: UInt64?
 
     init(method: String, args: JSONValue? = nil, secret: JSONValue? = nil, epoch: String? = nil) {
         self.id = UUID().uuidString
@@ -376,6 +544,7 @@ struct TunnelError: Codable, Error, Equatable {
         "openvpn_transport_failed": 27,
         "openvpn_auth_failed": 30,
         "openvpn_client_halted": 31,
+        "openvpn_profile_crypto_failed": 32,
         // Refusals of a start without the user (RestorePolicy): read back by
         // TunnelController with fetchLastDisconnectError, never sent to Dart
         // (OnDemandRule.afterFailedStart).
@@ -400,9 +569,14 @@ struct TunnelReply: Codable {
     var ok: Bool
     var result: JSONValue?
     var error: TunnelError?
+    /// Assigned by the provider when a prepare or connection succeeds.
+    /// Kept separate from the result passed through to Dart.
+    var mutationGeneration: String?
 
-    static func success(_ id: String, _ result: JSONValue = .null) -> TunnelReply {
-        TunnelReply(id: id, ok: true, result: result, error: nil)
+    static func success(
+        _ id: String, _ result: JSONValue = .null, mutationGeneration: String? = nil
+    ) -> TunnelReply {
+        TunnelReply(id: id, ok: true, result: result, error: nil, mutationGeneration: mutationGeneration)
     }
 
     static func failure(_ id: String, _ error: TunnelError) -> TunnelReply {
@@ -450,6 +624,25 @@ struct TunnelSessionStatus: Codable, Equatable {
     /// does not carry, as its connect reply said: it takes their traffic and
     /// drops it. nil while none runs.
     var splitTunnelRangesUnrouted: Bool?
+    /// The caller echoes this only for destructive maintenance requests.
+    var mutationGeneration: String? = nil
+    /// Opaque identifier of the active connection and settings attempt.
+    /// It changes on handover and before applying a replacement or retry.
+    var sessionGeneration: String? = nil
+    /// Absent for older providers and until the current plan is acknowledged.
+    var appliedProtection: TunnelAppliedProtection? = nil
+}
+
+/// Non-identifying summary of the routes the system accepted. No domain,
+/// address, network or account identifier crosses the channel.
+struct TunnelAppliedProtection: Codable, Equatable {
+    let splitMode: String
+    let hasRouteExceptions: Bool
+    let killSwitchVerified: Bool
+
+    func blocksTraffic(phase: TunnelPhase) -> Bool {
+        phase == .standby && killSwitchVerified && !hasRouteExceptions
+    }
 }
 
 /// Non-secret settings persisted in `providerConfiguration` so that an
@@ -499,10 +692,8 @@ enum TunnelRoutingMode: Equatable {
         includeAllNetworks == self.includeAllNetworks && enforceRoutes == self.enforceRoutes
     }
 
-    /// `kill_switch` of session.snapshot: the kill switch is asked for and
-    /// the session runs with the mode its protection requires. A full
-    /// tunnel without includeAllNetworks, or a split policy under it (its
-    /// exceptions ignored), is not the protection that was asked for.
+    /// Configuration check only. The session snapshot also requires a
+    /// matching acknowledgement of this phase's settings (PlanInForce).
     static func holdsKillSwitch(
         killSwitch: Bool,
         splitActive: Bool,
@@ -513,10 +704,9 @@ enum TunnelRoutingMode: Equatable {
             .matches(includeAllNetworks: includeAllNetworks, enforceRoutes: enforceRoutes)
     }
 
-    /// `traffic_blocked` of session.snapshot: outside the tunnel, the kill
-    /// switch blocks traffic under either mode (the system's drop, or the
-    /// standby's claimed default routes), even when the mode is not the one
-    /// its protection requires.
+    /// Whether these configuration flags can cause traffic to be dropped.
+    /// They cannot establish a full block: the provider must check both
+    /// the acknowledged plan and its effective exceptions.
     static func blocksTraffic(
         tunnelled: Bool,
         killSwitch: Bool,
@@ -769,10 +959,18 @@ enum RestorePolicy {
         }
     }
 
-    /// FuzeVPN account of the identity a connect or reconnect request
-    /// carries; nil when it names none.
+    /// The macOS user and FuzeVPN account are both required. A reconnect
+    /// may carry only the saved AmneziaWG profile.
+    private static func binding(of request: TunnelRequest) -> JSONValue? {
+        request.secret?["binding"] ?? request.secret?["amneziaWgProfile"]?["binding"]
+    }
+
+    static func user(of request: TunnelRequest) -> String? {
+        binding(of: request)?["user"]?.stringValue
+    }
+
     static func account(of request: TunnelRequest) -> String? {
-        request.secret?["binding"]?["account"]?.stringValue
+        binding(of: request)?["account"]?.stringValue
     }
 
     /// The connect request that a reconnect from the application's saved
@@ -891,6 +1089,37 @@ struct RecoverySchedule: Equatable {
 
 // MARK: Native trace
 
+/// A private, boot-relative timestamp on the extension's local trace. A
+/// per-tick digest distinguishes simultaneous desktops on this boot without
+/// writing a boot UUID or a user ID. The runner strips the entire field.
+enum NativeTraceClock {
+    private static let boot: String? = {
+        var size = 0
+        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0,
+              size > 1, size <= 64 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0 else { return nil }
+        return UUID(uuidString: String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self))?.uuidString
+    }()
+
+    static func stamp(_ tick: UInt64, user: String?) -> String? {
+        guard let boot = boot, let user = user, let uid = UInt32(user),
+              uid != 0, String(uid) == user else { return nil }
+        let digest = SHA256.hash(data: Data("\(boot).\(uid).\(tick)".utf8))
+            .prefix(12).map { String(format: "%02x", $0) }.joined()
+        return "tick=\(tick).\(digest)"
+    }
+
+    static func belongs(_ line: ArraySlice<UInt8>, to user: String, after start: UInt64, through end: UInt64) -> Bool {
+        let marker = line.dropFirst(25).prefix { $0 != 32 }
+        guard marker.count <= 50, marker.starts(with: "tick=".utf8),
+              let dot = marker.firstIndex(of: 46),
+              let tick = UInt64(String(decoding: marker[..<dot].dropFirst(5), as: UTF8.self)),
+              tick > start, tick <= end, let expected = stamp(tick, user: user) else { return false }
+        return marker.elementsEqual(expected.utf8)
+    }
+}
+
 /// The closed vocabulary of the native trace, the only one for its writer in
 /// the extension (LocalTrace) and its reader in the application (NativeTrace):
 /// lists of words, never character patterns, since even a valid identifier
@@ -899,6 +1128,12 @@ struct RecoverySchedule: Equatable {
 /// (DiagnosticSupport) accepts the same words.
 enum NativeTraceVocabulary {
     static let areas: Set<String> = ["broker", "runtime", "wireguard", "openvpn"]
+
+    /// Old traces survive application upgrades and changes of desktop.
+    /// The writer cannot attribute historical counters to the current user.
+    static func withoutTrafficCounters(_ text: String) -> String {
+        text.replacingOccurrences(of: #" (?:tx|rx)_bytes=[^ \r\n]*"#, with: "", options: .regularExpression)
+    }
 
     /// Steps of a request and of the session (Windows WriteSafeStage).
     static let brokerStages: Set<String> = [

@@ -11,8 +11,14 @@ import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/main.dart';
 
 import 'connection_ux_test.dart' show ConnectionUxController;
+import 'support/material_fonts.dart';
 
-class _LanguageController extends ConnectionUxController {}
+class _LanguageController extends ConnectionUxController {
+  void clearOwner() {
+    activeProtocol = null;
+    notifyListeners();
+  }
+}
 
 void main() {
   testWidgets('language selector shows every language in alphabetical order', (
@@ -90,11 +96,18 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       app.dispose();
 
+      // The fixture starts with an OpenVPN owner. An automatic prompt
+      // must wait until the owner is gone, including in an RTL layout.
       final loggedOut = _LanguageController()
         ..language = language
         ..profile = null;
       await tester.pumpWidget(FuzeVpnApp(controller: loggedOut));
       await tester.pumpAndSettle();
+      expect(loggedOut.signInRequiresDisconnect, isTrue);
+      expect(find.byType(AlertDialog), findsNothing);
+      loggedOut.clearOwner();
+      await tester.pumpAndSettle();
+      expect(loggedOut.signInRequiresDisconnect, isFalse);
       expect(find.byType(AlertDialog), findsOneWidget);
       final email = find.byWidgetPredicate(
         (widget) =>
@@ -154,7 +167,7 @@ void main() {
     tester,
   ) async {
     await tester.runAsync(() async {
-      const fonts = {
+      final fonts = {
         'Archivo': 'assets/fonts/Archivo-Variable.ttf',
         'Segoe UI Variable Display': 'C:/Windows/Fonts/SegUIVar.ttf',
         'Segoe UI': 'C:/Windows/Fonts/segoeui.ttf',
@@ -166,8 +179,7 @@ void main() {
         'Microsoft JhengHei UI': 'C:/Windows/Fonts/msjh.ttc',
         'Microsoft YaHei UI': 'C:/Windows/Fonts/msyh.ttc',
         'Leelawadee UI': 'C:/Windows/Fonts/LeelawUI.ttf',
-        'MaterialIcons':
-            '.toolchain/flutter/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
+        'MaterialIcons': materialIconsFont().path,
       };
       for (final entry in fonts.entries) {
         final file = File(entry.value);
@@ -203,7 +215,11 @@ void main() {
         ..language = scenario.$1
         ..section = scenario.$2
         ..themeMode = scenario.$3;
-      if (scenario.$4) app.profile = null;
+      if (scenario.$4) {
+        app
+          ..activeProtocol = null
+          ..profile = null;
+      }
       final boundaryKey = GlobalKey();
       await tester.pumpWidget(
         RepaintBoundary(
@@ -212,6 +228,11 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      expect(
+        find.byType(AlertDialog),
+        scenario.$4 ? findsOneWidget : findsNothing,
+        reason: scenario.$1.name,
+      );
       await tester.runAsync(
         () => precacheImage(
           const AssetImage('assets/branding/fuzevpn-emblem-512.png'),

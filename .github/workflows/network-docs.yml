@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MPL-2.0
+name: Network protection guide
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - docs/network-protection.md
+      - test/fixtures/native_channel_contract.json
+      - tools/tests/network-guide-test.py
+      - .github/workflows/network-docs.yml
+  pull_request:
+    paths:
+      - docs/network-protection.md
+      - test/fixtures/native_channel_contract.json
+      - tools/tests/network-guide-test.py
+      - .github/workflows/network-docs.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stages:
+    name: Check documented connection stages
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -I -B tools/tests/network-guide-test.py

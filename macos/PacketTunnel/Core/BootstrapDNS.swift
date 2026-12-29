@@ -235,15 +235,10 @@ enum BootstrapDNS {
             records.append(record)
         }
         var chain = [host]
-        for _ in 0..<8 {
-            var expanded = false
-            for record in records where !record.alias.isEmpty &&
-                chain.contains(record.owner) && !chain.contains(record.alias) {
-                if chain.count >= 9 { return .invalid }
-                chain.append(record.alias)
-                expanded = true
-            }
-            if !expanded { break }
+        while let last = chain.last,
+              let record = records.first(where: { $0.owner == last && !$0.alias.isEmpty }) {
+            guard chain.count < 9, !chain.contains(record.alias) else { return .invalid }
+            chain.append(record.alias)
         }
         var candidates: [Address] = []
         for record in records {
@@ -275,24 +270,24 @@ enum BootstrapDNS {
     /// this family, or does not exist, is an answer.
     static func lookUpFamily(
         host: String, ipv6: Bool, publicOnly: Bool, deadline: UInt64, maximumAddresses: Int,
-        attemptMs: UInt64, exchange: Exchange, addresses: inout [Address]
+        attemptMs: UInt64, nowMs: () -> UInt64 = MonotonicClock.nowMs, exchange: Exchange, addresses: inout [Address]
     ) -> Bool {
         var name = host
         var visited: [String] = []
         while visited.count < 8 && !visited.contains(name) {
-            guard MonotonicClock.nowMs() < deadline else { return false }
+            guard nowMs() < deadline else { return false }
             visited.append(name)
             let id = UInt16.random(in: UInt16.min...UInt16.max)
             let message = query(id: id, ipv6: ipv6, host: name)
             guard !message.isEmpty,
-                  let response = exchange(message, false, min(deadline, MonotonicClock.nowMs() + attemptMs)) else {
+                  let response = exchange(message, false, min(deadline, nowMs() + attemptMs)) else {
                 return false
             }
             var alias = ""
             var parsed = parse(response, id: id, ipv6: ipv6, host: name, publicOnly: publicOnly,
                                maximumAddresses: maximumAddresses, addresses: &addresses, alias: &alias)
-            if parsed == .truncated && MonotonicClock.nowMs() < deadline,
-               let retried = exchange(message, true, min(deadline, MonotonicClock.nowMs() + attemptMs)) {
+            if parsed == .truncated && nowMs() < deadline,
+               let retried = exchange(message, true, min(deadline, nowMs() + attemptMs)) {
                 parsed = parse(retried, id: id, ipv6: ipv6, host: name, publicOnly: publicOnly,
                                maximumAddresses: maximumAddresses, addresses: &addresses, alias: &alias)
             }
@@ -302,38 +297,61 @@ enum BootstrapDNS {
             if alias.isEmpty || publicOnly { return true }
             name = alias
         }
-        return true
+        // A loop between replies or an exhausted chain is not NODATA. Let
+        // split tunnelling ask the next resolver, then retry later.
+        return false
     }
 
     /// LookupServer: one configured server, both families unless restricted.
+    /// When requiring IPv6, save the time of an A query for the next server
+    /// if this one had no usable AAAA.
     static func lookupServer(
         host: String, publicOnly: Bool, deadline: UInt64, family: LookupFamily,
-        maximumAddresses: Int, exchange: Exchange, addresses: inout [Address]
+        maximumAddresses: Int, requireIpv6: Bool = false, exchange: Exchange, addresses: inout [Address]
     ) {
-        for ipv6 in [false, true] {
+        // Bound each family separately. A full A answer must not displace
+        // every AAAA address (and vice versa on an IPv6-only path).
+        var answers: [[Address]] = []
+        for ipv6 in [requireIpv6, !requireIpv6] {
             if ipv6 ? family == .ipv4 : family == .ipv6 { continue }
+            var answer: [Address] = []
             _ = lookUpFamily(host: host, ipv6: ipv6, publicOnly: publicOnly, deadline: deadline,
                              maximumAddresses: maximumAddresses, attemptMs: 1000, exchange: exchange,
-                             addresses: &addresses)
+                             addresses: &answer)
+            if requireIpv6 && ipv6 && answer.isEmpty { return }
+            answers.append(answer)
+        }
+        let longest = answers.map { $0.count }.max() ?? 0
+        for index in 0..<longest {
+            for answer in answers where index < answer.count {
+                if addresses.count >= maximumAddresses { return }
+                if !addresses.contains(answer[index]) { addresses.append(answer[index]) }
+            }
         }
     }
 
     /// LookupServers: with IPv4 only, A records are tried across every server
     /// first; an endpoint lookup then checks AAAA to tell an IPv6-only name
-    /// from a failure.
+    /// from a failure. On a network without IPv4, take the first resolver
+    /// with a usable AAAA. Only fall back to A if none had one.
     static func lookupServers<Server>(
         _ servers: [Server], host: String, publicOnly: Bool, ipv4Only: Bool, deadline: UInt64,
-        maximumAddresses: Int = BootstrapDNS.maximumAddresses,
+        maximumAddresses: Int = BootstrapDNS.maximumAddresses, preferIpv6: Bool = false,
         exchange: (Server, [UInt8], Bool, UInt64) -> [UInt8]?
     ) -> [Address]? {
-        var addresses: [Address] = []
-        for family in [ipv4Only ? LookupFamily.ipv4 : LookupFamily.both, LookupFamily.ipv6] {
-            if family == .ipv6 && (!ipv4Only || publicOnly) { break }
+        let passes: [LookupFamily]
+        if ipv4Only {
+            passes = publicOnly ? [.ipv4] : [.ipv4, .ipv6]
+        } else {
+            passes = preferIpv6 ? [.both, .ipv4] : [.both]
+        }
+        for family in passes {
             for server in servers {
                 if MonotonicClock.nowMs() >= deadline { return nil }
+                var addresses: [Address] = []
                 lookupServer(
                     host: host, publicOnly: publicOnly, deadline: deadline, family: family,
-                    maximumAddresses: maximumAddresses,
+                    maximumAddresses: maximumAddresses, requireIpv6: preferIpv6 && family == .both,
                     exchange: { message, tcp, attemptDeadline in exchange(server, message, tcp, attemptDeadline) },
                     addresses: &addresses)
                 if !addresses.isEmpty { return addresses }

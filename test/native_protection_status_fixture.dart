@@ -1,10 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
+import 'package:flutter/services.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/platform_features.dart';
 
 /// Shared contract for local bridge doubles. WFP presence and its full IPv4
 /// block are separate values, just as they are in the native lifecycle.
 mixin NativeProtectionStatusFixture {
+  Future<void> disconnect();
+  Future<void> disconnectOwnSession() => disconnect();
+  Future<void> disconnectSharedSession({
+    required bool onlyCurrentUser,
+    String? expectedSessionGeneration,
+  }) async {
+    if (onlyCurrentUser && ownedByAnotherUser) {
+      throw PlatformException(code: 'runtime_owned_by_another_user');
+    }
+    await disconnect();
+  }
+
+  Future<void> resetAmneziaWgIdentity({String? accountId}) async {}
+
   // Only fixtures exercising the transport expose the embedded engine.
   Future<String?> stealthEngineVersion() async => null;
 
@@ -28,6 +43,10 @@ mixin NativeProtectionStatusFixture {
     return NetworkProtectionStatus(
       active: active,
       killSwitch: appliedKillSwitch,
+      killSwitchVerified: active && appliedKillSwitch,
+      sessionGeneration: 'session',
+      appliedSplitMode: 'off',
+      hasRouteExceptions: false,
       phase: !active
           ? 'inactive'
           : tunnel

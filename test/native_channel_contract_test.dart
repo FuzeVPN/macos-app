@@ -417,7 +417,12 @@ void main() {
 
         test('Dart maps every macOS-only error code', () {
           final mapping = channel['dartErrorMapping'] as String?;
-          for (final code in _strings(channel['errorCodes'])) {
+          final codes = _strings(channel['errorCodes']);
+          if (codes.isEmpty) {
+            markTestSkipped('No macOS-only error codes on $name.');
+            return;
+          }
+          for (final code in codes) {
             expect(_codeShape.hasMatch(code), isTrue, reason: code);
             if (mapping == null) continue;
             final message = mapping == 'wireguard'

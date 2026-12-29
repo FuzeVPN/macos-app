@@ -14,6 +14,8 @@ import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/main.dart';
 
 import 'support/audit_fixtures.dart' as fixtures;
+import 'support/location_scroll.dart';
+import 'support/material_fonts.dart';
 
 const _sessionError =
     'Impossible de joindre le service de connexion. Vérifiez votre connexion Internet puis réessayez.';
@@ -86,7 +88,7 @@ Future<void> _loadFonts(WidgetTester tester) async {
     for (final entry in {
       'Archivo': archivo.path,
       'Segoe UI': 'C:/Windows/Fonts/segoeui.ttf',
-      'MaterialIcons': '.toolchain/flutter/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
+      'MaterialIcons': materialIconsFont().path,
     }.entries) {
       final file = File(entry.value);
       if (!await file.exists()) continue;
@@ -292,7 +294,7 @@ void main() {
     await tester.enterText(search, 'Target');
     await tester.pumpAndSettle();
     final row = find.byKey(const ValueKey('location-server-target'));
-    await tester.ensureVisible(row);
+    await revealLocationRow(tester, row);
     await tester.tap(row);
     await tester.pumpAndSettle();
     final message = find.text(_migrationWarning);

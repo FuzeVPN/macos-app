@@ -80,10 +80,16 @@ jobs:
           python3 -I -m json.tool tools/dependency-pins.json > /dev/null
           python3 -I -m json.tool tools/engine-notices/review.json > /dev/null
           # macOS runs them with its system python3, 3.9.
-          for script in tools/engine-notices.py tools/signing-profile.py; do
+          for script in tools/*.py tools/lib/*.py tools/tests/*.py tools/xcode/*.py; do
             python3 -I -m py_compile "$script"
             python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), feature_version=(3, 9))' "$script"
           done
+
+      - name: Test build tools, notices and engine checks
+        run: |
+          python3 -I -B tools/tests/build-tools-test.py
+          python3 -I -B tools/tests/engine-notices-test.py
+          python3 -I -B tools/tests/check-engine-test.py
 
       # With stand-ins for the Apple tools: what the scripts ask of them, and
       # when they stop.
@@ -141,6 +147,9 @@ jobs:
       - name: Resolve locked dependencies
         run: flutter pub get --enforce-lockfile
 
+      - name: Check the universal macOS project setting
+        run: bash tools/tests/flutter-features-test.sh
+
       - name: Analyze source
         run: flutter analyze --no-pub
 
@@ -154,22 +163,33 @@ jobs:
       - name: Run Flutter tests with isolated storage
         run: |
           set -euo pipefail
-          profile="$RUNNER_TEMP/fuzevpn-test-runtime"
-          mkdir -p "$profile/temp"
-          LOCALAPPDATA="$profile" TMPDIR="$profile/temp/" flutter test --no-pub --reporter expanded
+          profile="$(mktemp -d "$RUNNER_TEMP/fuzevpn-test-runtime.XXXXXX")"
+          logs="$profile/Library/Logs/FuzeVPN"
+          mkdir -p "$profile/temp" "$logs"
+          printf 'sentinel\n' > "$logs/diagnostic.log"
+          chmod 755 "$logs"
+          chmod 644 "$logs/diagnostic.log"
+          HOME="$profile" LOCALAPPDATA="$profile" TMPDIR="$profile/temp/" flutter test --no-pub --reporter expanded
+          printf 'sentinel\n' | cmp - "$logs/diagnostic.log"
+          test "$(stat -f '%Lp' "$logs")" = 755
+          test "$(stat -f '%Lp' "$logs/diagnostic.log")" = 644
+          test ! -e "$logs/diagnostic.log.previous"
+          test ! -e "$profile/FuzeVPN/diagnostic.log"
 
   engine:
     name: Go engine (${{ matrix.arch }})
+    env:
+      GOMODCACHE: ${{ github.workspace }}/.toolchain/go-modules
     if: ${{ !github.event.repository.private || github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ${{ matrix.arch == 'amd64' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        # amd64 (macos-15-intel) mostly repeats what other jobs check: the
-        # application job builds the engine for x86_64 and the arm64 job vets
-        # both architectures. In a private repository it runs for version
-        # tags and manual runs that ask for it.
+        # The application job links both architectures and executes the
+        # arm64 probe. The Intel job also runs the x86_64 probe natively.
+        # In a private repository it runs for version tags and manual runs
+        # that ask for it.
         arch: ${{ fromJSON((!github.event.repository.private || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.intel_engine) && '["arm64", "amd64"]' || '["arm64"]') }}
     steps:
       - name: Check out source
@@ -193,7 +213,9 @@ jobs:
           echo "$GITHUB_WORKSPACE/.toolchain/go$version/bin" >> "$GITHUB_PATH"
 
       - name: Verify toolchain
-        run: test "$(go env GOVERSION)" = "go$(python3 -I -c 'import json;print(json.load(open("tools/dependency-pins.json"))["go"]["version"])')"
+        run: |
+          test "$(go env GOVERSION)" = "go$(python3 -I -c 'import json;print(json.load(open("tools/dependency-pins.json"))["go"]["version"])')"
+          test "$(go env GOHOSTARCH)" = "${{ matrix.arch }}"
 
       - name: Verify, vet and test (darwin/${{ matrix.arch }})
         working-directory: macos/engine
@@ -203,6 +225,8 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: '13.0'
         run: |
           set -euo pipefail
+          test "$(go env GOMODCACHE)" = "$GITHUB_WORKSPACE/.toolchain/go-modules"
+          go mod download
           go mod verify
           go vet ./...
           go test -race -count=1 ./...
@@ -219,10 +243,32 @@ jobs:
             GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 go vet ./...
           done
 
+      - name: Verify the Go sources selected for analysis
+        run: |
+          bash tools/build-engine.sh --offline --with-patched-sources \
+            /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/tools/tests/engine-sources-test.py"
+
       # The engine as it is linked: patched Xray-core (xray-macos.patch,
       # verified file digests) and the Stealth version stamp.
       - name: Test with the patched Xray-core
-        run: bash tools/build-engine.sh --test-only
+        id: patched_tests
+        run: |
+          set -euo pipefail
+          test "$(go env GOMODCACHE)" = "$GITHUB_WORKSPACE/.toolchain/go-modules"
+          if [[ "$(go env GOHOSTARCH)" == amd64 ]]; then
+            ARCHS=x86_64 bash tools/build-engine.sh --offline --test
+          else
+            bash tools/build-engine.sh --offline --test-only
+          fi
+
+      - name: Keep the patched engine race test events
+        if: ${{ !cancelled() && steps.patched_tests.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-tests-${{ matrix.arch }}
+          path: build/engine-tests-${{ matrix.arch }}.jsonl
+          if-no-files-found: error
+          retention-days: 7
 
   application:
     name: Unsigned universal application and Swift tests
@@ -263,7 +309,9 @@ jobs:
           echo "PUB_CACHE=$GITHUB_WORKSPACE/.toolchain/pub-cache" >> "$GITHUB_ENV"
 
       - name: Check the generated Xcode project
-        run: python3 tools/xcode/generate_project.py --check
+        run: |
+          /usr/bin/python3 -I -B tools/tests/build-tools-test.py XcodeTests
+          /usr/bin/python3 tools/xcode/generate_project.py --check
 
       - name: Build the native engines (universal)
         run: bash tools/build-native.sh

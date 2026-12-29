@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,6 +11,7 @@ import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/windows_update_controller.dart';
 
 import 'support/audit_fixtures.dart' as f;
+import 'support/desktop_platforms.dart';
 
 class Store extends f.ProbeStore {
   String? storedToken = 'synthetic-account-a';
@@ -137,6 +139,53 @@ class Api extends f.ProbeApi {
   }
 }
 
+class _RecoveringApi extends Api {
+  bool rejectFirstRead = true;
+  final catalogueRead = Completer<void>();
+  Completer<void>? catalogueGate;
+  final devicesRead = <String>[];
+
+  @override
+  Future<UserProfile> me(String token) async {
+    if (rejectFirstRead) {
+      rejectFirstRead = false;
+      throw const SocketException('transient');
+    }
+    return super.me(token);
+  }
+
+  @override
+  Future<List<Location>> locations() async {
+    final gate = catalogueGate;
+    if (gate != null) {
+      catalogueGate = null;
+      catalogueRead.complete();
+      await gate.future;
+    }
+    return super.locations();
+  }
+
+  @override
+  Future<DeviceList> devices(String token) async {
+    devicesRead.add(token);
+    if (devicesRead.length > 1) throw const SocketException('transient');
+    return super.devices(token);
+  }
+}
+
+class _EmailApi extends Api {
+  final sent = <String>[];
+  final responses = <Completer<void>>[];
+
+  @override
+  Future<void> resendVerificationEmail(String token) {
+    sent.add(token);
+    final response = Completer<void>();
+    responses.add(response);
+    return response.future;
+  }
+}
+
 class WireGuard extends f.ProbeWireGuard {
   final connectStarted = Completer<void>();
   Completer<bool>? connectedReadGate;
@@ -225,6 +274,123 @@ void main() {
   });
 
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  desktopPlatforms(() {
+    const refused = ApiException(
+      statusCode: 401,
+      observedHttpStatus: 401,
+      errorCode: 'unauthorized',
+    );
+
+    test('only a confirmed email resend refusal expires the account', () async {
+      final api = _EmailApi();
+      final store = Store();
+      final app = make(api, store);
+      addTearDown(app.dispose);
+      await app.initialize();
+      final local = app.resendVerificationEmail();
+      await pumpEventQueue();
+      api.responses.single.completeError(
+        const ApiException(
+          statusCode: 401,
+          errorCode: 'unauthorized',
+          localErrorCode: 'broker_unavailable',
+        ),
+      );
+      await local;
+      expect(app.profile, f.account);
+      expect(store.storedToken, 'synthetic-account-a');
+      expect(store.tokenDeletes, 0);
+      expect(app.isResendingVerificationEmail, isFalse);
+
+      final remote = app.resendVerificationEmail();
+      await pumpEventQueue();
+      api.responses.last.completeError(refused);
+      await remote;
+      expect(app.profile, isNull);
+      expect(store.storedToken, isNull);
+      expect(store.tokenDeletes, 1);
+      expect(app.isResendingVerificationEmail, isFalse);
+      expect(app.verificationEmailNotice, isNull);
+      expect(app.takeSignInPrompt(), isTrue);
+    });
+
+    test('sign-out during the token read cancels the email send', () async {
+      final api = _EmailApi();
+      final store = Store();
+      final app = make(api, store)..profile = f.account;
+      addTearDown(app.dispose);
+      final sending = app.resendVerificationEmail();
+      expect(store.tokenRead.isCompleted, isTrue);
+      await app.signOut();
+      expect(api.sent, isEmpty);
+      await sending;
+      expect(app.isResendingVerificationEmail, isFalse);
+      expect(app.verificationEmailNotice, isNull);
+    });
+
+    test('a late email refusal for A cannot block or sign out B', () async {
+      final api = _EmailApi();
+      final store = Store();
+      final app = make(api, store);
+      addTearDown(app.dispose);
+      await app.initialize();
+      final old = app.resendVerificationEmail();
+      await pumpEventQueue();
+      expect(api.sent, ['synthetic-account-a']);
+      await app.signOut();
+      expect(app.isResendingVerificationEmail, isFalse);
+      expect(await app.signIn(email: accountB.email, password: 'fake'), isTrue);
+      final second = app.resendVerificationEmail();
+      await pumpEventQueue();
+      expect(api.sent, ['synthetic-account-a', 'synthetic-account-b']);
+
+      api.responses.first.completeError(refused);
+      await old;
+      expect(app.profile, accountB);
+      expect(store.storedToken, 'synthetic-account-b');
+      expect(app.isResendingVerificationEmail, isTrue);
+      expect(app.verificationEmailNotice, isNull);
+      await app.resendVerificationEmail();
+      expect(api.sent, hasLength(2));
+      api.responses.last.complete();
+      await second;
+      expect(app.isResendingVerificationEmail, isFalse);
+      expect(app.verificationEmailNotice, startsWith('E-mail envoyé.'));
+      await app.signOut();
+      expect(app.verificationEmailNotice, isNull);
+    });
+
+    test(
+      'delayed recovery of A cannot request devices for the new account B',
+      () async {
+        final api = _RecoveringApi();
+        final app = make(api, Store());
+        addTearDown(app.dispose);
+        await app.initialize();
+        expect(app.savedSessionVerificationPending, isTrue);
+        final gate = Completer<void>();
+        api.catalogueGate = gate;
+        final recovery = app.retrySavedSessionVerification();
+        await api.catalogueRead.future;
+        expect(app.profile, f.account);
+        await app.signOut();
+        expect(
+          await app.signIn(email: accountB.email, password: 'synthetic'),
+          isTrue,
+        );
+        expect(app.profile, accountB);
+        expect(app.devicesReachable, isTrue);
+        expect(api.devicesRead, ['synthetic-account-b']);
+        gate.complete();
+        await recovery;
+        expect(api.devicesRead, ['synthetic-account-b']);
+        expect(app.devicesReachable, isTrue);
+        expect(app.deviceErrorMessage, isNull);
+        expect(app.profile, accountB);
+      },
+    );
+  });
 
   for (final failingTokenDelete in [true, false]) {
     test(

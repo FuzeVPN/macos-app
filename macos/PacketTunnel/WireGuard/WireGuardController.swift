@@ -31,8 +31,8 @@ struct WireGuardServices {
     let sessionPhase: () -> TunnelPhase
     /// Whether the OpenVPN engine runs.
     let isOpenVpnRunning: () -> Bool
-    /// Stops the OpenVPN engine, keeping the session; returns once stopped.
-    let stopOpenVpn: () -> Void
+    /// False if Core could not confirm that its worker ended.
+    let stopOpenVpn: () -> Bool
 }
 
 /// Bounded wait for an asynchronous completion.
@@ -62,6 +62,29 @@ final class WireGuardWaitSlot<Value> {
     }
 }
 
+/// The successful result only, never the arguments or credentials. A
+/// timed-out caller must identify its own request and the same live engine.
+struct WireGuardReceipt {
+    let id: String
+    let generation: UInt64
+    let mutationGeneration: String?
+    let result: JSONValue
+
+    init?(_ request: TunnelRequest, reply: TunnelReply, generation: UInt64) {
+        guard request.wireGuardDeadlineMs != nil, TunnelMethod.usesWireGuardDeadline(request.method),
+              UUID(uuidString: request.id) != nil, reply.id == request.id, reply.ok,
+              reply.result?.boolValue != false else { return nil }
+        id = request.id
+        self.generation = generation
+        mutationGeneration = reply.mutationGeneration
+        result = reply.result ?? .null
+    }
+
+    func confirmed(for requestedID: String?, currentGeneration: UInt64) -> JSONValue? {
+        requestedID == id && generation == currentGeneration ? result : nil
+    }
+}
+
 final class WireGuardController: EngineController {
     struct ReconnectCache {
         var configuration: WireGuardConfiguration
@@ -78,7 +101,6 @@ final class WireGuardController: EngineController {
     /// macOS group the wake-ups with others.
     static let runtimePeriod: TimeInterval = 1
     static let runtimeLeeway = DispatchTimeInterval.milliseconds(250)
-    static let settingsTimeout: TimeInterval = 20
 
     let methodPrefix = TunnelMethod.wireguardPrefix
     let concurrentMethods: Set<String> = [TunnelMethod.wireguard("trafficStatistics")]
@@ -108,6 +130,7 @@ final class WireGuardController: EngineController {
     var connectedAt: UInt64 = 0
     var reconnectCount = 0
     var generation: UInt64 = 0
+    private var receipt: WireGuardReceipt?
     var diagnosticPhase = "unknown"
     var cleanupState = "not_requested"
     var reconnectCache: ReconnectCache?
@@ -151,10 +174,8 @@ final class WireGuardController: EngineController {
             return connectAmneziaWg(request)
         case "reconnect":
             return reconnect(request)
-        case "disconnect":
-            return disconnect(request)
-        case "suspendForMigration":
-            return suspendForMigration(request)
+        case "disconnect", "suspendForMigration":
+            return endConnection(request, release: name == "disconnect")
         case "trafficStatistics":
             return .success(request.id, trafficStatistics())
         case "resetIdentity", "recreateIdentityForAccount", "prepareIdentityForAccount":
@@ -181,10 +202,14 @@ final class WireGuardController: EngineController {
     }
 
     func stopEngine(completion: @escaping () -> Void) {
+        stopForHandoff()
+        completion()
+    }
+
+    func stopForHandoff() {
         stopEngines()
         services.domainRoutes.clear()
         host.updatePeerHealth(nil)
-        completion()
     }
 
     func systemWillSleep(completion: @escaping () -> Void) {
@@ -273,11 +298,10 @@ final class WireGuardController: EngineController {
             if status.rxBytes <= maximumBytes { result["bytes_received"] = .int(Int64(status.rxBytes)) }
             if status.handshake > 0 {
                 let nowUnix = UInt64(max(0, Date().timeIntervalSince1970))
-                let age = nowUnix >= status.handshake ? (nowUnix - status.handshake) * 1000 : 0
-                if age <= limit {
-                    result["handshake_age_ms"] = .int(Int64(age))
-                    checks.append(.object(["id": .string("handshake"), "result": .string("passed")]))
+                if let age = WireGuardPeerStats(status).diagnosticHandshakeAgeMs(nowUnix: nowUnix) {
+                    result["handshake_age_ms"] = .int(age)
                 }
+                checks.append(.object(["id": .string("handshake"), "result": .string("passed")]))
             }
         }
         if !checks.isEmpty { result["checks"] = .array(checks) }
@@ -288,30 +312,49 @@ final class WireGuardController: EngineController {
 
     /// Stops the WireGuard-family engines (tunnel first, then relay).
     func stopEngines() {
+        // A sample accepted just before this stop must publish its health
+        // before ownership changes, never after the next engine does.
+        sampleLock.lock()
         lock.lock()
         let stopped = takeEnginesLocked()
         lock.unlock()
+        sampleLock.unlock()
         finishStop(stopped)
     }
 
     /// Stops the engines only if no other operation replaced them since
     /// `expected` was observed. Returns the generation this stop left, nil
     /// when nothing was done.
-    private func stopEngines(ifGeneration expected: UInt64) -> UInt64? {
+    func stopEngines(ifGeneration expected: UInt64,
+                     closeTunnel: (Int32) -> Void = FuzeEngine.stopTunnel,
+                     closeRelay: (Int32) -> Void = FuzeEngine.stopStealth) -> UInt64? {
+        sampleLock.lock()
         lock.lock()
         guard generation == expected else {
             lock.unlock()
+            sampleLock.unlock()
             return nil
         }
+        // Keep the handle visible to a handoff until the utun is free.
+        // No other stop can advance the generation under sampleLock.
+        let kind = activeKind
+        let handle = tunnelHandle
+        lock.unlock()
+        if handle >= 0 { closeTunnel(handle) }
+        host.engineReleasedTunnel(owner: kind)
+        lock.lock()
         let stopped = takeEnginesLocked()
         let left = generation
         lock.unlock()
-        finishStop(stopped)
+        sampleLock.unlock()
+        stopped.timer?.cancel()
+        if stopped.relay >= 0 { closeRelay(stopped.relay) }
         return left
     }
 
     private func takeEnginesLocked() -> (tunnel: Int32, relay: Int32, timer: DispatchSourceTimer?) {
         let result = (tunnel: tunnelHandle, relay: stealthHandle, timer: runtimeTimer)
+        receipt = nil
         tunnelHandle = -1
         stealthHandle = -1
         activeKind = .none
@@ -362,7 +405,7 @@ final class WireGuardController: EngineController {
 
     /// Reads one status sample of the running tunnel and applies it to the
     /// peer health.
-    private func observeEngine() -> Observation {
+    private func observeEngine(read: ((Int32) -> EngineStatus?)? = nil) -> Observation {
         sampleLock.lock()
         defer { sampleLock.unlock() }
         lock.lock()
@@ -371,16 +414,29 @@ final class WireGuardController: EngineController {
         let kind = activeKind
         lock.unlock()
         guard handle >= 0 else { return .none }
-        guard case .success(let sample) = FuzeEngine.status(handle), sample.stoppedCode == FuzeCode.ok else {
-            return .stopped(kind: kind, generation: expected)
-        }
+        let reading: EngineStatus?
+        if let read = read { reading = read(handle) }
+        else { reading = try? FuzeEngine.status(handle).get() }
         let networkAvailable = host.isPhysicalNetworkAvailable()
         lock.lock()
-        guard generation == expected else {
+        guard generation == expected, tunnelHandle == handle else {
             lock.unlock()
             return .none
         }
         let now = MonotonicClock.nowMs()
+        guard let sample = reading, sample.stoppedCode == FuzeCode.ok else {
+            // A status request can notice the stop before the timer. Keep
+            // final byte counts when available, never the former handshake
+            // or health. Only the timer closes the engine and its relay.
+            peerHealthy = false
+            lastStatus = reading
+            lastStatus?.lastHandshakeUnixSeconds = 0
+            lastStatus?.lastHandshakeNanoseconds = 0
+            lastStatusAt = now
+            lock.unlock()
+            host.updatePeerHealth(false)
+            return .stopped(kind: kind, generation: expected)
+        }
         lastStatus = sample
         lastStatusAt = now
         let healthy = activePeer.observe(WireGuardPeerStats(sample), networkAvailable: networkAvailable, nowMs: now)
@@ -410,25 +466,39 @@ final class WireGuardController: EngineController {
         }
     }
 
-    private func isGeneration(_ expected: UInt64) -> Bool {
+    func isGeneration(_ expected: UInt64) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         return generation == expected
     }
 
-    /// One peer health observation for `session.status` (nil = unknown). A
-    /// stopped engine keeps its last one until the next tick settles it.
-    func observePeerHealth() -> Bool? {
-        switch observeEngine() {
+    /// One peer health observation for `session.status` (nil = unknown).
+    /// Runtime cleanup may still be pending when a stop is observed here.
+    func observePeerHealth(read: ((Int32) -> EngineStatus?)? = nil) -> Bool? {
+        switch observeEngine(read: read) {
         case .none:
             return nil
         case .peer(let healthy):
             return healthy
         case .stopped:
-            lock.lock()
-            defer { lock.unlock() }
-            return peerHealthy
+            return false
         }
+    }
+
+    func rememberConnection(_ request: TunnelRequest, reply: TunnelReply) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard tunnelHandle >= 0, activePeer.isActive,
+              let success = WireGuardReceipt(request, reply: reply, generation: generation) else { return }
+        receipt = success
+    }
+
+    func confirmConnection(for id: String?) -> WireGuardReceipt? {
+        guard case .peer(true) = observeEngine() else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let receipt = receipt, receipt.confirmed(for: id, currentGeneration: generation) != nil else { return nil }
+        return receipt
     }
 
     /// `{received, sent}` of the running tunnel, or null.
@@ -451,25 +521,28 @@ final class WireGuardController: EngineController {
 
     /// Applies settings and waits; returns the NSError code on failure
     /// (ECANCELED when `isCurrent` refused them at their turn).
-    func applySettingsAndWait(_ plan: RoutePlan,
+    func applySettingsAndWait(_ plan: RoutePlan, deadline: UInt64 = .max,
                               ifCurrent isCurrent: @escaping () -> Bool = { true }) -> Int? {
+        guard MonotonicClock.nowMs() < deadline else { return Int(ETIMEDOUT) }
         let slot = WireGuardWaitSlot<Int?>()
-        host.applyNetworkSettings(plan, ifCurrent: isCurrent) { error in
+        host.applyNetworkSettings(plan, ifCurrent: {
+            MonotonicClock.nowMs() < deadline && isCurrent()
+        }) { error in
             slot.fill(error.map { ($0 as NSError).code })
         }
-        guard let result = slot.wait(timeout: WireGuardController.settingsTimeout) else {
+        guard let result = slot.wait(timeout: WireGuardDeadlines.settingsWait(until: deadline)) else {
             return Int(ETIMEDOUT)
         }
         return result ?? nil
     }
 
     /// Re-applies the standby settings of the current options and waits.
-    func enterStandbyAndWait() -> TunnelError? {
+    func enterStandbyAndWait(deadline: UInt64 = .max) -> TunnelError? {
         let slot = WireGuardWaitSlot<TunnelError?>()
         host.enterStandby { error in
             slot.fill(error)
         }
-        guard let result = slot.wait(timeout: WireGuardController.settingsTimeout) else {
+        guard let result = slot.wait(timeout: WireGuardDeadlines.settingsWait(until: deadline)) else {
             return TunnelError.stage("network_protection_failed", "network_settings", osError: Int(ETIMEDOUT))
         }
         return result ?? nil
@@ -510,34 +583,27 @@ final class WireGuardController: EngineController {
 
     // MARK: Disconnect and suspend
 
-    private func disconnect(_ request: TunnelRequest) -> TunnelReply {
-        lock.lock()
-        reconnectCache = nil
-        amneziaWgCache = nil
-        lock.unlock()
-        stopEngines()
-        services.domainRoutes.clear()
-        host.updatePeerHealth(nil)
-        host.updateSession(owner: .none, phase: .standby, engineRunning: false)
-        if let error = enterStandbyAndWait() {
-            return .failure(request.id, WireGuardFailure.networkProtectionFailure(
-                osError: WireGuardController.osError(of: error)).error())
-        }
-        return .success(request.id)
+    /// Withdraw the live session before stopping the tunnel and Stealth
+    /// relay. The drain must still wait for both engines to release the utun.
+    static func finish(owner: TunnelOwner, release: Bool, publish: (TunnelOwner, TunnelPhase, Bool) -> Void,
+                       stop: () -> Void, armStandby: () -> TunnelError?) -> TunnelError? {
+        guard owner != .openvpn else { return nil }
+        return EngineHandoff.prepare(
+            from: owner, to: release ? .none : owner, publish: publish,
+            stop: { stop(); return true }, configure: {}, armStandby: armStandby)
     }
 
-    /// Stops the engines and clears the caches, keeping the session and its
-    /// standby protection whatever the kill switch.
-    private func suspendForMigration(_ request: TunnelRequest) -> TunnelReply {
-        lock.lock()
-        reconnectCache = nil
-        amneziaWgCache = nil
-        lock.unlock()
-        stopEngines()
-        services.domainRoutes.clear()
-        host.updatePeerHealth(nil)
-        host.updateSession(owner: services.sessionOwner(), phase: .standby, engineRunning: false)
-        if let error = enterStandbyAndWait() {
+    private func endConnection(_ request: TunnelRequest, release: Bool) -> TunnelReply {
+        if let error = WireGuardController.finish(
+            owner: services.sessionOwner(), release: release, publish: host.updateSession,
+            stop: {
+                lock.lock()
+                reconnectCache = nil
+                amneziaWgCache = nil
+                lock.unlock()
+                stopForHandoff()
+            }, armStandby: { enterStandbyAndWait() }
+        ) {
             return .failure(request.id, WireGuardFailure.networkProtectionFailure(
                 osError: WireGuardController.osError(of: error)).error())
         }

@@ -22,13 +22,14 @@ class LocalDiagnosticTrace {
   static Future<Map<String, Object?>> collect({
     String? path,
     Iterable<String> currentLines = const [],
+    bool includePersisted = true,
   }) async {
     final events = <Map<String, Object?>>[];
     var status = 'absent';
     var truncated = false;
     var discarded = 0;
     var remainingBytes = maximumBytes;
-    final sourcePath = path ?? DiagnosticLog.filePath;
+    final sourcePath = includePersisted ? path ?? DiagnosticLog.filePath : null;
 
     void acceptLine(String line) {
       if (line.isEmpty) return;
@@ -37,6 +38,7 @@ class LocalDiagnosticTrace {
         discarded++;
         status = 'rejected';
       } else {
+        if (!includePersisted && status == 'absent') status = 'ok';
         events.add(event);
       }
     }

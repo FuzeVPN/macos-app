@@ -86,9 +86,10 @@ def codesign(arguments):
             with open(signature, "rb") as stream:
                 sys.stdout.write(stream.read().decode("utf-8"))
         else:
+            team = read("extension-team", TEAM) if path.endswith(".systemextension") else TEAM
             sys.stderr.write("CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1\n"
                              "Authority=%s\nAuthority=Developer ID Certification Authority\n"
-                             "Timestamp=1 Dec 2026\nTeamIdentifier=%s\n" % (NAME, TEAM))
+                             "Timestamp=1 Dec 2026\nTeamIdentifier=%s\n" % (NAME, team))
 
 
 def security(arguments):
@@ -143,18 +144,25 @@ def plist_buddy(arguments):
     write(path, plistlib.dumps(root))
 
 
-# An executable of the test application is a text: "<architecture> <minos>".
+# A Mach-O magic followed by "<architecture> <minos> [platform or legacy]".
 def slices(path):
-    with open(path, encoding="utf-8") as stream:
-        return [line.split() for line in stream if line.strip()]
+    with open(path, "rb") as stream:
+        if stream.read(4) not in (b"\xca\xfe\xba\xbe", b"\xcf\xfa\xed\xfe"):
+            fail("%s: not a Mach-O file" % path)
+        return [line.decode("ascii").split() for line in stream if line.strip()]
 
 
 def otool(arguments):
     wanted = option(arguments, "-arch")
-    for arch, minos in slices(arguments[-1]):
+    for arch, minos, *rest in slices(arguments[-1]):
         if wanted in (None, arch):
-            print("%s (architecture %s):\n      cmd LC_BUILD_VERSION\n platform 1\n    minos %s\n      sdk 15.5"
-                  % (arguments[-1], arch, minos))
+            print("%s (architecture %s):" % (arguments[-1], arch))
+            if rest == ["legacy"]:
+                print("      cmd LC_VERSION_MIN_MACOSX\n  version %s\n      sdk 10.14" % minos)
+            else:
+                print("      cmd LC_BUILD_VERSION\n platform %s\n    minos %s\n      sdk 15.5"
+                      % (rest[0] if rest else "1", minos))
+            print(read("%s.%s.loads" % (os.path.basename(arguments[-1]), arch)))
 
 
 def ditto(arguments):
@@ -174,6 +182,10 @@ def hdiutil(arguments):
 
 def notarytool(arguments):
     command = arguments[0]
+    def status():
+        if read("pause-dmg") and read(arguments[1]).endswith(".dmg"):
+            return "In Progress"
+        return read("notarization-status", "Accepted")
     if command == "submit":
         name = os.path.basename(arguments[1])
         identifier = "submission-%d" % (len([item for item in os.listdir(STATE) if item.startswith("submission-")]) + 1)
@@ -183,18 +195,33 @@ def notarytool(arguments):
         if not os.path.exists(state(arguments[1])):
             fail("Submission does not exist")
         print(json.dumps({"id": arguments[1], "name": read(arguments[1]),
-                          "status": read("notarization-status", "Accepted"),
+                          "status": status(),
                           "createdDate": datetime.datetime(2026, 12, 1).isoformat()}))
-    elif command == "wait" and read("notarization-status", "Accepted") == "In Progress":
-        fail("Timeout was reached before processing completed.")
+    elif command == "wait":
+        if status() == "In Progress":
+            fail("Timeout was reached before processing completed.")
+        replace = read("replace-during-wait")
+        if replace:
+            write(replace, b"unrelated package")
 
 
 def xcrun(arguments):
     if arguments[0] == "notarytool":
         notarytool(arguments[1:])
+    elif arguments[0] == "stapler" and arguments[-1].endswith(".app"):
+        ticket = os.path.join(arguments[-1], "Contents", "CodeResources")
+        if arguments[1] == "staple":
+            write(ticket, b"application ticket")
+        elif arguments[1] == "validate" and not os.path.isfile(ticket):
+            fail("missing application ticket")
+    elif arguments[:2] == ["stapler", "staple"] and arguments[-1].endswith(".dmg"):
+        with open(arguments[-1], "ab") as stream:
+            stream.write(b"+ticket")
 
 
-def spctl(_):
+def spctl(arguments):
+    if read("stop-before-package") and arguments[-1].endswith(".app"):
+        fail("interrupted after application stapling")
     print("accepted\nsource=Notarized Developer ID")
 
 
@@ -202,7 +229,7 @@ TOOLS = {
     "codesign": codesign,
     "ditto": ditto,
     "hdiutil": hdiutil,
-    "lipo": lambda arguments: print(" ".join(arch for arch, _ in slices(arguments[-1]))),
+    "lipo": lambda arguments: print(" ".join(slice_[0] for slice_ in slices(arguments[-1]))),
     "otool": otool,
     "PlistBuddy": plist_buddy,
     "plutil": plutil,

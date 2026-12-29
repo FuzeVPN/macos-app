@@ -4,8 +4,8 @@
 // follows a session that on-demand or System Settings starts or restores
 // without it; a blocked window loads the account through the extension's
 // relay and replaces a missing resume by a full connect; the automatic
-// reconnect outlasts an outage and leaves the extension its own work. Every
-// scenario also runs in Windows mode, whose behaviour stays as it was.
+// reconnect outlasts an outage and leaves the extension its own work. The
+// scenarios shared with Windows also run in Windows mode.
 // Synthetic values only; the native runner has its own tests.
 
 import 'dart:async';
@@ -45,6 +45,7 @@ import 'support/desktop_platforms.dart';
 class _SystemWireGuard extends fixtures.ProbeWireGuard {
   bool latched = false;
   bool cacheAvailable = true;
+  bool excludesRange = false;
 
   /// Status reads left that report a standby which is already gone again:
   /// an on-demand start that ends at once.
@@ -89,6 +90,7 @@ class _SystemWireGuard extends fixtures.ProbeWireGuard {
 
   /// The extension answers nothing.
   bool hung = false;
+  String sessionGeneration = 'session';
 
   @override
   Future<bool> isConnected() async {
@@ -217,13 +219,24 @@ class _SystemWireGuard extends fixtures.ProbeWireGuard {
       return NetworkProtectionStatus(
         active: true,
         killSwitch: appliedKillSwitch,
+        killSwitchVerified: appliedKillSwitch,
+        appliedIpv4Only: !appliedKillSwitch,
+        sessionGeneration: sessionGeneration,
+        appliedSplitMode: 'off',
+        hasRouteExceptions: false,
         phase: 'prepared',
       );
     }
     final active = connected || protectionActive;
+    final requested = ownedByAnotherUser ? sessionKillSwitch : appliedKillSwitch;
     return NetworkProtectionStatus(
       active: active,
-      killSwitch: ownedByAnotherUser ? sessionKillSwitch : appliedKillSwitch,
+      killSwitch: requested,
+      killSwitchVerified: active && requested,
+      appliedIpv4Only: !requested,
+      sessionGeneration: sessionGeneration,
+      appliedSplitMode: excludesRange ? 'exclude' : 'off',
+      hasRouteExceptions: excludesRange,
       phase: connected
           ? 'tunnel'
           : active
@@ -273,6 +286,11 @@ class _SystemOpenVpn extends fixtures.ProbeOpenVpn {
     return NetworkProtectionStatus(
       active: protectionActive,
       killSwitch: appliedKillSwitch,
+      killSwitchVerified: protectionActive && appliedKillSwitch,
+      appliedIpv4Only: !appliedKillSwitch,
+      sessionGeneration: 'session',
+      appliedSplitMode: 'off',
+      hasRouteExceptions: false,
       phase: protectionActive ? 'prepared' : 'inactive',
       stoppedOutsideApp: peer.reportsLatch && !protectionActive,
     );
@@ -483,6 +501,7 @@ Future<_Harness> _start({
   bool killSwitch = true,
   bool automaticReconnect = true,
   bool cacheAvailable = true,
+  bool excludesRange = false,
   bool latched = false,
   bool autoConnect = false,
   bool stopBeforeConnect = false,
@@ -497,6 +516,7 @@ Future<_Harness> _start({
     ..connected = connected
     ..protectionActive = connected || standby
     ..cacheAvailable = cacheAvailable
+    ..excludesRange = excludesRange
     ..latched = latched
     ..stopBeforeConnect = stopBeforeConnect
     ..ownedByAnotherUser = ofAnotherAccount;
@@ -643,8 +663,10 @@ void _reconnectTests() {
 
   testWidgets('Disconnect ends the attempts of a long outage between two of '
       'them, without the kill switch too', (tester) async {
-    // On Windows, nothing is left to stop once they have ended by themselves.
-    if (!PlatformFeatures.endlessReconnect) return;
+    if (PlatformFeatures.isWindows) {
+      markTestSkipped('On Windows the attempts end by themselves.');
+      return;
+    }
     for (final wait in [const Duration(seconds: 10), _allReconnectDelays]) {
       final h = await _start(connected: true, killSwitch: false);
       h.wireGuard
@@ -1183,7 +1205,7 @@ void _tests() {
       startsWith('Une erreur WireGuard'),
     ),
   ]) {
-    testWidgets('an extension that does not answer changes nothing in $state', (
+    testWidgets('an unanswered read retains control without stale proof in $state', (
       tester,
     ) async {
       final h = await _start(
@@ -1220,8 +1242,18 @@ void _tests() {
         h.wireGuard.hung = wireGuard;
         h.openVpn.hung = openVpn;
         await _elapse(tester, const Duration(minutes: 1));
-        expectUnchanged();
-        // Nor does the first complete answer after the silence.
+        if (PlatformFeatures.isMacOS && !latched) {
+          expect(h.app.vpnStatus, VpnStatus.error);
+          expect(h.app.errorMessage, contains('ne peut pas être confirmé'));
+          expect(h.app.confirmedBlockingProtection, isFalse);
+          expect(h.app.retainedProtectionIsPartial, isFalse);
+          expect(h.app.stoppedOutsideApp, outside);
+          expect(h.app.requiresExplicitDisconnect, isTrue);
+          expect(h.app.isConnectionBusy, isFalse);
+        } else {
+          expectUnchanged();
+        }
+        // A complete read restores the same confirmed state and message.
         h.wireGuard.hung = false;
         h.openVpn.hung = false;
         await _elapse(tester, const Duration(seconds: 9));
@@ -1674,7 +1706,11 @@ void _tests() {
     }
   }
 
-  for (final outcome in ['the session ends', 'the tunnel comes back']) {
+  for (final outcome in [
+    'the session ends',
+    'the tunnel comes back',
+    'a replacement tunnel starts',
+  ]) {
     testWidgets('after an extension that hung and a Disconnect that failed, '
         '$outcome is seen', (tester) async {
       final h = await _start(connected: true);
@@ -1691,7 +1727,9 @@ void _tests() {
       expect(h.app.canDisconnectVpn, isTrue);
 
       final ends = outcome == 'the session ends';
+      final replacement = outcome == 'a replacement tunnel starts';
       h.wireGuard
+        ..sessionGeneration = replacement ? 'next' : 'session'
         ..connected = !ends
         ..protectionActive = !ends;
       await _elapse(tester, const Duration(seconds: 5));
@@ -1700,14 +1738,25 @@ void _tests() {
           h.app.vpnStatus,
           ends ? VpnStatus.disconnected : VpnStatus.connected,
         );
-        expect(h.app.errorMessage, isNull);
+        expect(
+          h.app.errorMessage,
+          ends || replacement ? isNull : contains('Réessayez la déconnexion.'),
+        );
+        if (!ends) {
+          expect(
+            h.app.trafficSampleKey.generation,
+            h.wireGuard.sessionGeneration,
+          );
+        }
       }
       await _elapse(tester, _allReconnectDelays);
       expect(h.wireGuard.prepares, isEmpty);
       expect(h.wireGuard.reconnectCalls, 0);
       h.app.dispose();
     });
+  }
 
+  for (final outcome in ['the session ends', 'the tunnel comes back']) {
     testWidgets('a Disconnect whose outcome nothing confirmed is settled once '
         '$outcome', (tester) async {
       final h = await _start(standby: true, automaticReconnect: false);
@@ -1740,6 +1789,61 @@ void _tests() {
       h.app.dispose();
     });
   }
+
+  testWidgets('an unavailable standby loses its proof on the first observation',
+      (tester) async {
+    if (!PlatformFeatures.isMacOS) {
+      markTestSkipped('Only macOS reports the standby protection state.');
+      return;
+    }
+    final h = await _start(standby: true, automaticReconnect: false);
+    try {
+      expect(h.app.confirmedBlockingProtection, isTrue);
+      h.wireGuard
+        ..protectionActive = false
+        ..hung = true;
+      await h.app.checkTunnelHealthNow();
+      expect(h.app.confirmedBlockingProtection, isFalse);
+      expect(h.app.vpnStatus, VpnStatus.error);
+      expect(h.app.errorMessage, contains('ne peut pas être confirmé'));
+      await _elapse(tester, const Duration(minutes: 2));
+      expect(h.app.confirmedBlockingProtection, isFalse);
+      expect(h.app.requiresExplicitDisconnect, isTrue);
+      expect(h.app.canDisconnectVpn, isTrue);
+      h.wireGuard.hung = false;
+      await h.app.checkTunnelHealthNow();
+      expect(h.app.vpnStatus, VpnStatus.disconnected);
+      expect(h.app.requiresExplicitDisconnect, isFalse);
+    } finally {
+      h.app.dispose();
+    }
+  });
+
+  testWidgets('a scoped standby can replace a missing cached profile', (
+    tester,
+  ) async {
+    if (!PlatformFeatures.isMacOS) {
+      markTestSkipped('Only macOS restores a scoped standby.');
+      return;
+    }
+    final h = await _start(
+      standby: true,
+      cacheAvailable: false,
+      excludesRange: true,
+    );
+    try {
+      expect(h.wireGuard.reconnectCalls, 1);
+      expect(h.wireGuard.connectCalls, 1);
+      expect(h.wireGuard.disconnectCalls, 0);
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      expect(h.app.tunnelHasExceptions, isTrue);
+      await _elapse(tester, const Duration(minutes: 6));
+      expect(h.wireGuard.reconnectCalls, 1);
+      expect(h.wireGuard.connectCalls, 1);
+    } finally {
+      h.app.dispose();
+    }
+  });
 
   testWidgets('a missing resume under a blocking kill switch becomes a full '
       'connect through the relay', (tester) async {
@@ -1900,8 +2004,10 @@ void _tests() {
 
   testWidgets('a blocking session of a Disconnect that an earlier launch did '
       'not finish is never resumed', (tester) async {
-    // The runner finishes that Disconnect first, then refuses the resume.
-    if (!PlatformFeatures.interfaceDrivesDisconnect) return;
+    if (PlatformFeatures.isWindows) {
+      markTestSkipped('Only the macOS runner finishes an earlier Disconnect.');
+      return;
+    }
     final h = await _start(standby: true, latched: true, autoConnect: true);
 
     expect(h.wireGuard.prepares, everyElement(isTrue));
@@ -2156,7 +2262,10 @@ void _tests() {
     });
 
     testWidgets('a Disconnect made from another account holds', (tester) async {
-      if (!PlatformFeatures.sharedVpnConfiguration) return;
+      if (PlatformFeatures.isWindows) {
+        markTestSkipped('Only macOS shares the VPN configuration.');
+        return;
+      }
       for (final killSwitch in [true, false]) {
         final h = await _start(connected: true, killSwitch: killSwitch);
         h.wireGuard

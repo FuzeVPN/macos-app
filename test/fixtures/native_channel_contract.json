@@ -572,6 +572,7 @@
     }
   },
   "macos": {
+    "unreportedAmneziaWgStages": ["adapter_pending", "routes_apply"],
     "description": "The macOS half of the contract (DESIGN.md section 2): the same Dart bridges resolve their channel through PlatformFeatures.nativeChannel, so com.fuzevpn/windows_<area> becomes com.fuzevpn/<area>; fuzevpn/* names are unchanged. 'methods' are what Dart may call in macOS mode and what the Swift handler dispatches; 'windowsOnly' are Windows methods Dart never calls in macOS mode (the Swift side may still answer them as unsupported); 'macOSOnly' are calls Dart never makes in Windows mode; 'nativeToDartWindowsOnly' are the native-to-Dart calls the Swift side never sends, with the reason. 'native' names the Swift sources (globs allowed) that register and serve each channel; test/native_channel_contract_test.dart checks the Dart side, and the Swift side is checked by the macOS contract test against these paths. 'errorCodes' are the macOS-only codes of a channel, on top of the Windows codes the Swift side keeps.",
     "windowsOnlyChannels": {
       "com.fuzevpn/windows_tls_trust": "no TLS trust recovery on macOS: Dart's HttpClient uses the system trust evaluation, and no Swift handler is registered"
@@ -580,19 +581,27 @@
       "comment": "Keys of the networkProtectionStatus reply of the wireguard and openvpn channels (TunnelController.networkProtectionStatus, read by NetworkProtectionStatus.fromMap). 'macOSOnlyKeys' are never sent by Windows: Dart reads them with a false default. stoppedOutsideApp is true while no session runs after a stop made outside the application (System Settings, the VPN menu, scutil, a removed configuration): Dart must then not resume the connection by itself. It is false whenever a session runs. It is also true from the removal of the network extension in Settings until the user connects again. onDemandArmed is true while no session runs and nothing blocks, but the on-demand rule of this macOS account's last connection is still on: macOS may start that session by itself, with its settings, so Dart offers Disconnect, which turns the rule off, and keeps the protection settings as they are. It is reported by the channel of the family that connected last, never with active nor stoppedOutsideApp, and never for the rule of another account. configurationRequestOpen is true, on both channels, while the operation under way waits for the user to answer the request of macOS to add the VPN configuration, at the first connection: Dart then says so. ownedByAnotherUser is true while a session connected from another macOS account runs: any account may disconnect it, a prepare or connect of the user replaces it, and Dart does nothing to it by itself (PlatformFeatures.sharedVpnConfiguration). splitTunnelRangesUnrouted is true while a tunnel runs that has no route for some of the included split-tunnel ranges: what the connect reply says with split_tunnel_ranges_unrouted, for a tunnel that came up without one.",
       "native": "macos/Runner/VPN/TunnelController.swift",
       "dart": "lib/core/models.dart",
+      "appliedProtection": "Only macOS sends sessionOwner, sessionGeneration, appliedSplitMode, appliedIpv4Only and hasRouteExceptions. These nullable fields identify the running engine and the generation and scope of the acknowledged plan without exposing destinations. killSwitch is intent. killSwitchVerified requires the current plan and matching routing mode.",
       "keys": [
         "active",
+        "appliedIpv4Only",
+        "appliedSplitMode",
         "configurationRequestOpen",
+        "hasRouteExceptions",
         "killSwitch",
+        "killSwitchVerified",
         "onDemandArmed",
         "ownedByAnotherUser",
         "phase",
         "runtimeAbsent",
+        "sessionGeneration",
+        "sessionOwner",
         "splitTunnelRangesUnrouted",
         "stoppedOutsideApp"
       ],
       "macOSOnlyKeys": [
         "configurationRequestOpen",
+        "killSwitchVerified",
         "onDemandArmed",
         "splitTunnelRangesUnrouted",
         "stoppedOutsideApp"
@@ -709,12 +718,14 @@
           "macos/Runner/Platform/*.swift"
         ],
         "methods": [
+          "beginDiagnosticSession",
           "collectLocalDiagnostics",
           "collectSnapshot",
           "copyDiagnostic"
         ],
         "windowsOnly": [],
         "macOSOnly": [
+          "beginDiagnosticSession",
           "copyDiagnostic"
         ],
         "nativeToDart": [],

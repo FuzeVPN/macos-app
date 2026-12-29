@@ -200,6 +200,35 @@ final class RoutePlannerTests: XCTestCase {
 
     // MARK: Conversion
 
+    func testStoredDNSAndWebRTCFlagsDoNotInstallSeparateRoutes() throws {
+        for killSwitch in [false, true] {
+            for mode in ["off", "exclude", "include"] {
+                let base = try options(killSwitch: killSwitch, mode: mode,
+                                       ranges: mode == "off" ? [] : ["203.0.113.0/24"])
+                let tunnel = RoutePlanner.tunnelPlan(base, addressing: addressing, learned: [])
+                let standby = RoutePlanner.standbyPlan(base, learned: [])
+                for dns in [false, true] {
+                    for webRTC in [false, true] {
+                        var changed = base
+                        changed.dnsProtection = dns
+                        changed.webRtcProtection = webRTC
+                        // The stored preferences belong to the plan's metadata.
+                        // Compare the actual routes and resolver settings.
+                        let running = RoutePlanner.tunnelPlan(changed, addressing: addressing, learned: [])
+                        let waiting = RoutePlanner.standbyPlan(changed, learned: [])
+                        for (plan, expected) in [(running, tunnel), (waiting, standby)] {
+                            XCTAssertEqual(plan.ipv4, expected.ipv4)
+                            XCTAssertEqual(plan.ipv6, expected.ipv6)
+                            XCTAssertEqual(plan.dnsServers, expected.dnsServers)
+                            XCTAssertEqual(plan.matchDomains, expected.matchDomains)
+                            XCTAssertEqual(plan.enforced, expected.enforced)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func testTheSystemSettingsCarryThePlan() throws {
         let protection = try options(mode: "exclude", ranges: ["203.0.113.0/24", "2001:db8::/32"])
         let settings = RoutePlanner.networkSettings(
@@ -242,6 +271,108 @@ final class RoutePlannerTests: XCTestCase {
     }
 
     // MARK: Plan in force
+
+    func testStandbyRequiresItsOwnTimelyAcknowledgement() throws {
+        let protection = try options(mode: "include", ranges: ["203.0.113.0/24"])
+        let tunnel = RoutePlanner.tunnelPlan(protection, addressing: addressing, learned: [])
+        let standby = RoutePlanner.standbyPlan(protection, learned: [])
+        var current = PlanInForce()
+        func observed(_ phase: TunnelPhase = .standby) -> TunnelAppliedProtection? {
+            current.confirmed(protection, phase: phase, running: phase == .tunnel,
+                              includeAllNetworks: false, enforceRoutes: true)
+        }
+        let tunnelNumber = try XCTUnwrap(current.begin(tunnel))
+        XCTAssertTrue(current.accepted(tunnel, number: tunnelNumber))
+        let active = try XCTUnwrap(observed(.tunnel))
+        XCTAssertEqual(active.splitMode, "include")
+        XCTAssertTrue(active.hasRouteExceptions)
+        XCTAssertFalse(active.blocksTraffic(phase: .tunnel))
+        XCTAssertNil(observed(), "The engine stopped before the standby was installed")
+
+        let refused = try XCTUnwrap(current.begin(standby))
+        XCTAssertNil(observed())
+        let refusal = PlanInForce.waitForSettings(timeout: 1) { reply in
+            reply(NSError(domain: "Synthetic refusal", code: 9))
+        }
+        XCTAssertEqual((refusal as NSError?)?.code, 9)
+        XCTAssertNil(observed())
+        var late: ((Error?) -> Void)?
+        let expired = try XCTUnwrap(current.begin(standby))
+        XCTAssertNotEqual(expired, refused)
+        let timeout = PlanInForce.waitForSettings(timeout: 0) { late = $0 }
+        XCTAssertEqual((timeout as NSError?)?.code, Int(ETIMEDOUT))
+        late?(nil)
+        XCTAssertNil(observed())
+        let retry = try XCTUnwrap(current.begin(standby))
+        XCTAssertFalse(current.accepted(standby, number: expired))
+        XCTAssertNil(observed())
+        XCTAssertNil(PlanInForce.waitForSettings(timeout: 1) { $0(nil) })
+        XCTAssertTrue(current.accepted(standby, number: retry))
+        let applied = try XCTUnwrap(observed())
+        XCTAssertTrue(applied.killSwitchVerified)
+        XCTAssertTrue(applied.blocksTraffic(phase: .standby))
+        XCTAssertNil(observed(.tunnel))
+        XCTAssertNil(current.confirmed(protection, phase: .standby, running: false,
+                                       includeAllNetworks: true, enforceRoutes: false))
+        var changed = protection
+        changed.ipv4Only.toggle()
+        XCTAssertNil(current.confirmed(changed, phase: .standby, running: false,
+                                       includeAllNetworks: false, enforceRoutes: true))
+        current.forget()
+        XCTAssertNil(observed())
+    }
+
+    func testStatusReportsDirectPublicRangesInStandbyWithoutTheirAddresses() throws {
+        let protection = try options(mode: "exclude", ranges: ["203.0.113.0/24"])
+        let plan = RoutePlanner.standbyPlan(protection, learned: [])
+        XCTAssertFalse(enters("203.0.113.10", plan.ipv4))
+        var current = PlanInForce()
+        let number = try XCTUnwrap(current.begin(plan))
+        XCTAssertTrue(current.accepted(plan, number: number))
+        let applied = try XCTUnwrap(current.confirmed(
+            protection, phase: .standby, running: false, includeAllNetworks: false, enforceRoutes: true))
+        XCTAssertEqual(applied.splitMode, "exclude")
+        XCTAssertTrue(applied.hasRouteExceptions)
+        XCTAssertTrue(applied.killSwitchVerified)
+        XCTAssertFalse(applied.blocksTraffic(phase: .standby))
+        let status = TunnelSessionStatus(
+            owner: .wireguard, phase: .standby, killSwitch: true, ipv4Only: false, engineRunning: false,
+            peerHealthy: nil, connectInFlight: false, relayPort: nil, splitTunnelRangesUnrouted: nil,
+            sessionGeneration: current.generation.uuidString, appliedProtection: applied)
+        let data = try JSONEncoder().encode(status)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("203.0.113"))
+        XCTAssertEqual(try JSONDecoder().decode(TunnelSessionStatus.self, from: data), status)
+    }
+
+    func testInterimDomainLookupDoesNotConfirmTheFinalInclusion() throws {
+        let protection = try options(mode: "include", domains: ["example.org"])
+        var current = PlanInForce()
+        for connecting in [true, false] {
+            let plan = RoutePlanner.tunnelPlan(protection, addressing: addressing,
+                                               learned: [], connecting: connecting)
+            let number = try XCTUnwrap(current.begin(plan))
+            XCTAssertTrue(current.accepted(plan, number: number))
+            let applied = current.confirmed(protection, phase: .tunnel, running: true,
+                                            includeAllNetworks: false, enforceRoutes: true)
+            XCTAssertEqual(applied?.splitMode, connecting ? nil : "include")
+        }
+    }
+
+    func testAnExcludedIpv6RangeIsNotDirectInIpv4OnlyMode() throws {
+        let protection = try options(ipv4Only: true, mode: "exclude", ranges: ["2001:db8::/32"])
+        var current = PlanInForce()
+        for plan in [RoutePlanner.standbyPlan(protection, learned: []),
+                     RoutePlanner.tunnelPlan(protection, addressing: addressing, learned: [])] {
+            let number = try XCTUnwrap(current.begin(plan))
+            XCTAssertTrue(current.accepted(plan, number: number))
+            let applied = try XCTUnwrap(current.confirmed(
+                protection, phase: plan.phase, running: plan.phase == .tunnel,
+                includeAllNetworks: false, enforceRoutes: true))
+            XCTAssertEqual(applied.splitMode, "exclude")
+            XCTAssertFalse(applied.hasRouteExceptions)
+            XCTAssertEqual(applied.blocksTraffic(phase: plan.phase), plan.phase == .standby)
+        }
+    }
 
     func testAPlanInForceIsNotAppliedAgain() throws {
         let protection = try options()

@@ -61,15 +61,34 @@ class _DiagnosticsPanel extends StatefulWidget {
 
 class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
   AppController get controller => widget.controller;
+  late final AppLifecycleListener _lifecycle;
   // Copy feedback belongs to the report that was copied; a new diagnostic
   // replaces the report and therefore hides an earlier confirmation.
   String? _copiedReportId;
   bool _copyFailed = false;
 
+  @override
+  void initState() {
+    super.initState();
+    _lifecycle = AppLifecycleListener(onResume: _refreshAges);
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    super.dispose();
+  }
+
+  // ExpansionTile can reveal checks built while it was collapsed. Read
+  // their ages again without collecting or changing the frozen report.
+  void _refreshAges() {
+    if (mounted && controller.diagnosticResults != null) setState(() {});
+  }
+
   Future<void> _run() => controller.runCompleteDiagnostic();
 
   Future<void> _copy() async {
-    final reportId = controller.preparedDiagnosticReport?.reportId;
+    final reportId = controller.diagnosticCopyId;
     if (reportId == null) return;
     var failed = false;
     try {
@@ -123,7 +142,7 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
         controller.diagnosticExportRunning;
     final sending = controller.diagnosticSendRunning;
     final busy = collecting || sending;
-    final reportId = controller.preparedDiagnosticReport?.reportId;
+    final reportId = controller.diagnosticCopyId;
     final canCopy = reportId != null && !collecting;
     // macOS cannot send reports yet: the copy is the export the support
     // request carries, and nothing offers an upload.
@@ -251,6 +270,11 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
             context.tr('Résultats du diagnostic'),
             style: Theme.of(context).textTheme.titleLarge,
           ),
+          if (controller.diagnosticMeasuredAt case final measuredAt?)
+            Text(
+              measuredAt.toIso8601String(),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
           const SizedBox(height: 12),
           for (final check in checks)
             if (check.result != 'passed' && check.result != 'skipped')
@@ -271,12 +295,14 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
               group: 'passed',
               title: 'Vérifications réussies ({count})',
               checks: passedChecks,
+              onOpened: _refreshAges,
             ),
           if (skippedChecks.isNotEmpty)
             _DiagnosticCheckGroup(
               group: 'skipped',
               title: 'Vérifications non exécutées ({count})',
               checks: skippedChecks,
+              onOpened: _refreshAges,
             ),
           const SizedBox(height: 8),
           _DiagnosticNotice(
@@ -566,17 +592,22 @@ class _DiagnosticCheckGroup extends StatelessWidget {
     required this.group,
     required this.title,
     required this.checks,
+    required this.onOpened,
   });
 
   final String group;
   final String title;
   final List<DiagnosticCheckView> checks;
+  final VoidCallback onOpened;
 
   @override
   Widget build(BuildContext context) => Card(
     clipBehavior: Clip.antiAlias,
     child: ExpansionTile(
       key: PageStorageKey('diagnostic-checks-$group'),
+      onExpansionChanged: (expanded) {
+        if (expanded) onOpened();
+      },
       tilePadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
       shape: const Border(),
       collapsedShape: const Border(),
@@ -666,15 +697,8 @@ class _DiagnosticCheckTile extends StatelessWidget {
                         ).textTheme.labelMedium?.copyWith(color: color),
                       ),
                     ),
-                    if (check.ageMs != null)
-                      Tooltip(
-                        message: context.tr('Ancienneté de la mesure'),
-                        child: Text(
-                          '${context.tr('Ancienneté de la mesure')} : ${(check.ageMs! / 1000).ceil()} s',
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(color: scheme.onSurfaceVariant),
-                        ),
-                      ),
+                    if (check.ageAtMeasurementMs != null)
+                      _DiagnosticAge(check: check),
                   ],
                 ),
                 if (_diagnosticGuidance(check) case final guidance?) ...[
@@ -725,11 +749,90 @@ class _DiagnosticCheckTile extends StatelessWidget {
   }
 }
 
+// A failed check may first come into view by scrolling, without opening a
+// group or resuming the app. Refresh just the time, never the full document.
+class _DiagnosticAge extends StatefulWidget {
+  const _DiagnosticAge({required this.check});
+  final DiagnosticCheckView check;
+
+  @override
+  State<_DiagnosticAge> createState() => _DiagnosticAgeState();
+}
+
+class _DiagnosticAgeState extends State<_DiagnosticAge> {
+  Timer? _tick;
+  bool _enabled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WindowBridge.presentation.addListener(_followWindow);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _enabled = TickerMode.valuesOf(context).enabled;
+    _scheduleTick();
+  }
+
+  @override
+  void didUpdateWidget(_DiagnosticAge oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _scheduleTick();
+  }
+
+  void _followWindow() {
+    final wasTicking = _tick != null;
+    _scheduleTick();
+    if (!wasTicking && _tick != null) setState(() {});
+  }
+
+  void _scheduleTick() {
+    if (!_enabled ||
+        !WindowBridge.presentation.value.visible ||
+        widget.check.measuredAt == null) {
+      _tick?.cancel();
+      _tick = null;
+      return;
+    }
+    _tick ??= Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => setState(() {}),
+    );
+  }
+
+  @override
+  void dispose() {
+    WindowBridge.presentation.removeListener(_followWindow);
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final age = widget.check.ageMs;
+    if (age == null) return const SizedBox.shrink();
+    final theme = Theme.of(context);
+    final label = context.tr('Ancienneté de la mesure');
+    return Tooltip(
+      message: label,
+      child: Text(
+        '$label : ${(age / 1000).ceil()} s',
+        style: theme.textTheme.bodySmall?.copyWith(
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
+      ),
+    );
+  }
+}
+
 String? _diagnosticGuidance(DiagnosticCheckView check) {
   if (check.result == 'skipped') return check.note;
   if (check.result != 'failed' && check.result != 'unknown') return null;
   if (check.id == 'api_reachability') {
-    if (check.httpStatus != null) {
+    final status = check.httpStatus;
+    if (status != null && status >= 400 && status <= 599) {
       return 'Le service a renvoyé une réponse HTTP en erreur. Consultez le code d’erreur.';
     }
     return switch (check.code) {
@@ -782,6 +885,7 @@ String? _diagnosticGuidance(DiagnosticCheckView check) {
         'La tentative de connexion réseau a échoué. Cela ne permet pas de déterminer si le service est indisponible.',
       'api_resolver_invalid_response' ||
       'invalid_api_response' ||
+      'response_too_large' ||
       'invalid_response' =>
         'La réponse reçue n’a pas pu être interprétée. Consultez le code d’erreur.',
       _ =>

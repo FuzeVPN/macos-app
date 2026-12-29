@@ -92,7 +92,11 @@ void main() {
           (entry) => !entry.key.startsWith('@country:'),
         )) {
           // "Undo" in Finnish is written like the name of the country.
-          if (code == 'fi' && entry.key == 'Annuler la saisie') continue;
+          if (code == 'fi' &&
+              entry.key == 'Annuler la saisie' &&
+              entry.value == 'Peru') {
+            continue;
+          }
           expect(
             countryNames,
             isNot(contains(entry.value)),

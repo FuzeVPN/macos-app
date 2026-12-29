@@ -53,11 +53,16 @@ enum SessionCheck: String {
         return .passed
     }
 
-    /// The tunnel settings as a whole.
+    /// Full tunnels must be the primary route and provide the main resolvers.
+    /// In include mode macOS can legitimately skip both checks. IPv6 is
+    /// optional in either mode, but a failed observation is never a pass.
     static func configuration(ipv4: SessionCheck, ipv6: SessionCheck, routing: SessionCheck, dns: SessionCheck,
-                              hasResolvers: Bool) -> SessionCheck {
+                              hasResolvers: Bool, includeSplit: Bool) -> SessionCheck {
         if [ipv4, ipv6, routing, dns].contains(.failed) { return .failed }
-        return ipv4 == .passed && hasResolvers ? .passed : .unknown
+        guard ipv4 == .passed, ipv6 == .passed || ipv6 == .skipped, hasResolvers,
+              routing == .passed || (includeSplit && routing == .skipped),
+              dns == .passed || (includeSplit && dns == .skipped) else { return .unknown }
+        return .passed
     }
 }
 
@@ -86,27 +91,28 @@ extension PacketTunnelProvider {
     private static let maximumBytes: Int64 = 9_007_199_254_740_991
     private static let maximumChecks = 64
 
-    func sessionSnapshot() -> JSONValue {
+    // Called with stateLock held. A handover can already have replaced the
+    // engine before the successful request records its new owner.
+    private var diagnosticTarget: SessionMutation? {
+        stopping || pendingTakeovers > 0 || connectInFlight || replayInFlight ? nil : mutationTarget
+    }
+
+    func sessionSnapshot(requester: String?) -> JSONValue? {
         stateLock.lock()
+        let target = diagnosticTarget
+        let generation = planInForce.generation
         let currentOwner = owner
         let currentPhase = phase
         let running = engineRunning
         let healthy = peerHealthy
-        let dns = appliedDns
-        let ipv4 = appliedIpv4
-        let ipv6 = appliedIpv6
-        stateLock.unlock()
         let protection = options.current
-        let includeAllNetworks = protocolConfiguration.includeAllNetworks
-        let enforceRoutes = protocolConfiguration.enforceRoutes
-        // The kill switch holds when the session runs with the routing mode
-        // its protection requires: includeAllNetworks without a split policy,
-        // enforceRoutes and the blocking standby with one (TunnelRoutingMode).
-        let killSwitchHeld = TunnelRoutingMode.holdsKillSwitch(
-            killSwitch: protection.killSwitch,
-            splitActive: protection.split.isActive,
-            includeAllNetworks: includeAllNetworks,
-            enforceRoutes: enforceRoutes)
+        let applied = confirmedProtection(protection)
+        let plan = planInForce.plan
+        stateLock.unlock()
+        let dns = plan?.dnsServers ?? []
+        let ipv4 = plan?.ipv4.map { [$0.address] } ?? []
+        let ipv6 = plan?.ipv6.map { [$0.address] } ?? []
+        let killSwitchHeld = applied?.killSwitchVerified == true
         let controller: EngineController? = currentOwner == .openvpn ? openVpn :
             currentOwner == .none ? nil : wireGuard
         let fragment = controller?.diagnosticSnapshot() ?? [:]
@@ -125,20 +131,16 @@ extension PacketTunnelProvider {
             "presence": .string("present"),
             "cleanup_eligible": .bool(false),
             "protocol": .string(protocolName),
-            "owned_by_another_user": .bool(false),
         ]
 
         // Snapshot fields.
         var snapshot: [String: JSONValue] = [
-            "owned_by_another_user": .bool(false),
             "kill_switch_requested": .bool(protection.killSwitch),
             "kill_switch_verified": .bool(killSwitchHeld),
-            "traffic_blocked": .bool(TunnelRoutingMode.blocksTraffic(
-                tunnelled: tunnel,
-                killSwitch: protection.killSwitch,
-                includeAllNetworks: includeAllNetworks,
-                enforceRoutes: enforceRoutes)),
         ]
+        if let applied = applied {
+            snapshot["traffic_blocked"] = .bool(applied.blocksTraffic(phase: currentPhase))
+        }
         if let stage = fragment["phase"]?.stringValue, PacketTunnelProvider.reportStages.contains(stage) {
             snapshot["phase"] = .string(stage)
         } else {
@@ -184,7 +186,7 @@ extension PacketTunnelProvider {
         checks.append(("service_availability", SessionCheck.passed))
         let killSwitch: SessionCheck
         if protection.killSwitch {
-            killSwitch = killSwitchHeld ? .passed : .failed
+            killSwitch = killSwitchHeld ? .passed : plan == nil ? .unknown : .failed
         } else {
             killSwitch = .skipped
         }
@@ -193,9 +195,9 @@ extension PacketTunnelProvider {
                        SessionCheck.connection(owner: currentOwner, tunnel: tunnel, peerHealthy: healthy)))
         checks.append(("cleanup", SessionCheck.skipped))
         if snapshot["handshake_age_ms"] != nil { checks.append(("handshake", SessionCheck.passed)) }
-        if tunnel {
+        if tunnel && plan != nil {
             let utunName = utunInterfaceName()
-            let present = utunName.map { PacketTunnelProvider.interfaceAddresses($0) }
+            let present = utunName.flatMap { PacketTunnelProvider.interfaceAddresses($0) }
             let ipv4Result = PacketTunnelProvider.addressCheck(expected: tunnelIpv4, present: present)
             var ipv6Result = SessionCheck.skipped
             if !protection.ipv4Only && !tunnelIpv6.isEmpty {
@@ -213,14 +215,14 @@ extension PacketTunnelProvider {
                 includeSplit: includeSplit)
             checks.append(("tunnel_configuration", SessionCheck.configuration(
                 ipv4: ipv4Result, ipv6: ipv6Result, routing: routing, dns: dnsResult,
-                hasResolvers: !dns.isEmpty)))
+                hasResolvers: !dns.isEmpty, includeSplit: includeSplit)))
             checks.append(("ipv4", ipv4Result))
             checks.append(("ipv6", ipv6Result))
             checks.append(("routing", routing))
             checks.append(("dns", dnsResult))
         } else {
             for id in ["tunnel_configuration", "ipv4", "ipv6", "routing", "dns"] {
-                checks.append((id, SessionCheck.skipped))
+                checks.append((id, tunnel ? .unknown : .skipped))
             }
         }
         let driver: SessionCheck = utunFileDescriptor() != nil ? .passed : .failed
@@ -250,20 +252,36 @@ extension PacketTunnelProvider {
         }
         let list = order.prefix(PacketTunnelProvider.maximumChecks).compactMap { encoded[$0] }
 
-        return .object([
+        stateLock.lock()
+        let stable = !stopping && generation == planInForce.generation &&
+            currentOwner == owner && currentPhase == phase && running == engineRunning &&
+            healthy == peerHealthy && protection == options.current && applied == confirmedProtection(protection)
+        let other = SessionMutation.otherDesktop(requester, before: target, after: diagnosticTarget)
+        stateLock.unlock()
+        guard stable else { return nil }
+        if other != false {
+            snapshot.removeValue(forKey: "bytes_sent")
+            snapshot.removeValue(forKey: "bytes_received")
+        }
+        var result: [String: JSONValue] = [
+            // IPC v1 also covers older providers that derived these checks
+            // from the requested settings alone. Keep this proof out of the report.
+            "planAcknowledged": .bool(applied != nil),
             "runtime": .object(runtime),
             "snapshot": .object(snapshot),
             "checks": .array(list),
-        ])
+        ]
+        if let other = other { result["otherDesktop"] = .bool(other) }
+        return .object(result)
     }
 
     // MARK: Observations
 
     /// Numeric addresses carried by interface `name` (getifaddrs).
-    private static func interfaceAddresses(_ name: String) -> [IpPrefix] {
+    private static func interfaceAddresses(_ name: String) -> [IpPrefix]? {
         var result: [IpPrefix] = []
         var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0 else { return result }
+        guard getifaddrs(&head) == 0 else { return nil }
         defer { freeifaddrs(head) }
         var cursor = head
         while let entry = cursor {
@@ -275,16 +293,17 @@ extension PacketTunnelProvider {
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             let length = socklen_t(address.pointee.sa_len)
             guard getnameinfo(address, length, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else {
-                continue
+                return nil
             }
             var text = String(cString: host)
             if let zone = text.firstIndex(of: "%") { text = String(text[text.startIndex..<zone]) }
-            if let parsed = IpPrefix.parseHost(text) { result.append(parsed) }
+            guard let parsed = IpPrefix.parseHost(text) else { return nil }
+            result.append(parsed)
         }
         return result
     }
 
-    private static func addressCheck(expected: [String], present: [IpPrefix]?) -> SessionCheck {
+    static func addressCheck(expected: [String], present: [IpPrefix]?) -> SessionCheck {
         guard !expected.isEmpty else { return .skipped }
         guard let present = present else { return .unknown }
         for text in expected {

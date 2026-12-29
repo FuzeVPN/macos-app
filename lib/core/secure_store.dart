@@ -76,6 +76,10 @@ class SecuritySettings {
   };
 }
 
+/// A first enrollment that may already have reserved a device on the
+/// account. The identity itself stays in the corresponding native engine.
+typedef PendingDeviceEnrollment = ({VpnProtocol protocol, String locationId});
+
 class SecureStore {
   static const _token = 'access_token';
   static const _renewableSession = 'renewable_session';
@@ -113,7 +117,11 @@ class SecureStore {
   static const _ownerAccount = 'device_owner_account';
   static const _ownedDevice = 'device_owner_device';
   static const _otherOwners = 'device_owner_others';
+  static const _pendingEnrollments = 'pending_device_enrollments';
+  static const _deferredRemovals = 'deferred_device_removals';
   static const _sharedEntries = [
+    _deferredRemovals,
+    _pendingEnrollments,
     _openVpnRenewalDevice,
     _openVpnRenewalCsr,
     _ownerAccount,
@@ -128,18 +136,25 @@ class SecureStore {
 
   /// The renewable session's access token when one is stored, else the
   /// classic session token.
-  Future<String?> token() async =>
-      (await renewableSession())?.accessToken ?? await _read(_token);
+  Future<String?> token() async {
+    final renewable = await renewableSession();
+    if (renewable != null) return renewable.accessToken;
+    final classic = await _read(_token);
+    return classic == null ? null : AuthSession.requireAccessToken(classic);
+  }
 
   /// Stores a classic session, which replaces any renewable one.
   Future<void> saveToken(String value) async {
+    AuthSession.requireAccessToken(value);
     await _delete(_renewableSession);
     await _write(_token, value);
   }
 
   Future<void> clearToken() async {
-    await _delete(_renewableSession);
+    // Drop the fallback first. An interruption must not expose an older
+    // classic token when the preferred record is corrupt.
     await _delete(_token);
+    await _delete(_renewableSession);
   }
 
   Future<RenewableSession?> renewableSession() async {
@@ -214,11 +229,18 @@ class SecureStore {
     // Migrate the remaining legacy preferences once. IPv6 protection is no
     // longer a preference: it is mandatory in the native tunnel layer.
     // WebRTC did not have a legacy key, so it receives the secure default.
+    // A failed legacy read must not turn into a permanent default when
+    // these three keys are consolidated into security_settings.
     final legacyValues = await Future.wait([
-      _readLegacySetting(killSwitch),
-      _readLegacySetting(dnsProtection),
-      _readLegacySetting(automaticReconnect),
+      killSwitch(),
+      dnsProtection(),
+      automaticReconnect(),
     ]);
+    if (legacyValues.any(
+      (value) => value != null && value != 'true' && value != 'false',
+    )) {
+      throw const FormatException('Préférences de sécurité illisibles.');
+    }
     final migrated = SecuritySettings(
       killSwitch: legacyValues[0] != 'false',
       dnsProtection: legacyValues[1] != 'false',
@@ -261,25 +283,135 @@ class SecureStore {
   Future<void> saveSplitTunnelSettings(SplitTunnelSettings value) =>
       _write(_splitTunnelSettings, value.toStorageValue());
 
-  Future<String?> _readLegacySetting(Future<String?> Function() reader) async {
-    try {
-      return await reader();
-    } catch (_) {
-      return null;
-    }
-  }
-
   Future<String?> currentDeviceId() => _read(_currentDeviceId);
   Future<void> saveCurrentDeviceId(String value) =>
       _write(_currentDeviceId, value);
   Future<void> clearCurrentDeviceId() => _delete(_currentDeviceId);
 
-  /// The account that removed this PC from its devices and has not asked
-  /// for a connection since.
+  /// Removals by account and pending device cleanups. Earlier versions
+  /// used this same protected entry for one account identifier.
   Future<String?> removedDeviceAccount() => _read(_deviceRemoved);
   Future<void> saveRemovedDeviceAccount(String value) =>
       _write(_deviceRemoved, value);
   Future<void> clearRemovedDeviceAccount() => _delete(_deviceRemoved);
+
+  /// A confirmed remote removal cannot be undone if device_removed is
+  /// unavailable. Keep its account alongside the owner until that entry
+  /// can be committed, including across a sign-out and a restart.
+  Future<Set<String>> deferredDeviceRemovals() async {
+    await _migrationStateUpdates;
+    final state = await _migrationRecord();
+    if (state == null || !state.containsKey(_deferredRemovals)) return {};
+    final value = state[_deferredRemovals];
+    if (value is String) {
+      final accounts = jsonDecode(value);
+      if (accounts is List &&
+          accounts.every((a) => a is String && a.isNotEmpty)) {
+        return accounts.cast<String>().toSet();
+      }
+    }
+    throw const FormatException('Invalid deferred device removals.');
+  }
+
+  Future<void> saveDeferredDeviceRemovals(Set<String> accounts) {
+    final value = accounts.isEmpty ? null : jsonEncode(accounts.toList());
+    return _updateMigrationState((state) async {
+      if (state[_deferredRemovals] == value) return false;
+      if (value == null) {
+        state.remove(_deferredRemovals);
+      } else {
+        await _commitLegacyMigration(state);
+        state[_deferredRemovals] = value;
+      }
+      return true;
+    });
+  }
+
+  static Map<String, PendingDeviceEnrollment> _decodeEnrollments(
+    Map<String, dynamic>? state,
+  ) {
+    if (state == null || !state.containsKey(_pendingEnrollments)) return {};
+    const invalid = FormatException('Invalid device enrollment record.');
+    final value = state[_pendingEnrollments];
+    if (value is! String) throw invalid;
+    final entries = jsonDecode(value);
+    if (entries is! Map<String, dynamic>) throw invalid;
+    final result = <String, PendingDeviceEnrollment>{};
+    for (final entry in entries.entries) {
+      if (entry.value
+          case {
+            'protocol': final String protocol,
+            'location': final String location,
+          }
+          when entry.key.isNotEmpty && location.isNotEmpty) {
+        result[entry.key] = (
+          protocol: switch (protocol) {
+            'wireguard' => VpnProtocol.wireGuard,
+            'amneziawg' => VpnProtocol.amneziaWg,
+            _ => throw invalid,
+          },
+          locationId: location,
+        );
+      } else {
+        throw invalid;
+      }
+    }
+    return result;
+  }
+
+  static String _encodeEnrollments(
+    Map<String, PendingDeviceEnrollment> values,
+  ) => jsonEncode({
+    for (final entry in values.entries)
+      entry.key: {
+        'protocol': entry.value.protocol.name.toLowerCase(),
+        'location': entry.value.locationId,
+      },
+  });
+
+  Future<PendingDeviceEnrollment?> pendingDeviceEnrollment(
+    String accountId,
+  ) async {
+    await _migrationStateUpdates;
+    return _decodeEnrollments(await _migrationRecord())[accountId];
+  }
+
+  /// Never replace an unresolved first request, even if a background
+  /// preparation and a manual connection both observed an empty record.
+  Future<PendingDeviceEnrollment?> beginDeviceEnrollment(
+    String accountId,
+    PendingDeviceEnrollment request,
+  ) async {
+    if (accountId.isEmpty ||
+        request.locationId.isEmpty ||
+        (request.protocol != VpnProtocol.wireGuard &&
+            request.protocol != VpnProtocol.amneziaWg)) {
+      throw ArgumentError('Invalid first device enrollment.');
+    }
+    PendingDeviceEnrollment? previous;
+    await _updateMigrationState((state) async {
+      final entries = _decodeEnrollments(state);
+      previous = entries[accountId];
+      if (previous != null) return false;
+      await _commitLegacyMigration(state);
+      entries[accountId] = request;
+      state[_pendingEnrollments] = _encodeEnrollments(entries);
+      return true;
+    });
+    return previous;
+  }
+
+  Future<void> clearDeviceEnrollment(String accountId) =>
+      _updateMigrationState((state) async {
+        final entries = _decodeEnrollments(state);
+        if (entries.remove(accountId) == null) return false;
+        if (entries.isEmpty) {
+          state.remove(_pendingEnrollments);
+        } else {
+          state[_pendingEnrollments] = _encodeEnrollments(entries);
+        }
+        return true;
+      });
 
   /// One protected record (DPAPI on Windows, a Keychain item on macOS) so a
   /// refresh or location change cannot leave a grant paired with another
@@ -359,7 +491,7 @@ class SecureStore {
       _updateMigrationState((state) async {
         state['migration'] = _encodeMigration(value);
         return true;
-      }, keepUnreadable: false);
+      }, replaceEmptyEnvelope: true);
 
   Future<void> clearLocationMigration() async {
     // Keep an atomic tombstone so incomplete legacy cleanup cannot resurrect
@@ -367,7 +499,7 @@ class SecureStore {
     await _updateMigrationState((state) async {
       state['migration'] = null;
       return true;
-    }, keepUnreadable: false);
+    }, replaceEmptyEnvelope: true);
     for (final key in [
       _migrationId,
       _migrationDeviceId,
@@ -416,14 +548,14 @@ class SecureStore {
       state[_openVpnRenewalCsr] = csrSha256;
     }
     return true;
-  }, keepUnreadable: true);
+  });
 
   Future<void> clearOpenVpnRenewalDeviceId() =>
       _updateMigrationState((state) async {
         final device = state.remove(_openVpnRenewalDevice);
         final fingerprint = state.remove(_openVpnRenewalCsr);
         return device != null || fingerprint != null;
-      }, keepUnreadable: true);
+      });
 
   /// The last account that enrolled this PC, and its device there. Kept when
   /// the session ends, as the native identity is: the same account then finds
@@ -449,7 +581,7 @@ class SecureStore {
     state[_ownerAccount] = accountId;
     state[_ownedDevice] = deviceId;
     return true;
-  }, keepUnreadable: true);
+  });
 
   /// [accountId] signs in after another account: returns the device it had on
   /// this computer, now the one in use, if it is known. With [keepOthers],
@@ -478,7 +610,7 @@ class SecureStore {
         state[_otherOwners] = jsonEncode(others);
       }
       return true;
-    }, keepUnreadable: true);
+    });
     return device;
   }
 
@@ -500,12 +632,22 @@ class SecureStore {
     final account = state.remove(_ownerAccount);
     final device = state.remove(_ownedDevice);
     return account != null || device != null;
-  }, keepUnreadable: true);
+  });
 
-  Future<Map<String, dynamic>?> _migrationRecord() async {
+  Future<Map<String, dynamic>?> _migrationRecord({
+    bool replaceEmptyEnvelope = false,
+  }) async {
     final state = await _read(_migrationState);
     if (state == null) return null;
     final value = jsonDecode(state);
+    // Migration writes historically repaired version-only records. No
+    // field can be lost when the envelope contains just a version number.
+    if (replaceEmptyEnvelope &&
+        value is Map<String, dynamic> &&
+        value.length == 1 &&
+        value['version'] is int) {
+      return null;
+    }
     if (value is! Map<String, dynamic> || value['version'] != 1) {
       throw const FormatException('Reprise de changement de serveur invalide.');
     }
@@ -523,32 +665,16 @@ class SecureStore {
     state['migration'] = legacy == null ? null : _encodeMigration(legacy);
   }
 
-  /// Applies [update] to the record and writes it when [update] reports a
-  /// change. With [keepUnreadable], an unreadable record is never replaced
-  /// (another entry never discards a migration); otherwise the migration
-  /// replaces it, as it always did. Every entry this version knows is kept;
-  /// entries an earlier version wrote and this one no longer reads are not
-  /// written again.
+  /// Only a confirmed absence or an empty envelope allows a new record.
+  /// A failed read must preserve all owners, migration and CSR data.
   Future<void> _updateMigrationState(
     Future<bool> Function(Map<String, dynamic> state) update, {
-    required bool keepUnreadable,
+    bool replaceEmptyEnvelope = false,
   }) {
     final result = _migrationStateUpdates.then((_) async {
-      Map<String, dynamic> state;
-      try {
-        final stored = await _read(_migrationState);
-        final value = stored == null ? null : jsonDecode(stored);
-        if (stored != null &&
-            (value is! Map<String, dynamic> || value['version'] != 1)) {
-          throw const FormatException(
-            'Reprise de changement de serveur invalide.',
-          );
-        }
-        state = value == null ? {'version': 1} : value as Map<String, dynamic>;
-      } catch (_) {
-        if (keepUnreadable) rethrow;
-        state = {'version': 1};
-      }
+      final state =
+          await _migrationRecord(replaceEmptyEnvelope: replaceEmptyEnvelope) ??
+          <String, dynamic>{'version': 1};
       if (!await update(state)) return;
       await _write(
         _migrationState,

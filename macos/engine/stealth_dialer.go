@@ -151,15 +151,29 @@ func (t *stealthTarget) bind(path *entryPath, network string, c syscall.RawConn)
 // not judged, as the address can come from DHCP a moment later, nor is an
 // unknown interface.
 func (t *stealthTarget) reachable() bool {
+	return t.reachableVia(interfaceAddresses, t.hasIPv6Route)
+}
+
+func interfaceAddresses(index int) ([]net.Addr, error) {
+	link, err := net.InterfaceByIndex(index)
+	if err != nil {
+		return nil, err
+	}
+	return link.Addrs()
+}
+
+func (t *stealthTarget) reachableVia(addresses func(int) ([]net.Addr, error), route func(*entryPath) bool) bool {
 	path := t.path.Load()
 	if path.index == 0 || !t.remote.Addr().Is6() {
 		return true
 	}
-	if link, err := net.InterfaceByIndex(int(path.index)); err == nil {
-		if addresses, err := link.Addrs(); err == nil && !slices.ContainsFunc(addresses, carriesIPv6) {
-			return false
-		}
+	if local, err := addresses(int(path.index)); err == nil && !slices.ContainsFunc(local, carriesIPv6) {
+		return false
 	}
+	return route(path)
+}
+
+func (t *stealthTarget) hasIPv6Route(path *entryPath) bool {
 	dialer := net.Dialer{Control: func(network, _ string, c syscall.RawConn) error { return t.bind(path, network, c) }}
 	conn, err := dialer.Dial("udp6", t.remote.String())
 	if err != nil {

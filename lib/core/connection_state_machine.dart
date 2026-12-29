@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
+import 'dart:async';
+
 import 'models.dart';
 
 /// Serializes the lifecycle of one native VPN command.
@@ -10,10 +12,17 @@ class VpnConnectionStateMachine {
   VpnStatus _state = VpnStatus.disconnected;
   int _generation = 0;
   int? _activeOperationId;
+  Completer<void>? _ended;
 
   VpnStatus get state => _state;
   bool get isBusy => _activeOperationId != null;
   int? get activeOperationId => _activeOperationId;
+
+  /// Stops waits belonging to this command. Completing it on success and
+  /// failure as well as cancellation releases losing Future.any listeners.
+  Future<void> get operationEnded => _activeOperationId == null
+      ? Future<void>.value()
+      : (_ended ??= Completer<void>()).future;
 
   /// Identifies the native lifecycle observed by a passive status query, even
   /// after a newer command has already finished.
@@ -40,14 +49,18 @@ class VpnConnectionStateMachine {
   }
 
   void finish(int operationId) {
-    if (_activeOperationId == operationId) {
-      _activeOperationId = null;
-    }
+    if (_activeOperationId == operationId) _endOperation();
+  }
+
+  void _endOperation() {
+    _activeOperationId = null;
+    _ended?.complete();
+    _ended = null;
   }
 
   void invalidate({VpnStatus? state}) {
     _generation++;
-    _activeOperationId = null;
+    _endOperation();
     if (state != null) _state = state;
   }
 

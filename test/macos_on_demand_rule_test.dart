@@ -2,9 +2,9 @@
 // macOS: the kill switch's on-demand rule may stay on while no session runs,
 // after a restart of the Mac without network for example. macOS then starts
 // the VPN by itself, with the settings of the last connection: the window
-// offers Disconnect, and whatever ends the VPN turns the rule off, for the
-// protocol family that owns it. Without the kill switch, the attempts of the
-// automatic reconnection are offered the same stop. Synthetic values only.
+// offers Disconnect. Either channel can explicitly turn the rule off. Only
+// account-scoped stops are family-specific. Without the kill switch, automatic
+// reconnection attempts offer the same stop. Synthetic values only.
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -27,11 +27,21 @@ const _notice = ValueKey('connection-restarts-on-demand');
 /// The rule of the one VPN configuration, as the runner knows it.
 class _Rule {
   VpnProtocol? owner;
+  VpnProtocol? nextOwner;
+
+  void release() {
+    owner = nextOwner;
+    nextOwner = null;
+  }
 
   NetworkProtectionStatus status(VpnProtocol family, {required bool runs}) =>
       NetworkProtectionStatus(
         active: runs,
         killSwitch: runs,
+        killSwitchVerified: runs,
+        sessionGeneration: 'session',
+        appliedSplitMode: 'off',
+        hasRouteExceptions: false,
         phase: runs ? 'tunnel' : 'inactive',
         onDemandArmed: !runs && owner == family,
       );
@@ -42,7 +52,14 @@ class _WireGuard extends ProbeWireGuard {
 
   final _Rule rule;
   int stops = 0;
+  int resets = 0;
   bool outage = false;
+
+  @override
+  Future<void> resetIdentity() {
+    resets++;
+    return super.resetIdentity();
+  }
 
   @override
   Future<bool> reconnect() {
@@ -54,11 +71,16 @@ class _WireGuard extends ProbeWireGuard {
   Future<NetworkProtectionStatus> networkProtectionStatus() async =>
       rule.status(VpnProtocol.wireGuard, runs: connected);
 
-  // As in the runner, a family leaves alone the rule of the other one.
+  @override
+  Future<void> disconnectOwnSession() async {
+    if (rule.owner == VpnProtocol.openVpn) return;
+    await disconnect();
+  }
+
   @override
   Future<void> disconnect() async {
     stops++;
-    if (rule.owner == VpnProtocol.wireGuard) rule.owner = null;
+    rule.release();
     await super.disconnect();
   }
 }
@@ -74,9 +96,15 @@ class _OpenVpn extends ProbeOpenVpn {
       rule.status(VpnProtocol.openVpn, runs: connected);
 
   @override
+  Future<void> disconnectOwnSession() async {
+    if (rule.owner == VpnProtocol.wireGuard) return;
+    await disconnect();
+  }
+
+  @override
   Future<void> disconnect() async {
     stops++;
-    if (rule.owner == VpnProtocol.openVpn) rule.owner = null;
+    rule.release();
     await super.disconnect();
   }
 }
@@ -214,9 +242,38 @@ void main() {
 
       testWidgets('ends when this device is removed', (tester) async {
         final h = await _launch();
+        // The window has not learned which family owns the rule yet.
         h.rule.owner = owner;
-        await _run(tester, h.app.revokeDevice(device));
+        expect(
+          await _run(tester, h.app.revokeDevice(device)),
+          DeviceRevocationResult.revoked,
+        );
+        expect(h.wireGuard.stops + h.openVpn.stops, 1);
         expect(h.rule.owner, isNull);
+        expect(h.app.restartsOnDemand, isFalse);
+        h.app.dispose();
+      });
+
+      testWidgets('a replacement rule defers cleanup on removal', (
+        tester,
+      ) async {
+        final h = await _launch(armed: owner);
+        final next = owner == VpnProtocol.wireGuard
+            ? VpnProtocol.openVpn
+            : VpnProtocol.wireGuard;
+        h.rule.nextOwner = next;
+        expect(
+          await _run(tester, h.app.revokeDevice(device)),
+          DeviceRevocationResult.revokedWithLocalCleanupWarning,
+        );
+        expect(h.wireGuard.stops + h.openVpn.stops, 1);
+        expect(h.rule.owner, next);
+        expect(h.app.restartsOnDemand, isTrue);
+        expect(h.wireGuard.resets, 0);
+
+        await _run(tester, h.app.disconnectVpn());
+        expect(h.rule.owner, isNull);
+        expect(h.wireGuard.resets, 1);
         h.app.dispose();
       });
     });

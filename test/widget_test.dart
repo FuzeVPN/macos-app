@@ -465,9 +465,9 @@ void main() {
     await tester.tap(find.text('Automatique'));
     await tester.pump();
     expect(controller.protocolPreference, VpnProtocolPreference.automatic);
-    // Automatic sells what it brings; it does not explain its mechanics.
-    expect(find.textContaining('Recommandé.'), findsOneWidget);
-    expect(find.textContaining('Vous n’avez rien à régler.'), findsOneWidget);
+    expect(find.textContaining('dernier protocole utilisé avec succès'), findsOne);
+    expect(find.textContaining('premier qui fonctionne'), findsOneWidget);
+    expect(find.textContaining('la connexion la plus rapide'), findsNothing);
     expect(find.textContaining('puis AmneziaWG'), findsNothing);
     expect(find.textContaining('24 heures'), findsNothing);
   });

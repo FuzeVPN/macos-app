@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
 """Checks a Developer ID provisioning profile and completes an entitlements
-file for it, as Xcode does when it signs. Used by tools/sign-macos.sh.
+file for it, as Xcode does when it signs. Used by tools/sign-macos.sh and
+tools/check-bundle.sh, which compares the result with a signature.
 
     signing-profile.py --profile <decoded profile> --name <name in messages>
         --team <Team ID> --bundle <bundle identifier>
         --certificate <SHA-1 of the signing certificate>
-        --entitlements <source .entitlements> --output <file>
+        --entitlements <source .entitlements>
+        (--output <file> | --verify <signed plist> <application bundle identifier>)
 
 The profile is the property list that `security cms -D -i <profile>` prints.
 It must belong to the team and to the bundle, hold the signing certificate,
@@ -44,10 +46,11 @@ def granted(requested, allowed):
     """Whether the profile value `allowed` covers the `requested` one. The
     keychain groups of a profile end with a wildcard: <Team ID>.*"""
     if isinstance(requested, list):
-        return isinstance(allowed, list) and all(
-            any(item == entry or (entry.endswith("*") and item.startswith(entry[:-1])) for entry in allowed)
-            for item in requested)
-    return requested == allowed
+        if not isinstance(allowed, list) or not all(isinstance(item, str) for item in requested + allowed):
+            return False
+        return all(any(item == entry or (entry.endswith("*") and item.startswith(entry[:-1])) for entry in allowed)
+                   for item in requested)
+    return type(requested) is type(allowed) and requested == allowed
 
 
 def expand(value, prefixes):
@@ -68,17 +71,21 @@ def signing_entitlements(profile, source, team, bundle, certificate, now):
     grants = profile.get("Entitlements")
     if not isinstance(grants, dict):
         raise ProfileError("it carries no entitlements")
-    if team not in profile.get("TeamIdentifier", []):
+    teams = profile.get("TeamIdentifier")
+    if not isinstance(teams, list) or team not in teams or grants.get(TEAM_IDENTIFIER, team) != team:
         raise ProfileError("it does not belong to team %s" % team)
     identifier = grants.get(APPLICATION_IDENTIFIER, "")
-    if not re.fullmatch(r"[A-Z0-9]{10}\." + re.escape(bundle), identifier):
+    if not isinstance(identifier, str) or not re.fullmatch(r"[A-Z0-9]{10}\." + re.escape(bundle), identifier):
         raise ProfileError("it is for %s, not for %s" % (identifier or "no application", bundle))
     if "ProvisionedDevices" in profile:
         raise ProfileError("it is a development profile, not a Developer ID profile")
     expiration = profile.get("ExpirationDate")
     if not isinstance(expiration, datetime.datetime) or expiration <= now:
         raise ProfileError("it expired on %s" % expiration)
-    certificates = {hashlib.sha1(data).hexdigest().upper() for data in profile.get("DeveloperCertificates", [])}
+    encoded = profile.get("DeveloperCertificates")
+    if not isinstance(encoded, list) or not all(isinstance(data, bytes) for data in encoded):
+        raise ProfileError("it has no valid certificate list")
+    certificates = {hashlib.sha1(data).hexdigest().upper() for data in encoded}
     if certificate.upper() not in certificates:
         raise ProfileError("it does not hold the signing certificate %s: make the profile again with it" % certificate)
 
@@ -94,10 +101,42 @@ def signing_entitlements(profile, source, team, bundle, certificate, now):
     return entitlements
 
 
+def verify_entitlements(path, app, expected, bundle):
+    """Compare typed plist values, including the profile's App ID prefix
+    (which can differ from the team used for the application group)."""
+    try:
+        with open(path, "rb") as stream:
+            actual = plistlib.load(stream)
+    except Exception:
+        actual = None
+    if not isinstance(actual, dict):
+        sys.exit("error: unreadable signed entitlements of %s" % bundle)
+    for key, value in expected.items():
+        if type(actual.get(key)) is not type(value) or actual[key] != value:
+            sys.exit("error: %s has an incorrect signed entitlement: %s" % (bundle, key))
+    for key in ("get-task-allow", "com.apple.security.get-task-allow"):
+        if key in actual:
+            sys.exit("error: a release bundle must not carry get-task-allow")
+    for key in actual.keys() - expected.keys():
+        if restricted(key):
+            sys.exit("error: %s has an unexpected signed entitlement: %s" % (bundle, key))
+    # Keep these invariants independent of edits to the source plists.
+    install = "com.apple.developer.system-extension.install"
+    if (bundle == app and actual.get(install) is not True) or (bundle != app and install in actual):
+        sys.exit("error: only the application must have the system extension install entitlement")
+    if actual.get("com.apple.developer.networking.networkextension") != ["packet-tunnel-provider-systemextension"]:
+        sys.exit("error: %s lacks the packet-tunnel-provider-systemextension entitlement" % bundle)
+    if actual.get("com.apple.security.application-groups") != [expected[TEAM_IDENTIFIER] + "." + app]:
+        sys.exit("error: %s does not hold the expected application group" % bundle)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Checks a provisioning profile and completes entitlements.")
-    for option in ("profile", "name", "team", "bundle", "certificate", "entitlements", "output"):
+    for option in ("profile", "name", "team", "bundle", "certificate", "entitlements"):
         parser.add_argument("--" + option, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--output")
+    action.add_argument("--verify", nargs=2, metavar=("SIGNED_PLIST", "APP_BUNDLE_ID"))
     options = parser.parse_args()
     try:
         try:
@@ -114,8 +153,11 @@ def main():
         entitlements = signing_entitlements(profile, source, options.team, options.bundle, options.certificate, now)
     except ProfileError as error:
         sys.exit("error: the provisioning profile %s cannot be used: %s" % (options.name, error))
-    with open(options.output, "wb") as stream:
-        plistlib.dump(entitlements, stream)
+    if options.verify:
+        verify_entitlements(*options.verify, entitlements, options.bundle)
+    else:
+        with open(options.output, "wb") as stream:
+            plistlib.dump(entitlements, stream)
 
 
 if __name__ == "__main__":

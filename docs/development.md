@@ -49,6 +49,13 @@ Options: `--offline` (reuse `.toolchain/` only), `--flutter-only`,
 `--skip-flutter`, `--no-pub-get`, `--skip-xcode-check`. Every helper script
 sources `tools/lib/common.sh` and reads the pins with `fuze_pin`.
 
+An offline bootstrap or build checks the Flutter launcher snapshot and
+stamp, the tool's lockfile and cached packages, engine metadata, and the
+universal and macOS artifact stamps before running Flutter. An offline
+bootstrap first restores missing pinned trees from local downloads. Local
+archives must match their pins even if Flutter already has the extracted
+files. Run the bootstrap online once to populate incomplete caches.
+
 ### Darwin Flutter artifacts
 
 The Flutter archives that do not depend on the host (patched SDK, engine
@@ -57,6 +64,12 @@ Windows client. The darwin archives (Dart SDK, `darwin-x64*` engine
 artifacts, font subsetting) and the tree digests of their `bin/cache`
 destinations are pinned per host in `tools/dependency-pins.json`:
 `darwin-arm64` for Apple silicon, `darwin-x64` for Intel.
+
+Before reusing a cache or measuring new hashes, the bootstrap checks the
+archive URLs and their order for each destination against the list in
+`host_artifacts` in `tools/bootstrap-macos.sh`. When upgrading Flutter,
+compare that list with the SDK's `packages/flutter_tools/lib/src/flutter_cache.dart`
+and update it along with the pins if the SDK changes its downloads.
 
 The bootstrap rebuilds a destination the way the Flutter tool's
 `ArtifactUpdater` does. It extracts the archives in the order of
@@ -104,6 +117,10 @@ lists the entries found on one side only, keeps the Flutter tool's tree and
 leaves the digest unrecorded. Correct the archive entries of that destination
 in `flutter_artifacts` before pinning it.
 
+The merge accepts a single measurement of the complete manifest for that
+host. If a comparison fails or you change an archive entry, repeat the
+measurement before merging. Each attempt replaces the previous record.
+
 Before committing the archive hashes, compare them with a second download
 made on another network. The CI and the release workflow run the bootstrap
 without that option, so they refuse unpinned archives.
@@ -119,12 +136,24 @@ tools/build-macos.sh --unsigned
 native engines, runs `flutter build macos --release`, verifies the bundle
 (`tools/check-bundle.sh`: identifiers, embedded system extension, universal
 architectures, macOS 13.0 deployment target) and writes
-`dist/macos/<version>/` with the application, a DMG and `SHA256SUMS`. An
+`dist/macos/<version>/` with the application, a `Licenses` snapshot,
+`release-material.json`, a DMG and `SHA256SUMS`. An
 existing output directory is never overwritten: the script stops before it
 builds anything, so move or delete the directory first. Other options:
 `--build-name`, `--build-number`, `--no-dmg`, `--offline`, and `--` followed
 by arguments for `flutter build macos` (for example
-`--dart-define=FUZEVPN_BROWSER_CLIENT_ID=<id>`).
+`--dart-define=FUZEVPN_BROWSER_CLIENT_ID=<id>`). Pass the version and build
+number before `--`. An offline build rejects `--pub` and `--version-check`
+after `--` so Flutter cannot re-enable network checks. The build requires a
+new Release application. Use the
+Flutter command below directly for `--config-only`. For later signing, use
+`--unsigned --no-dmg`, leave `FUZE_VCPKG_TOOL` unset and keep the output
+directory together. Setting `FUZE_VCPKG_TOOL=prebuilt` produces a development
+build that cannot be signed later with `tools/sign-macos.sh`.
+The project disables Flutter's arm64-only setting in `pubspec.yaml` even
+when the developer's global settings enable it. Run
+`bash tools/tests/flutter-features-test.sh` after bootstrap to check this
+with the pinned Flutter SDK.
 
 The native engines can be built alone:
 
@@ -142,6 +171,24 @@ with Xcode's architectures, so an Xcode build works too:
 flutter build macos --config-only --debug
 open macos/Runner.xcworkspace
 ```
+
+The packet tunnel and its tests link the libraries staged for the Xcode
+configuration. A distribution build uses a separate temporary directory for
+its libraries, headers and notices. This keeps them together if another
+terminal builds a single architecture or cleans the shared outputs. Cache
+reuse verifies the SHA-256 digests of the exported files and checks each
+archive's architectures.
+
+`tools/build-native.sh --clean` removes only the checkout's
+`build/macos-native` directory when its ownership marker identifies both this
+checkout and this output directory. Each checkout needs a separate
+`FUZE_NATIVE_DIR`. Move old outputs with a missing or obsolete marker aside
+before rebuilding.
+
+`tools/build-engine.sh` checks that `go.sum` contains both the module archive
+and `go.mod` hashes of every direct and indirect requirement. Offline builds
+disable both the Go proxy and the remote checksum database while retaining
+the lockfile and module-cache checks.
 
 Setting `FUZE_OPENVPN = NO` in `macos/Configs/Signing.local.xcconfig` builds
 the extension without OpenVPN 3 Core and its dependencies. `tools/build-macos.sh`
@@ -217,16 +264,20 @@ flutter test --no-pub
 ```
 
 The Flutter tests run the shared suite in Windows mode by default
-(`test/flutter_test_config.dart`); the macOS-mode tests set
+(`test/flutter_test_config.dart`). The macOS-mode tests set
 `PlatformFeatures.debugOverride` themselves, so the whole suite runs on Windows
 as well as on macOS. On another host, the tests of internationalized names in
 `test/split_tunnel_test.dart` fail: `lib/core/system_idna.dart` needs the ICU
-library of one of these two systems. To keep the tests away from your own
-profile, run them with a temporary profile:
+library of one of these two systems. Each suite uses its own temporary
+diagnostic log, including when tests switch platform modes. The macOS CI
+also checks that the tests leave a file under a temporary home untouched.
+Use a temporary profile on your Mac to isolate the rest of the test storage.
 
 ```sh
-profile="$(mktemp -d)"; mkdir -p "$profile/temp"
-LOCALAPPDATA="$profile" TMPDIR="$profile/temp/" flutter test --no-pub
+profile="$(mktemp -d)"
+mkdir -p "$profile/temp"
+PUB_CACHE="${PUB_CACHE:-$HOME/.pub-cache}" HOME="$profile" \
+  LOCALAPPDATA="$profile" TMPDIR="$profile/temp/" flutter test --no-pub
 ```
 
 `test/dependency_lock_test.dart` checks the pins, the Go module requirements,
@@ -235,20 +286,32 @@ native dependencies and of the modified copies of upstream code) and, once
 built, the native dependency versions (`FUZEVPN_REQUIRE_NATIVE_DEPENDENCIES`
 names the triplet that must exist).
 
-Go engine:
+Run the Go checks from the project root using the pinned toolchain.
 
 ```sh
-cd macos/engine
-GOFLAGS=-mod=readonly go vet ./...
-GOFLAGS=-mod=readonly go test -race -count=1 ./...
-for arch in arm64 amd64; do GOOS=darwin GOARCH=$arch CGO_ENABLED=0 go vet ./...; done
-cd ../..
-tools/build-engine.sh --test-only    # patched Xray-core and the Stealth version stamp
+(
+  set -e
+  export GOMODCACHE="$PWD/.toolchain/go-modules" GOFLAGS=-mod=readonly
+  cd macos/engine
+  go mod download
+  go mod verify
+  go vet ./...
+  go test -race -count=1 ./...
+  for arch in arm64 amd64; do GOOS=darwin GOARCH=$arch CGO_ENABLED=0 go vet ./...; done
+  cd ../..
+  tools/build-engine.sh --offline --test-only
+)
 ```
 
-The plain `go test` uses the unpatched Xray-core module; the engine that is
-linked, and its Xray contract tests, need the patched copy that
-`tools/build-engine.sh` stages and verifies.
+Both passes run with the race detector. The plain `go test` uses the
+unpatched Xray-core module. The second pass stages the patched module from
+the same cache, checks the named Stealth tests in
+`build/engine-tests-<arch>.jsonl` and confirms that the relay test fails
+without the version stamp. When building the library, the script also
+executes the host slice, if present, to check its reported Xray version.
+In CI the application job runs this check on Apple silicon. When the Intel
+job runs, it uses `ARCHS=x86_64 tools/build-engine.sh --offline --test` for
+the second pass to build and execute the Intel slice on that host.
 
 Build, signing and notarization scripts, with stand-ins for Apple's tools, so
 without a certificate, on macOS or Linux:
@@ -320,8 +383,14 @@ tag and each manual run; changes to the documentation alone are skipped
 | --- | --- | --- |
 | Build scripts, pins and Xcode project | `ubuntu-latest` | `bash -n` of every script, the pins JSON and `tools/engine-notices/review.json`, a syntax check of the Python tools as Python 3.9, `tools/tests/release-scripts-test.sh`, the vendored OpenVPN 3 Core against its upstream commit and patches (`verify.ps1`), `generate_project.py --check` |
 | Flutter, analysis and translations | `macos-15` | pinned Flutter, the `tray_manager` fork against its upstream archive, `flutter analyze`, catalog check, reviewed-translation import check (PowerShell 7), Flutter tests |
-| Go engine | `macos-15` (arm64), `macos-15-intel` (amd64) | pinned Go, `go mod verify`, `go vet`, `go test -race`, `go vet` without cgo for both darwin architectures, `tools/build-engine.sh --test-only` (patched Xray-core) |
+| Go engine | `macos-15` (arm64), `macos-15-intel` (amd64) | pinned Go, `go mod verify`, `go vet`, `go test -race`, `go vet` without cgo for both darwin architectures, patched Xray-core with `-race` offline and native library version check on Intel |
 | Unsigned universal application and Swift tests | `macos-15` | pinned Xcode, native engines, native dependency lock test for both architectures, `tools/test-openvpn-core.sh`, `tools/build-macos.sh --unsigned`, RunnerTests and TunnelTests, unsigned DMG artifact (not for pull requests from forks) |
+
+The lightweight Linux workflow `.github/workflows/network-docs.yml` also
+runs for changes confined to the network protection guide. Run
+`python3 -I -B tools/tests/network-guide-test.py` to compare its marked
+stage names with the native channel fixture. The Flutter contract test
+compares that fixture with the Swift code.
 
 Standard GitHub-hosted runners are free for a public repository.
 [CI costs](ci-costs.md) explains how to run the checks by hand and what would
@@ -330,10 +399,23 @@ change if the repository became private again.
 `.github/workflows/codeql.yml` analyses the workflows, the first-party C code
 and the Go engine, and once a week the Swift code too.
 `.github/workflows/vulnerabilities.yml` runs `govulncheck` on the engine every
-week and when a Go pin changes: it fails when the engine reaches a function of
-the Go standard library or of a module with a published vulnerability. Update
-the pin it names; it does not belong to Source checks, so an advisory does not
-block another change.
+week and on changes to Go pins, the Xray patch or its selection. A finding
+means the engine reaches a function covered by an advisory. This workflow
+runs separately from Source checks.
+
+Both workflows keep a pass on the upstream module so its version is visible
+to the checker. A second pass runs in `macos/engine` with the patched build
+tag and a temporary module file pointing at the verified Xray copy. The
+checkout's module files stay unchanged. With the module cache prepared,
+check source selection without building the engine:
+
+```sh
+bash tools/build-engine.sh --offline --with-patched-sources \
+  /usr/bin/python3 -I -B "$PWD/tools/tests/engine-sources-test.py"
+```
+
+The test uses `go list` to verify the selected files and replacement. It also
+checks that removing either the tag or the replacement breaks the check.
 
 Every action is pinned to a full commit SHA with its version in a comment, and
 Dependabot proposes action updates after a seven-day cooldown; Dart packages

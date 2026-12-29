@@ -306,8 +306,8 @@ enum IdentityStore {
             if previous == account {
                 // Never newer than the record in use, and it must not come
                 // back once the account has erased that one.
-                _ = items.delete(kept)
-                return nil
+                let status = items.delete(kept)
+                return status == errSecSuccess ? nil : keychainFailure(status)
             }
             let status = items.write(keptItem(item, of: previous), data)
             guard status == errSecSuccess else { return keychainFailure(status) }
@@ -335,9 +335,36 @@ enum IdentityStore {
             let status = items.delete(item)
             guard status == errSecSuccess else { return keychainFailure(status) }
         }
-        // A copy left here goes at the next change of account.
-        _ = items.delete(kept)
-        return nil
+        // A failed cleanup leaves the active record in place. The next
+        // switch to this account retries it in the branch above.
+        let status = items.delete(kept)
+        return status == errSecSuccess ? nil : keychainFailure(status)
+    }
+
+    /// Forget the account-specific copy first. A failed deletion must keep
+    /// the item that identifies the account, so the cleanup can be retried
+    /// after a restart. Never touch the copies of any other account.
+    private static func eraseIdentity(
+        _ item: String, items: IdentityItems, account: String? = nil
+    ) -> OSStatus {
+        var owner = account
+        switch items.read(item) {
+        case .failure(let status):
+            return status
+        case .missing:
+            break
+        case .found(var data):
+            defer { IdentityKeychain.wipe(&data) }
+            if let stored = recordAccount(data, in: item) {
+                if let account = account, stored != account { return errSecSuccess }
+                owner = stored
+            }
+        }
+        if let owner = owner {
+            let status = items.delete(keptItem(item, of: owner))
+            guard status == errSecSuccess else { return status }
+        }
+        return items.delete(item)
     }
 
     // MARK: WireGuard
@@ -408,8 +435,8 @@ enum IdentityStore {
         return .success(identity)
     }
 
-    static func deleteWireGuard() -> TunnelError? {
-        let status = IdentityKeychain.delete(wireGuardItem)
+    static func deleteWireGuard(items: IdentityItems = IdentityItems()) -> TunnelError? {
+        let status = eraseIdentity(wireGuardItem, items: items)
         return status == errSecSuccess ? nil : keychainFailure(status)
     }
 
@@ -474,9 +501,9 @@ enum IdentityStore {
 
     /// ResetAmneziaWgIdentity: with an account, another account's identity is
     /// left unchanged (success). Deletes the profile and the identity.
-    static func resetAmneziaWg(account: String?) -> Bool {
+    static func resetAmneziaWg(account: String?, items: IdentityItems = IdentityItems()) -> Bool {
         if let account = account {
-            switch readAmneziaWgRecord() {
+            switch readAmneziaWgRecord(items: items) {
             case .unreadable:
                 return false
             case .found(let stored, _):
@@ -485,8 +512,8 @@ enum IdentityStore {
                 break
             }
         }
-        let profile = IdentityKeychain.delete(amneziaWgProfileItem)
-        let identity = IdentityKeychain.delete(amneziaWgIdentityItem)
+        let profile = items.delete(amneziaWgProfileItem)
+        let identity = eraseIdentity(amneziaWgIdentityItem, items: items, account: account)
         return profile == errSecSuccess && identity == errSecSuccess
     }
 
@@ -539,8 +566,10 @@ enum IdentityStore {
 
     /// ReadIdentity: nil when the slot is empty; a Keychain error or a
     /// damaged record is a failure (never silently regenerated).
-    static func readOpenVpn(pending: Bool) -> Result<OpenVpnIdentity?, TunnelError> {
-        switch IdentityKeychain.read(pending ? openVpnPendingItem : openVpnActiveItem) {
+    static func readOpenVpn(
+        pending: Bool, items: IdentityItems = IdentityItems()
+    ) -> Result<OpenVpnIdentity?, TunnelError> {
+        switch items.read(pending ? openVpnPendingItem : openVpnActiveItem) {
         case .missing:
             return .success(nil)
         case .failure(let status):
@@ -554,18 +583,43 @@ enum IdentityStore {
         }
     }
 
-    static func saveOpenVpn(_ identity: OpenVpnIdentity, pending: Bool) -> Bool {
+    static func saveOpenVpn(
+        _ identity: OpenVpnIdentity, pending: Bool, items: IdentityItems = IdentityItems()
+    ) -> Bool {
         var data = identity.encoded()
         defer { IdentityKeychain.wipe(&data) }
-        return IdentityKeychain.write(pending ? openVpnPendingItem : openVpnActiveItem, data) == errSecSuccess
+        return items.write(pending ? openVpnPendingItem : openVpnActiveItem, data) == errSecSuccess
     }
 
-    static func deleteOpenVpn(pending: Bool) -> Bool {
-        IdentityKeychain.delete(pending ? openVpnPendingItem : openVpnActiveItem) == errSecSuccess
+    static func deleteOpenVpn(pending: Bool, items: IdentityItems = IdentityItems()) -> Bool {
+        eraseIdentity(pending ? openVpnPendingItem : openVpnActiveItem, items: items) == errSecSuccess
     }
 
-    /// PendingToActive: save the active record, then delete the pending one.
-    static func promoteOpenVpn(_ identity: OpenVpnIdentity) -> Bool {
-        saveOpenVpn(identity, pending: false) && deleteOpenVpn(pending: true)
+    /// A promotion interrupted after the active write has already consumed
+    /// the pending CSR. Finish its cleanup before offering a CSR for renewal.
+    static func openVpnForCsr(
+        renew: Bool, items: IdentityItems = IdentityItems()
+    ) -> Result<OpenVpnIdentity?, TunnelError> {
+        let selected = readOpenVpn(pending: renew, items: items)
+        guard renew, case .success(let pending?) = selected else { return selected }
+        switch readOpenVpn(pending: false, items: items) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let active) where active == pending:
+            let status = eraseIdentity(openVpnPendingItem, items: items)
+            return status == errSecSuccess ? .success(nil) : .failure(keychainFailure(status))
+        default:
+            return selected
+        }
+    }
+
+    /// A retry after the active write need only remove the matching pending
+    /// record. A late retry must never erase the next renewal's key.
+    static func promoteOpenVpn(_ identity: OpenVpnIdentity, items: IdentityItems = IdentityItems()) -> Bool {
+        guard case .success(let pending) = readOpenVpn(pending: true, items: items),
+              case .success(let active) = readOpenVpn(pending: false, items: items) else { return false }
+        guard pending == identity else { return active == identity }
+        guard active == identity || saveOpenVpn(identity, pending: false, items: items) else { return false }
+        return deleteOpenVpn(pending: true, items: items)
     }
 }

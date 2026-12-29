@@ -352,6 +352,10 @@ class _Engine extends ProbeWireGuard {
     return NetworkProtectionStatus(
       active: tunnel || protectionActive,
       killSwitch: appliedKillSwitch,
+      killSwitchVerified: (tunnel || protectionActive) && appliedKillSwitch,
+      sessionGeneration: 'session',
+      appliedSplitMode: 'off',
+      hasRouteExceptions: false,
       phase: tunnel
           ? 'tunnel'
           : protectionActive

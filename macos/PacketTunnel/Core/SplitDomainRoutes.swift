@@ -68,6 +68,8 @@ final class SplitDomainRoutes {
         var exchange: (_ resolver: String, _ query: [UInt8], _ deadline: UInt64) -> [UInt8]?
         /// A cancelled connection: checked before each question and exchange.
         var cancelled: () -> Bool = { false }
+        /// Same monotonic time base for the round and its DNS exchanges.
+        var nowMs: () -> UInt64 = MonotonicClock.nowMs
     }
 
     /// What the learned addresses depend on.
@@ -195,24 +197,29 @@ final class SplitDomainRoutes {
         var full = false
     }
 
-    /// `learned` with the steerable ones of `texts`, in the place of
-    /// `dropped`: without a new address, nothing leaves either.
+    /// The gate offers replacement candidates in order, oldest first. Only
+    /// the new steerable addresses need room. Calling splitRoute for exactly
+    /// those added lets the gate retire the same prefix of the candidates.
     static func change(_ learned: [IpPrefix], adding texts: [String], dropping dropped: [String],
                        context: Context) -> Change {
-        let leaving = Set(dropped.compactMap { IpPrefix.parseHost($0) })
-        var next = Change(learned: learned.filter { !leaving.contains($0) })
+        let current = Set(learned)
+        var seen = current
+        var added: [IpPrefix] = []
         for text in texts {
             guard let host = IpPrefix.parseHost(text), steerable(host, context: context),
-                  !next.learned.contains(host) else { continue }
-            guard next.learned.count < maximumTotal else {
-                next.full = true
-                break
-            }
-            next.learned.append(host)
-            next.added.append(host)
+                  seen.insert(host).inserted else { continue }
+            added.append(host)
         }
-        if next.added.isEmpty { next.learned = learned }
-        return next
+        let excess = learned.count + added.count - maximumTotal
+        var leaving = Set<IpPrefix>()
+        for text in dropped {
+            guard leaving.count < excess else { break }
+            guard let host = IpPrefix.parseHost(text), current.contains(host),
+                  leaving.insert(host).inserted else { break }
+        }
+        let kept = learned.filter { !leaving.contains($0) }
+        let accepted = Array(added.prefix(max(0, maximumTotal - kept.count)))
+        return Change(learned: kept + accepted, added: accepted, full: accepted.count < added.count)
     }
 
     // MARK: Listed names
@@ -257,23 +264,26 @@ final class SplitDomainRoutes {
             return !(context.ipv4Only && host.ipv6)
         }
         let round = Round(questions, servers: servers.count)
-        let work: () -> Void = {
-            while MonotonicClock.nowMs() < deadline, !context.cancelled(), let turn = round.next() {
+        let work: @Sendable () -> Void = {
+            while context.nowMs() < deadline, !context.cancelled(), let turn = round.next() {
                 var addresses: [BootstrapDNS.Address] = []
+                var attempted = false
                 let answered = BootstrapDNS.lookUpFamily(
                     host: turn.question.name, ipv6: turn.question.ipv6, publicOnly: false, deadline: deadline,
                     maximumAddresses: SplitDomainRoutes.maximumPerAnswer,
                     attemptMs: turn.question.attempts == 1 ? SplitDomainRoutes.firstAttemptMs
                         : SplitDomainRoutes.nextAttemptMs,
+                    nowMs: context.nowMs,
                     exchange: { message, tcp, attemptDeadline -> [UInt8]? in
                         // UDP only: a truncated answer is not retried over TCP.
-                        if tcp || context.cancelled() { return nil }
+                        if tcp || context.cancelled() || context.nowMs() >= attemptDeadline { return nil }
+                        attempted = true
                         return context.exchange(servers[turn.server], message, attemptDeadline)
                     }, addresses: &addresses)
                 if answered {
-                    round.answered(addresses.map { $0.text })
+                    round.answered(turn, addresses: addresses.map { $0.text })
                 } else {
-                    round.silent(turn)
+                    round.silent(turn, attempted: attempted)
                 }
             }
         }
@@ -286,9 +296,7 @@ final class SplitDomainRoutes {
         group.wait()
         if context.cancelled() { return .failed }
         let result = route(round.addresses, dropping: [], context: context, handle: handle, apply: apply)
-        // Without their routes, the addresses are asked again as well.
-        let remaining = (result == .failed ? questions : round.remaining)
-            .map { Question(name: $0.name, ipv6: $0.ipv6) }
+        let remaining = round.remaining(retryAnswered: result == .failed)
         if !remaining.isEmpty {
             TunnelLog.provider.error("provider split_names_unanswered \(remaining.count, privacy: .public)")
         }
@@ -312,10 +320,10 @@ final class SplitDomainRoutes {
         private let servers: Int
         private var waiting: [Question]
         private var unanswered: [Question] = []
+        private var completed: [Question] = []
         private var found: [String] = []
         /// The resolver of the questions not asked yet.
         private var server = 0
-        private var answers = 0
 
         init(_ questions: [Question], servers: Int) {
             waiting = questions
@@ -327,23 +335,30 @@ final class SplitDomainRoutes {
             defer { lock.unlock() }
             guard servers > 0, !waiting.isEmpty else { return nil }
             var question = waiting.removeFirst()
+            let selected = (question.server ?? server) % servers
+            question.server = selected
             question.attempts += 1
-            return Turn(question: question, server: question.server ?? server, answers: answers)
+            return Turn(question: question, server: selected, answers: completed.count)
         }
 
-        func answered(_ addresses: [String]) {
+        func answered(_ turn: Turn, addresses: [String]) {
             lock.lock()
             defer { lock.unlock() }
-            answers += 1
+            completed.append(turn.question)
             found += addresses
         }
 
-        func silent(_ turn: Turn) {
+        func silent(_ turn: Turn, attempted: Bool) {
             lock.lock()
             defer { lock.unlock() }
+            // The deadline can fall between taking a turn and sending it.
+            guard attempted else {
+                unanswered.append(turn.question)
+                return
+            }
             let next = (turn.server + 1) % servers
             // Nothing was answered meanwhile: not only this reply was lost.
-            if turn.server == server && turn.answers == answers { server = next }
+            if turn.server == server && turn.answers == completed.count { server = next }
             var question = turn.question
             question.server = next
             if question.attempts < SplitDomainRoutes.maximumAttempts {
@@ -359,11 +374,15 @@ final class SplitDomainRoutes {
             return found
         }
 
-        /// Without a usable answer.
-        var remaining: [Question] {
+        /// A new round has a fresh attempt budget. Each question keeps the
+        /// next server to try, or the one that answered if its route failed.
+        func remaining(retryAnswered: Bool) -> [Question] {
             lock.lock()
             defer { lock.unlock() }
-            return unanswered + waiting
+            var pending = waiting + unanswered
+            if retryAnswered { pending += completed }
+            for index in pending.indices { pending[index].attempts = 0 }
+            return pending
         }
     }
 
@@ -382,7 +401,7 @@ final class SplitDomainRoutes {
             var asking = context
             asking.cancelled = { [weak self] in context.cancelled() || self?.gate != handle }
             self.ask(questions, context: asking, handle: handle,
-                     deadline: MonotonicClock.nowMs() + DirectResolver.lookupBudgetMs, apply: apply)
+                     deadline: context.nowMs() + DirectResolver.lookupBudgetMs, apply: apply)
             self.askLater(context, handle: handle, after: delays.count > 1 ? delays.dropFirst() : delays, apply: apply)
         }
     }
@@ -439,18 +458,22 @@ final class SplitDomainRoutes {
         learned = change.learned
         lock.unlock()
         if change.added.isEmpty { return change.full ? .failed : .unchanged }
-        func announce() {
-            for host in change.added { FuzeEngine.splitRoute(handle, address: host.addressText) }
+        func announce() -> Bool {
+            change.added.allSatisfy { FuzeEngine.splitRoute(handle, address: $0.addressText) }
         }
         // Before the settings in include mode: the gate leaves the packets of
         // a real address alone when the provider routes it. After them in
         // exclude mode: the gate no longer asks for these addresses.
         let include = context.policy.mode == .include
-        if include { announce() }
-        if apply() {
-            if !include { announce() }
-            return .routed
+        let applied = (!include || announce()) && apply()
+        if include {
+            // Return every reservation after a failure, even a partial
+            // announcement. A retry may discover different addresses.
+            FuzeEngine.splitDone(handle, result: applied ? .routed : .failed)
+        } else if applied {
+            _ = announce()
         }
+        if applied { return .routed }
         // Not in force: the next answer or question brings them again.
         lock.lock()
         if gateHandle == handle { learned = previous }

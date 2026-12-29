@@ -39,9 +39,9 @@ holds `com.apple.developer.system-extension.install` and both hold the
 
 ## Flutter channels
 
-The native side keeps every method name, argument key, result shape and error
-code of the Windows channels; only the VPN channel names lose their `windows_`
-prefix (`PlatformFeatures.nativeChannel`).
+The shared Dart client uses `PlatformFeatures.nativeChannel` to select the
+channel names. The macOS channels extend the common desktop contract with
+session ownership, applied routing status and diagnostic session boundaries.
 
 | Channel | Native side |
 | --- | --- |
@@ -55,6 +55,22 @@ prefix (`PlatformFeatures.nativeChannel`).
 
 The Windows TLS trust channel does not exist on macOS: `dart:io` evaluates the
 API certificate with the macOS Security framework.
+
+## Account changes and pending sign-outs
+
+The application serializes account replacements and token rotation. A retry
+after a 401 checks that the same account generation is still current, including
+after waiting for the local store. A later sign-in invalidates earlier lookups.
+
+The Keychain item `pending_session_revocations` holds up to eight pending
+requests. On macOS, if this item is unavailable, the application tries
+`pending_session_revocations_recovery` under the same Keychain service.
+It merges the items before replay and clears the recovery item only after a
+successful write to the main item. A completed conversion records the previous
+request ID so that replay can skip a superseded request after a restart.
+If both items are unavailable and the server cannot be reached, an unrecorded
+request survives only while the application is running. Local sign-out still
+requires removal of the local session.
 
 ## One provider session
 
@@ -73,14 +89,35 @@ compile:
 
 `args` carries the Dart arguments unchanged. `secret` carries the private keys
 that the application adds from the Keychain; Dart never sees them (see
-[identities and secrets](#identities-and-secrets)). `epoch` is the one saved
-in the VPN configuration, absent until the first. A release, or an identity
-removed while no session runs, renews it: the extension then refuses a start
-made before that release, which macOS may repeat by itself, and deletes the
-restore record of an earlier epoch. Methods are
+[identities and secrets](#identities-and-secrets)). Each new VPN configuration
+gets a unique `epoch`. Older configurations may have no epoch. A release,
+a change of macOS owner or an identity removal while no session runs renews
+the epoch. Before a replay the extension checks the record's epoch and macOS
+uid and discards stale records. The release marker also prevents macOS from repeating
+a start from before the release. The message names are
 `wireguard.<dart method>`, `openvpn.<dart method>` and `session.status`,
 `session.snapshot`, `session.trace`, `session.restarting`,
-`session.renewStealth`.
+`session.renewStealth`, `session.wireGuardResult` and `session.commitRestore`.
+
+Before preparing, connecting or reconnecting through a running provider,
+suspending an engine for migration, renewing Stealth access, invalidating a
+key or deleting an OpenVPN profile, the application reads `mutationGeneration`
+from `session.status`. It sends that value and its own macOS uid in the request's
+`mutation` object (`generation` and `user`). The provider checks the uid
+against the live owner and the saved configuration, the generation against
+the current connection, and the request's epoch against the saved epoch. It
+checks once before interrupting recovery and again when the request reaches
+the front of the work queue. A successful prepare or connection changes the
+generation even within one provider session. The successful reply carries
+this new `mutationGeneration` alongside the result. A late confirmation
+through `session.wireGuardResult` carries the same generation. The application
+forwards only the result to Dart. The restore record keeps the
+user binding and epoch, without the temporary generation. An automatic
+restart announcement must match the running session. An automatic start
+has no generation yet, so the provider checks the uid in `fuzevpn.user`
+and the epoch against the saved configuration. A manual takeover replaces
+the system session before sending commands to the new provider. An
+explicit Disconnect remains available across macOS users.
 
 The session is long-lived and has three phases:
 
@@ -177,14 +214,21 @@ another network on the same interface: the loss of one, or a first IPv4
 address, is a change too, reported at most every 500 ms; temporary IPv6
 addresses, which macOS replaces by itself, and additional ones are not.
 
-After a reported change or a wake, the WireGuard device opens its sockets
-again, trying until that succeeds, and sends a keepalive. The clock its session
-ages by stops while the Mac sleeps, so the engine looks at the wall clock: a
-session of three minutes, which the server dropped, is abandoned for a new
-handshake at once, and one of two minutes, or any after a wake, is renewed
-while it still serves. A send that the system refuses while a physical network
-is there (no route to the server's address) counts as traffic without an answer
-for the peer health.
+After a reported change or a wake, the WireGuard device retries opening its
+sockets until it succeeds. While they are unavailable the engine reports no
+handshake. Taking the utun down invalidates the session. A new handshake is
+required after the interface comes up, and the engine stops if it stays down
+for 15 seconds.
+
+The device's clock stops while the Mac sleeps, so the engine also checks the
+session age against the wall clock. At three minutes it discards the session
+and starts a new handshake immediately. It reports no handshake until the peer
+answers again and restarts the AmneziaWG check if the startup window is still
+open. With a younger session it sends a keepalive and requests renewal after
+two minutes or on any wake. The device can suppress a request within five
+seconds of the preceding initiation. A send that the system refuses while a
+physical network is available counts as unanswered traffic when the engine
+assesses peer health.
 
 After the same events, the Stealth relay pins its next entry connections to the
 new interface (none when no physical interface is known) and closes the open
@@ -227,6 +271,14 @@ change that a Keychain error or the end of the application interrupts is
 finished, or undone, when either account signs in. A new key never replaces
 the only copy of another account's.
 
+When forgetting an identity, the application removes the account's backup
+before deleting the active item. A failed backup deletion leaves the active
+item available for another cleanup attempt and is reported to the caller.
+When promoting an OpenVPN renewal, the application saves the renewed key as
+active before clearing the pending item. If the two records are identical
+after an interruption, a renewal finishes that cleanup before generating
+another CSR.
+
 The memory of the extension cannot be cleared of a key completely. The
 extension overwrites the byte buffers it makes from a request (key, engine
 profile, restore record) once they have been used. Other copies stay until
@@ -250,9 +302,36 @@ and the application's own Disconnect (a release mark saved in the configuration)
 all release the protection. The application marks a start by which it resumes a
 session without the user, and the extension refuses it in the same cases. The
 record is replaced by the next successful connection, and deleted on a release,
-an identity reset, a profile deletion, a connection of another FuzeVPN account,
-and a preparation or a connection without the kill switch. See
+an identity reset, a profile deletion, a connection by another macOS user or
+FuzeVPN account, and a preparation or a connection without the kill switch. See
 [network protection](network-protection.md#on-demand-restore).
+
+Each provider claims a random session identifier in `session-owner`. It
+checks the identifier under an exclusive file lock when accessing the record
+or ledger, so late cleanup from a previous instance leaves the new files
+alone. A start or release also removes any `restore.json.tmp` left by an
+interrupted write. A profile deletion succeeds only after the provider has
+checked the record's protocol and removed any matching file and temporary
+copy. Before an application connection the extension compares the uid and
+account. If two reads fail, it discards the unverified record or rejects
+the attempt when cleanup fails. An autonomous replay retries a failed read.
+
+An AmneziaWG connection that needs to save its profile, or an OpenVPN
+connection that needs to promote its pending key, sends a one-time transaction
+identifier with its secret. The extension keeps the candidate in memory for
+60 seconds. For AmneziaWG the deadline extends to 30 seconds after the IPC
+reply deadline when that is later, with a limit of 145 seconds in memory.
+This allows the application to recover a delayed reply, save the profile in
+the Keychain and send the matching `session.commitRestore`. Only this commit
+publishes the record. A failed write or a lost acknowledgement leaves the
+previous record available if its identity is still eligible.
+
+If saving the profile or promoting the key fails, the application checks
+the generation in the successful reply before suspending that engine.
+With the kill switch, the session stays in blocking standby. Without it,
+the application rechecks the same generation and session before stopping
+an idle provider. A missing receipt or a replacement session prevents this
+cleanup. The application reports the original local error in all cases.
 
 ## System extension lifecycle
 
@@ -289,7 +368,9 @@ next restart (`restart_required`), or, once the configuration is gone, an
 extension that macOS kept (`extension_uninstall_failed`). The runner remembers
 a removal: until the user connects again, neither a launch nor
 an automatic resume asks macOS for the extension (they are refused like after
-a stop outside the application), and FuzeVPN no longer opens at login. Each
+a stop outside the application). After an accepted removal, FuzeVPN unregisters
+its login item even when it is awaiting approval. If the item remains, a
+separate warning accompanies the extension removal result. Each
 account of the Mac remembers its own removal, which releases nothing of a
 connection that another account made since.
 
@@ -311,23 +392,35 @@ Quit again hides the window at once (`quit` with `finishingDisconnect`) and the
 process ends with the Disconnect, after a minute at most. Quit during the first
 start of a kill-switch session also hides the window at once, and the process
 ends when the on-demand rule is saved, after 25 seconds at most. Logout and
-shutdown terminate the interface without waiting: see
-[a Disconnect that is interrupted](network-protection.md#a-disconnect-that-is-interrupted).
+shutdown terminate the interface without waiting (see
+[a Disconnect that is interrupted](network-protection.md#a-disconnect-that-is-interrupted)).
+If another application cancels logout, the notice of session end expires
+after two minutes and a manual Quit asks for confirmation again.
 
-Launch at login uses `SMAppService.mainApp`, whose state is read again whenever
-the application becomes active; an item that the user turned off in System
-Settings gives `startup_approval_required`. A login launch starts hidden: the
-runner then runs the Flutter engine itself, which otherwise starts only when the
-window first appears.
+Launch at login uses `SMAppService.mainApp`. The app checks its status whenever
+it becomes active. An item that the user turned off in System Settings gives
+`startup_approval_required`. At login the runner starts the Flutter engine
+while the window is still hidden. If the user has hidden the menu bar icon,
+the runner opens the window so the app remains accessible.
 
-Notifications use `UNUserNotificationCenter`, whether the menu bar icon is
-shown or not. Their switch shows the user's choice and the permission of macOS
-together, read again whenever the application becomes active: turning it on
-asks for the permission (`requestNotificationAuthorization`), or opens System
-Settings after an earlier refusal. A notification is replaced by the next one,
-and removed (`clearNotification`) when a **Disconnect** has ended. A second
-launch activates the running instance (LaunchServices and a per-user lock
-file).
+Notifications use `UNUserNotificationCenter` even when the menu bar icon is
+hidden. Their switch reflects both the user's choice and the macOS permission.
+The app checks permission whenever it becomes active. Turning notifications on
+requests permission (`requestNotificationAuthorization`) or opens System
+Settings after an earlier refusal. A new choice or permission check supersedes
+older reads. A check triggered by returning from a system prompt waits for its
+answer before reading the current settings. Each notification replaces the
+previous one. The app removes it (`clearNotification`) when a **Disconnect**
+has ended. The runner serializes posts, ignores late permission grants for
+superseded statuses and clears pending and delivered requests. A connected session
+can change owners or routes between checks. If its notification no longer
+describes the observed coverage, owner or server, the application clears it
+without repeating the banner. A standby that disappears or changes scope also
+retires a notice claiming that its protections are still in place, even when
+no **Disconnect** was requested. Any newer alert stays in place.
+
+A second launch activates the running instance (LaunchServices and a per-user
+lock file).
 
 Dart asks for `windowPresentation` once and the runner then sends it at every
 change: whether the window can be seen (not hidden in the menu bar, minimized
@@ -405,8 +498,8 @@ sent again on the same server, which restores the device it had created.
 | Distribution | One installed application; no portable copy. |
 | Multiple users | The VPN configuration is shared by all users of the Mac and keeps the uid of the account that connected. `ownedByAnotherUser` is true while the session of another account runs: the window says so, may disconnect it, and replaces it only when the user connects. Releasing another account's runtime as an administrator is unsupported (not needed). |
 | Kill switch | `includeAllNetworks` with an on-demand rule (with split tunnelling: `enforceRoutes` and a blocking standby) instead of Windows Filtering Platform filters; see [network protection](network-protection.md). |
-| DNS and WebRTC protections | Route-based; guaranteed only together with the kill switch, and with split tunnelling only while the extension runs (see [known limitations](network-protection.md#known-limitations)). |
+| DNS and WebRTC protections | The extension applies the VPN routes. Settings describe [their scope and exceptions](network-protection.md#dns-and-webrtc-protections) without separate switches. |
 | Domain split tunnel | Subdomains are covered as on Windows. Included names are reached through substitute addresses in `240.96.0.0/17`, over IPv4 only; new excluded addresses are routed in spaced batches, because macOS can reset connections when routes change. |
-| AmneziaWG tunnel check | One DNS question to a tunnel resolver, through the tunnel; the HTTPS request to the API that Windows also accepts would need a provider socket inside its own tunnel. |
+| AmneziaWG tunnel check | The engine asks a fixed DNS question through the tunnel, rotating through its resolvers with up to two queries in flight. One valid reply suffices. The HTTPS request to the API that Windows also accepts would need a provider socket inside its own tunnel. |
 | AmneziaWG with split tunnel | Refused, as on Windows. |
 | Keyboard shortcuts | Command instead of Control. |

@@ -699,7 +699,15 @@ void main() {
   group('diagnostic log', () {
     test('macOS keeps the log in ~/Library/Logs/FuzeVPN', () {
       withHostPlatform(HostPlatform.macos);
-      final path = DiagnosticLog.filePath;
+      // Check the production getter synchronously without writing there.
+      final previous = DiagnosticLog.debugFilePathOverride;
+      late final String? path;
+      try {
+        DiagnosticLog.debugFilePathOverride = null;
+        path = DiagnosticLog.filePath;
+      } finally {
+        DiagnosticLog.debugFilePathOverride = previous;
+      }
       final home = Platform.environment['HOME'];
       if (home == null || !home.startsWith('/')) {
         expect(path, isNull);

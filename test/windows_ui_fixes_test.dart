@@ -370,7 +370,9 @@ void main() {
         final translated = strings.text(template);
         if (language != AppLanguage.french) expect(translated, isNot(template));
         expect(
-          find.text(translated.replaceAll('{device}', 'Laptop test')),
+          find.text(
+            "${translated.replaceAll('{device}', 'Laptop test')}\n\n#6C6F5D45",
+          ),
           findsOneWidget,
         );
         await tester.tap(find.text(strings.text('Annuler')));
@@ -670,7 +672,7 @@ void main() {
       ];
       await tester.pumpWidget(FuzeVpnApp(controller: controller));
       await tester.pumpAndSettle();
-      expect(find.text(entry.value), findsOneWidget);
+      expect(find.text('${entry.value} 00:00 · #03204DE9'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
       controller.dispose();
     });

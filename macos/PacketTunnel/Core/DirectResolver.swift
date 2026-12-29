@@ -30,16 +30,20 @@ final class DirectResolver {
         var interfaceIndex: UInt32
     }
 
-    private let interfaceIndex: () -> UInt32
-    private let interfaceName: () -> String?
-    /// Whether the physical network carries IPv6 and no IPv4.
-    private let ipv6Only: () -> Bool
+    /// One observation: a network change must not pair the new service's
+    /// resolvers with the previous interface's socket binding.
+    struct Path: Equatable {
+        var interfaceIndex: UInt32
+        var interfaceName: String
+        var ipv6Only: Bool
+    }
 
-    init(interfaceIndex: @escaping () -> UInt32, interfaceName: @escaping () -> String?,
-         ipv6Only: @escaping () -> Bool) {
-        self.interfaceIndex = interfaceIndex
-        self.interfaceName = interfaceName
-        self.ipv6Only = ipv6Only
+    private let currentPath: () -> Path?
+    private let readResolvers: (Path) -> [String]?
+
+    init(currentPath: @escaping () -> Path?, readResolvers: ((Path) -> [String]?)? = nil) {
+        self.currentPath = currentPath
+        self.readResolvers = readResolvers ?? DirectResolver.systemResolvers
     }
 
     // MARK: Public lookups
@@ -60,92 +64,108 @@ final class DirectResolver {
     /// network without IPv4, through its NAT64. Empty on every other network
     /// and when no NAT64 is found.
     func nat64Addresses(of address: String, connectionDeadline: UInt64) -> [String] {
-        guard ipv6Only(), let server = IpPrefix.parseHost(address), !server.ipv6 else { return [] }
+        guard let path = currentPath(), path.ipv6Only,
+              let server = IpPrefix.parseHost(address), !server.ipv6 else { return [] }
         let deadline = min(MonotonicClock.nowMs() + DirectResolver.nat64BudgetMs, connectionDeadline)
-        return Nat64.addresses(
-            of: Array(server.bytes.prefix(4)), servers: physicalServers(ipv4Only: false), deadline: deadline
+        let addresses = Nat64.addresses(
+            of: Array(server.bytes.prefix(4)), servers: physicalServers(on: path, ipv4Only: false), deadline: deadline
         ) { server, message, tcp, attemptDeadline in
-            DirectResolver.exchange(server: server, query: message, tcp: tcp, deadline: attemptDeadline)
-        }.map { $0.text }
+            guard self.currentPath() == path else { return nil }
+            return DirectResolver.exchange(server: server, query: message, tcp: tcp, deadline: attemptDeadline)
+        }
+        return currentPath() == path ? addresses.map { $0.text } : []
     }
 
-    /// ResolveDirectAddresses: A and AAAA from the first server that answers
-    /// (A only with IPv4 only, except the AAAA check of endpoint lookups).
+    /// ResolveDirectAddresses: A and AAAA from the first server with a
+    /// usable answer for this path. IPv4 only requests A, except for the
+    /// diagnostic AAAA check of endpoint lookups.
     private func resolve(host: String, publicOnly: Bool, ipv4Only: Bool, connectionDeadline: UInt64,
                          maximumAddresses: Int) -> [String]? {
         guard let canonical = BootstrapDNS.canonicalHost(host) else { return nil }
         let started = MonotonicClock.nowMs()
         let local = started + DirectResolver.lookupBudgetMs
         let deadline = connectionDeadline != 0 ? min(local, connectionDeadline) : local
-        guard started < deadline else { return nil }
-        let servers = physicalServers(ipv4Only: ipv4Only)
+        guard started < deadline, let path = currentPath() else { return nil }
+        let servers = physicalServers(on: path, ipv4Only: ipv4Only)
         guard !servers.isEmpty else { return nil }
         let resolved = BootstrapDNS.lookupServers(
             servers, host: canonical, publicOnly: publicOnly, ipv4Only: ipv4Only,
-            deadline: deadline, maximumAddresses: maximumAddresses
+            deadline: deadline, maximumAddresses: maximumAddresses, preferIpv6: path.ipv6Only
         ) { server, message, tcp, attemptDeadline in
-            DirectResolver.exchange(server: server, query: message, tcp: tcp, deadline: attemptDeadline)
+            guard self.currentPath() == path else { return nil }
+            return DirectResolver.exchange(server: server, query: message, tcp: tcp, deadline: attemptDeadline)
         }
-        guard let addresses = resolved, !addresses.isEmpty else { return nil }
+        guard let addresses = resolved, !addresses.isEmpty, currentPath() == path else { return nil }
         return addresses.map { $0.text }
     }
 
     // MARK: Servers of the physical service
 
-    /// Resolvers of the physical service carrying `interfaceName()`, from
-    /// SCDynamicStore; the public fallback when it has none.
-    func physicalServers(ipv4Only: Bool) -> [Server] {
-        let index = interfaceIndex()
-        var texts: [String] = []
-        if let name = interfaceName() {
-            texts = DirectResolver.serviceResolvers(interfaceName: name)
-        }
+    /// Unknown interface or unreadable DNS settings: wait for a later
+    /// lookup. Only a known service with no usable resolver gets the fallback.
+    func physicalServers(on path: Path, ipv4Only: Bool) -> [Server] {
+        let index = path.interfaceIndex
+        guard index != 0, !path.interfaceName.isEmpty, let texts = readResolvers(path),
+              currentPath() == path else { return [] }
+        let limit = 8
         var servers: [Server] = []
+        // On a path without IPv4, configured IPv4 servers must not use
+        // all the slots before an IPv6 resolver announced by the network.
+        // Preserve the configured order within each group.
+        var deferred: [Server] = []
         for text in texts {
-            guard servers.count < 8, let server = DirectResolver.server(text, interfaceIndex: index) else { continue }
+            if servers.count == limit { break }
+            guard let server = DirectResolver.server(text, interfaceIndex: index) else { continue }
             if ipv4Only && server.ipv6 { continue }
-            let duplicate = servers.contains { existing in
+            let later = path.ipv6Only && !ipv4Only && !server.ipv6
+            if later && deferred.count == limit { continue }
+            let duplicate = (later ? deferred : servers).contains { existing in
                 existing.ipv6 == server.ipv6 && existing.length == server.length &&
                     DirectResolver.sameAddress(existing, server)
             }
-            if !duplicate { servers.append(server) }
+            if duplicate { continue }
+            if later { deferred.append(server) } else { servers.append(server) }
         }
+        servers.append(contentsOf: deferred.prefix(limit - servers.count))
         if servers.isEmpty {
             servers = DirectResolver.fallbackServers.compactMap { DirectResolver.server($0, interfaceIndex: index) }
         }
         return servers
     }
 
-    private static func serviceResolvers(interfaceName: String) -> [String] {
-        guard let store = SCDynamicStoreCreate(nil, "com.fuzevpn.mac.tunnel.dns" as CFString, nil, nil) else {
-            return []
-        }
-        return serviceResolvers(interfaceName: interfaceName, keys: { pattern in
-            SCDynamicStoreCopyKeyList(store, pattern as CFString) as? [String] ?? []
-        }, value: { key in
-            SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any]
-        })
+    private static func systemResolvers(_ path: Path) -> [String]? {
+        // Read the service associations and both sources of DNS settings
+        // together. A failed read and an empty DNS dictionary are distinct.
+        let patterns = ["State:/Network/Service/[^/]+/IPv[46]", "State:/Network/Service/[^/]+/DNS",
+                        "Setup:/Network/Service/[^/]+/DNS"]
+        guard if_nametoindex(path.interfaceName) == path.interfaceIndex,
+              let store = SCDynamicStoreCreate(nil, "com.fuzevpn.mac.tunnel.dns" as CFString, nil, nil),
+              let records = SCDynamicStoreCopyMultiple(store, nil, patterns as CFArray)
+                as? [String: [String: Any]] else { return nil }
+        return serviceResolvers(interfaceName: path.interfaceName, records: records)
     }
 
     /// The resolvers typed in Settings (`Setup:`), which macOS uses instead
     /// of the announced ones, then the announced ones (`State:`): a typed one
     /// may be out of reach of the physical interface.
-    static func serviceResolvers(interfaceName: String, keys: (String) -> [String],
-                                 value: (String) -> [String: Any]?) -> [String] {
+    static func serviceResolvers(interfaceName: String, records: [String: [String: Any]]) -> [String]? {
         var services: [String] = []
+        let stateKeys = records.keys.filter { $0.hasPrefix("State:/Network/Service/") }.sorted()
         for family in ["IPv4", "IPv6"] {
-            for key in keys("State:/Network/Service/[^/]+/\(family)") {
-                guard let name = value(key)?["InterfaceName"] as? String, name == interfaceName else { continue }
+            for key in stateKeys where key.hasSuffix("/\(family)") {
+                guard let name = records[key]?["InterfaceName"] as? String, name == interfaceName else { continue }
                 let parts = key.components(separatedBy: "/")
                 guard parts.count == 5 else { continue }
                 if !services.contains(parts[3]) { services.append(parts[3]) }
             }
         }
+        guard !services.isEmpty else { return nil }
         var result: [String] = []
         for domain in ["Setup:", "State:"] {
             for service in services {
-                let settings = value("\(domain)/Network/Service/\(service)/DNS")
-                guard let addresses = settings?["ServerAddresses"] as? [String] else { continue }
+                let key = "\(domain)/Network/Service/\(service)/DNS"
+                guard let values = records[key]?["ServerAddresses"] else { continue }
+                guard let addresses = values as? [String] else { return nil }
                 for address in addresses where !result.contains(address) {
                     result.append(address)
                 }
@@ -162,6 +182,12 @@ final class DirectResolver {
             var address = in6_addr()
             guard inet_pton(AF_INET6, host, &address) == 1 else { return nil }
             let bytes = withUnsafeBytes(of: &address) { Array($0) }
+            // A mapped IPv4 address uses IPv4 transport. Apply the same
+            // local-address checks, selection and deduplication to both forms.
+            if bytes.prefix(10).allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff {
+                let ipv4 = bytes.suffix(4).map { String($0) }.joined(separator: ".")
+                return server(ipv4, interfaceIndex: interfaceIndex)
+            }
             // Unspecified and multicast resolvers are never queried, nor is
             // one of this Mac: it is not on the physical interface.
             if bytes.dropLast().allSatisfy({ $0 == 0 }) && bytes[15] <= 1 || bytes[0] == 0xff { return nil }
@@ -242,13 +268,11 @@ final class DirectResolver {
     private static func connectSocket(_ fd: Int32, server: Server, deadline: UInt64) -> Bool {
         var noSignal: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
-        if server.interfaceIndex != 0 {
-            var index = server.interfaceIndex
-            let level = server.ipv6 ? IPPROTO_IPV6 : IPPROTO_IP
-            let option = server.ipv6 ? ipv6BoundInterface : ipBoundInterface
-            guard setsockopt(fd, level, option, &index, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
-                return false
-            }
+        var index = server.interfaceIndex
+        let level = server.ipv6 ? IPPROTO_IPV6 : IPPROTO_IP
+        let option = server.ipv6 ? ipv6BoundInterface : ipBoundInterface
+        guard index != 0, setsockopt(fd, level, option, &index, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
+            return false
         }
         let flags = fcntl(fd, F_GETFL, 0)
         guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return false }

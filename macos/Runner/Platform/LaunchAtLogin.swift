@@ -15,7 +15,7 @@ enum LaunchAtLogin {
         SMAppService.mainApp.status == .enabled
     }
 
-    enum Outcome {
+    enum Outcome: Equatable {
         /// The requested state is in effect.
         case applied
         /// Registered, but the user turned FuzeVPN off in Login Items: only
@@ -41,16 +41,20 @@ enum LaunchAtLogin {
                 return .failed
             }
         }
-        switch service.status {
-        case .notRegistered, .notFound:
-            return .applied
-        default:
-            do {
-                try service.unregister()
-            } catch {
-                return .failed
+        return remove(status: { service.status }, unregister: { try service.unregister() })
+    }
+
+    /// An item awaiting approval is disabled but still registered. Check
+    /// that it is gone even if unregister returned without an error.
+    static func remove(status: () -> SMAppService.Status, unregister: () throws -> Void) -> Outcome {
+        func absent() -> Bool {
+            switch status() {
+            case .notRegistered, .notFound: return true
+            default: return false
             }
-            return service.status == .enabled ? .failed : .applied
         }
+        if absent() { return .applied }
+        try? unregister()
+        return absent() ? .applied : .failed
     }
 }

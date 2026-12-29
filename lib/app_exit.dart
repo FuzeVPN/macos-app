@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'app_controller.dart';
 import 'app_theme.dart';
 import 'core/models.dart';
+import 'core/native_tunnel_errors.dart';
 import 'core/platform_features.dart';
 import 'core/window_bridge.dart';
 import 'l10n/app_localizations.dart';
@@ -79,11 +80,8 @@ bool _isStopping(AppController controller) =>
         !controller.canCancelConnection);
 
 Future<void> _disconnectEnded(AppController controller) async {
-  try {
-    await controller.disconnectVpn();
-  } catch (_) {
-    // The application quits either way, as the user asked twice.
-  }
+  // The stop may already have ended while the window was hiding. A fresh
+  // Disconnect could release the session that replaced it on another desktop.
   if (!_isStopping(controller)) return;
   final ended = Completer<void>();
   void listener() {
@@ -108,9 +106,8 @@ class _ExitDialog extends StatefulWidget {
 class _ExitDialogState extends State<_ExitDialog> {
   // A stop requested from this dialog has not settled yet.
   bool _stopRequested = false;
-  // Portable, or macOS during a Disconnect: that stop was requested by Quit,
-  // which closes once it is confirmed. Pressing Quit again meanwhile closes
-  // at once.
+  // Quit is waiting for a confirmed stop. Portable starts that stop here,
+  // while macOS only observes one already in progress.
   bool _quitWhenStopped = false;
   // The last stop requested from this dialog left a tunnel, a protection or
   // an unknown state behind.
@@ -125,6 +122,8 @@ class _ExitDialogState extends State<_ExitDialog> {
   bool get _idle =>
       _controller.vpnStatus == VpnStatus.disconnected &&
       !_controller.requiresExplicitDisconnect &&
+      !_controller.restartsOnDemand &&
+      _controller.killSwitchReleaseNotice == null &&
       !_controller.runtimeVerificationPending;
 
   @override
@@ -146,7 +145,8 @@ class _ExitDialogState extends State<_ExitDialog> {
   // performs its own) may outlast the request it answered.
   Future<void> _stopSettled() {
     if (!_stopping) return Future<void>.value();
-    _releaseSettleListener();
+    final waiting = _settled;
+    if (waiting != null) return waiting.future;
     final settled = Completer<void>();
     void listener() {
       if (!_stopping) _releaseSettleListener();
@@ -159,15 +159,17 @@ class _ExitDialogState extends State<_ExitDialog> {
   }
 
   /// Returns whether the disconnected state was confirmed.
-  Future<bool> _stop() async {
+  Future<bool> _stop({bool request = true}) async {
     setState(() {
       _stopRequested = true;
       _stopFailed = false;
     });
-    try {
-      await _controller.disconnectVpn();
-    } catch (_) {
-      // The controller's state tells the outcome.
+    if (request) {
+      try {
+        await _controller.disconnectVpn();
+      } catch (_) {
+        // The controller's state tells the outcome.
+      }
     }
     if (!mounted) return false;
     await _stopSettled();
@@ -182,7 +184,11 @@ class _ExitDialogState extends State<_ExitDialog> {
 
   Future<void> _stopThenQuit() async {
     setState(() => _quitWhenStopped = true);
-    final confirmed = await _stop();
+    // On macOS Quit only waits for an existing stop, even if its answer
+    // arrived between the button press and release.
+    final confirmed = await _stop(
+      request: !PlatformFeatures.interfaceDrivesDisconnect,
+    );
     // Dismissed meanwhile: the stop still completes, the application stays.
     if (!mounted) return;
     setState(() => _quitWhenStopped = false);
@@ -223,6 +229,12 @@ class _ExitDialogState extends State<_ExitDialog> {
       // waits for it.
       final drivesDisconnect =
           !portable && PlatformFeatures.interfaceDrivesDisconnect;
+      final unconfirmed =
+          controller.runtimeVerificationPending ||
+          (drivesDisconnect &&
+              controller.vpnStatus == VpnStatus.error &&
+              controller.requiresExplicitDisconnect);
+      final armed = drivesDisconnect && controller.restartsOnDemand;
       // Something a Disconnect would stop or release right now. A healthy
       // tunnel counts only in a portable copy, whose Quit stops it, and there
       // even while another operation briefly holds the stop back:
@@ -235,35 +247,53 @@ class _ExitDialogState extends State<_ExitDialog> {
           : controller.canDisconnectVpn &&
                 (controller.canCancelConnection ||
                     controller.retainsBlockingProtection ||
-                    controller.runtimeVerificationPending);
+                    unconfirmed ||
+                    armed);
       // Busy with something a stop cannot interrupt.
       final otherBusy =
           controller.isConnectionBusy &&
           !controller.canCancelConnection &&
           !stopping;
-      final failed = _stopFailed && !stopping && !_idle;
+      final releaseNotice = controller.killSwitchReleaseNotice;
+      final failed =
+          !stopping && (releaseNotice != null || (_stopFailed && !_idle));
       final String message;
       if (stopping) {
         message = 'Nous arrêtons le tunnel VPN en toute sécurité.';
       } else if (failed) {
-        message =
-            controller.errorMessage ??
-            'La déconnexion VPN n’a pas pu être confirmée. Réessayez la déconnexion.';
+        message = releaseNotice ?? controller.errorMessage ?? 'La déconnexion VPN n’a pas pu être confirmée. Réessayez la déconnexion.';
       } else if (otherBusy) {
         message = 'Veuillez patienter pendant l’opération VPN en cours.';
       } else if (portable) {
-        message =
-            'FuzeVPN va se fermer. En version portable, le VPN sera arrêté et ses protections seront retirées si le nettoyage réussit.';
-      } else if (engaged && controller.retainsBlockingProtection) {
-        message =
-            'Le kill switch empêche toute fuite. Déconnecter rétablit votre accès Internet.';
+        message = 'FuzeVPN va se fermer. En version portable, le VPN sera arrêté et ses protections seront retirées si le nettoyage réussit.';
       } else if (PlatformFeatures.networkExtension) {
-        message =
-            'FuzeVPN va se fermer. Le VPN peut rester actif grâce à l’extension réseau.';
+        message = 'FuzeVPN va se fermer. Le VPN peut rester actif grâce à l’extension réseau.';
       } else {
-        message =
-            'FuzeVPN va se fermer. Le VPN peut rester actif si le service Windows est installé.';
+        message = 'FuzeVPN va se fermer. Le VPN peut rester actif si le service Windows est installé.';
       }
+      // The stop can release an IPv6-only block, a silent OpenVPN session
+      // or an unverified policy. None proves the kill switch blocks all
+      // traffic. Windows does not report the effective split exceptions.
+      final showProtection =
+          !portable &&
+          engaged &&
+          !stopping &&
+          !failed &&
+          !otherBusy &&
+          (controller.retainsBlockingProtection || unconfirmed || armed);
+      String protectionStatus() {
+        if (armed && !unconfirmed) return restartsOnDemandMessage;
+        if (!controller.runtimeVerificationPending &&
+            controller.confirmedBlockingProtection &&
+            (!PlatformFeatures.isWindows || !controller.splitTunnel.isActive)) {
+          return 'Trafic bloqué par le kill switch';
+        }
+        if (controller.retainedProtectionIsPartial) {
+          return 'Protection partielle';
+        }
+        return 'Cette protection n’est pas confirmée. Ne supposez pas que le trafic est bloqué. Vérifiez les réglages et contactez l’assistance si le problème persiste.';
+      }
+
       // Installed: offered beside Quit while something is engaged. Portable:
       // only as the retry of a stop that failed, since Quit stops by itself.
       // It stays in place, disabled, while the stop it started runs, so that
@@ -290,6 +320,7 @@ class _ExitDialogState extends State<_ExitDialog> {
       // macOS: the extension keeps the kill switch until the Disconnect
       // reaches its end.
       final quitLeavesProtection =
+          releaseNotice == null &&
           !stopsBeforeQuit &&
           ((portable && (failed || stopping || engaged)) ||
               (drivesDisconnect && (failed || stopping)));
@@ -321,6 +352,13 @@ class _ExitDialogState extends State<_ExitDialog> {
                 color: theme.colorScheme.onSurfaceVariant,
               ),
             ),
+            if (showProtection) ...[
+              const SizedBox(height: 12),
+              Text(
+                context.tr(protectionStatus()),
+                key: const ValueKey('exit-protection-status'),
+              ),
+            ],
             if (quitLeavesProtection) ...[
               const SizedBox(height: 12),
               Text(
@@ -356,7 +394,15 @@ class _ExitDialogState extends State<_ExitDialog> {
           // not close the window or a kill switch cannot keep the user here.
           FilledButton(
             key: const ValueKey('exit-quit'),
-            onPressed: stopsBeforeQuit ? _stopThenQuit : _confirmQuit,
+            onPressed: () async {
+              // A device removal may have been accepted since the last frame.
+              if (stopsBeforeQuit ||
+                  (drivesDisconnect && !_quitWhenStopped && _stopping)) {
+                await _stopThenQuit();
+              } else {
+                _confirmQuit();
+              }
+            },
             child: Text(
               context.tr(
                 interfaceOnly

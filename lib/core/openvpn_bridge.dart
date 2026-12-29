@@ -143,6 +143,22 @@ class OpenVpnBridge {
 
   Future<void> disconnect() => _channel.invokeMethod<void>('disconnect');
 
+  /// macOS checks the owner again when the sign-out reaches the runner.
+  Future<void> disconnectOwnSession() =>
+      _channel.invokeMethod<void>('disconnect', {'onlyCurrentUser': true});
+
+  /// macOS resolves the current family of its single VPN session. Preserve
+  /// the owner and generation restrictions captured before any waits.
+  Future<void> disconnectSharedSession({
+    required bool onlyCurrentUser,
+    String? expectedSessionGeneration,
+  }) => _channel.invokeMethod<void>('disconnect', {
+    'sharedSession': true,
+    if (onlyCurrentUser) 'onlyCurrentUser': true,
+    if (expectedSessionGeneration != null)
+      'expectedSessionGeneration': expectedSessionGeneration,
+  });
+
   /// Interrupts a connect in flight; the service answers it out of band.
   /// False when nothing was in flight or the native side cannot interrupt
   /// (portable copy, older service): the caller then waits as before.

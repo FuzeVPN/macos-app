@@ -13,6 +13,7 @@ import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/window_bridge.dart';
 
 import '../automatic_protocol_test.dart' as fixtures;
+import 'device_store.dart';
 
 const source = Location(
   id: 'source',
@@ -81,7 +82,7 @@ class ProbeApi extends fixtures.AutomaticApi {
   }
 }
 
-class ProbeStore extends SecureStore {
+class ProbeStore extends SecureStore with FakeDeviceStore {
   String? removedDeviceAccountValue;
   @override
   Future<String?> removedDeviceAccount() async => removedDeviceAccountValue;

@@ -663,6 +663,19 @@ class DiagnosticReceipt {
   late final DateTime expiresAt;
 }
 
+/// Also used when observing the application independently of the clock.
+void validateDiagnosticApplication(Object? version, Object? build) {
+  if (version is! String ||
+      !RegExp(
+        r'^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,4})$',
+      ).hasMatch(version)) {
+    _invalid();
+  }
+  final parts = version.split('.').map(int.parse).toList();
+  if (parts[0] > 255 || parts[1] > 255 || parts[2] > 65535) _invalid();
+  _int({'app_build': build}, 'app_build', 0, 0x7fffffff);
+}
+
 void validateDiagnosticReport(Map<String, Object?> value) {
   _walk(value, 0);
   _keys(value, {
@@ -695,16 +708,7 @@ void validateDiagnosticReport(Map<String, Object?> value) {
   }
   _enum(value, 'report_type', {'simple', 'full'}, required: true);
   final full = value['report_type'] == 'full';
-  final version = value['app_version'];
-  if (version is! String ||
-      !RegExp(
-        r'^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,4})$',
-      ).hasMatch(version)) {
-    _invalid();
-  }
-  final parts = (version).split('.').map(int.parse).toList();
-  if (parts[0] > 255 || parts[1] > 255 || parts[2] > 65535) _invalid();
-  _int(value, 'app_build', 0, 0x7fffffff);
+  validateDiagnosticApplication(value['app_version'], value['app_build']);
   _date(value['created_at']);
   final consent = _object(value['consent']);
   _keys(consent, {'mode', 'notice_version'});
@@ -789,6 +793,7 @@ void _validateFragments(Map<String, Object?> value) {
       'phase',
       'ip_families',
       'kill_switch_requested',
+      if (PlatformFeatures.isMacOS) 'local_kill_switch_requested',
       'kill_switch_verified',
       'traffic_blocked',
       'owned_by_another_user',
@@ -813,6 +818,7 @@ void _validateFragments(Map<String, Object?> value) {
     }
     for (final key in [
       'kill_switch_requested',
+      if (PlatformFeatures.isMacOS) 'local_kill_switch_requested',
       'kill_switch_verified',
       'traffic_blocked',
       'owned_by_another_user',

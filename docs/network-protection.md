@@ -50,9 +50,9 @@ In both routing modes:
   depend on macOS: when no session comes back within about 12 seconds, it
   starts one itself;
 - a restart or a shutdown of the Mac, a logout and a user switch keep the
-  protection: the on-demand rule starts the extension when traffic first
-  needs the network, possibly only after a user logs in (see
-  [known limitations](#known-limitations)), and it reconnects by itself.
+  on-demand rule. macOS can start the extension when traffic first needs
+  the network, possibly only after a user logs in. Traffic may leave before
+  the extension starts (see [known limitations](#known-limitations)).
 
 The on-demand rule goes on when the first session runs, so a first connection
 that cannot start a session leaves no block behind. macOS may still make that
@@ -61,10 +61,10 @@ the application reports the failure, it saves a release, as after a
 Disconnect, and the extension refuses that start. Once on, the rule stays on
 through every later connection, resumption and restart of the session:
 
-- a connection that fails, is interrupted or takes too long lifts nothing.
-  Without split tunnelling, the window then shows the traffic as blocked, even
-  if no session could start, and offers **Disconnect**. It does the same when
-  macOS brings no session back for about 15 seconds, whatever the reason;
+- a failed or interrupted connection leaves the rule in place. The window
+  and Quit dialog report blocking only when the extension confirms a
+  blocking plan with no route exceptions. They can still offer **Disconnect**
+  when the protection is partial or cannot be verified.
 - when the session restarts for other protection settings, macOS starts it
   again on demand if the application ends in between. The application
   announces that stop to the extension, which does not take it for the
@@ -73,26 +73,27 @@ through every later connection, resumption and restart of the session:
   gets it back at the next launch of the application, or when a session comes
   up while it runs. Quit waits for a rule that is being saved.
 
-Every explicit **Disconnect** first turns the on-demand rule and
-`includeAllNetworks` off and saves the configuration with a release mark (also
-when the rule was already off or no session runs), then stops the session: an
-explicit disconnection always restores normal access, and the extension refuses
-to start without the application until the next connection, which saves the
-protection settings again. If macOS refuses to save the configuration, the
-session is stopped all the same and the save is tried again, at once and at each
-later change of the session's state; the extension, told of the disconnection,
-refuses on-demand's starts meanwhile. When no session ran, the extension was
-told nothing and may accept such a start: the application then ends that session
-as soon as it is up, also when the save succeeded while it was coming up, and
-tries the save again if needed. It leaves the session of another account of the
-Mac that may have connected since: that account was not the last one connected at
-the **Disconnect**, or a user switch took place after it. If the rule is still
-on, the window says so and points to System Settings → VPN, where removing the
-configuration ends any block (see
+**Disconnect** first asks macOS to turn off the on-demand rule and
+`includeAllNetworks` and save a release marker, even if the rule was already
+off or no session runs. It then asks the extension to release the connection
+and macOS to stop the session. A saved marker prevents the extension from
+starting without the application until the next connection saves the
+protection settings again.
+
+If macOS refuses the save, the application still attempts the stop and retries
+the save while it can verify the same target. A failed check interrupts that
+attempt. The extension can refuse on-demand starts once it receives the
+release request. If no session was running, the rule may start one before
+the release is saved. The application checks the pending release again when
+the session changes state and leaves a detected replacement alone.
+
+Once the session is shown as disconnected, the window points to System
+Settings → VPN if a refused save may have left the rule on. A failed
+configuration read that prevented the retry keeps that warning in place.
+Removing the configuration there can restore access (see
 [recovering the network](#recovering-the-network-without-the-application)).
-It says the same after a sign-out or the removal of this Mac from the account,
-also in the sign-in window. As after a Disconnect, nothing connects by itself
-after either of them, even when the session only ends later.
+The same notice can appear after signing out or removing this Mac from the
+account, including in the sign-in window.
 Turning FuzeVPN off in System Settings is a Disconnect too (see
 [turning FuzeVPN off outside the application](#turning-fuzevpn-off-outside-the-application)).
 
@@ -215,29 +216,40 @@ not with those saved with it. It contains the private key of that connection.
 It is a file readable only by root (0600, directory 0700) inside the
 extension's own container, excluded from backups like `session-end.json`, and
 exists only while the kill switch is on. It is kept across a restart, a
-shutdown, a logout and a user switch. Each successful connection replaces it,
-also an AmneziaWG reconnection from the application's saved profile; an
-attempt that fails keeps it, also with another protocol or another server, and
-so does a change of server until the new connection is up: the extension
-always returns to the last connection that worked. It is deleted on an
+shutdown, a logout and a user switch. A successful connection replaces it,
+including an AmneziaWG reconnection from the application's saved profile.
+When the application must save an AmneziaWG profile or promote a renewed
+OpenVPN key, it first confirms the Keychain write to the extension. If this
+confirmation never arrives or a connection attempt fails, the extension keeps
+the previous eligible record. The record is deleted on an
 explicit disconnection, a stop outside the application (5 minutes later, or
 at once when the configuration is disabled or removed), the removal of the
 identity it connects with (WireGuard or Stealth, AmneziaWG, OpenVPN; those of
-the other protocols do not matter), a connection of another FuzeVPN account,
-and a preparation or a connection with the kill switch off. When no session
+the other protocols do not matter), a connection by another macOS user or
+FuzeVPN account, and a preparation or a connection with the kill switch off.
+Before a new connection the provider discards any record whose account
+remains unreadable after a retry. During autonomous recovery it waits and
+tries again. When no session
 runs, or when it does not answer, the extension cannot be told of a
 disconnection or of a removed identity. The application then marks the saved
 VPN configuration, and the next start of the extension deletes the record, of
 any protocol, before it uses anything. Until then the file stays, readable
-only by root.
+only by root. If macOS refuses to save the invalidation after an identity
+removal, the application reports incomplete cleanup. It retries every 15
+seconds while open, on the next launch and before initiating another
+connection. Until macOS accepts the change, an extension that starts by
+itself can still try the previous identity.
+
 Once a stop begins, a connection that completes afterwards neither saves the
 record nor marks the session running.
 
 ## Recovery of a running session
 
-With the kill switch on, a session can be left in standby without a tunnel:
-its engine stopped by itself (a server that ends the OpenVPN session, for
-example), or its connection failed. Traffic stays blocked, and:
+With the kill switch on, a session can enter standby after an engine stop
+or a failed connection. The extension requests blocking routes. The window
+confirms coverage once macOS has accepted the current standby plan. Any
+direct routes in that plan remain outside the block. The following rules
+govern recovery.
 
 - after an engine stop, the extension replays the restore record at once, then
   with the delays of the on-demand restore. An engine that stops again less
@@ -253,8 +265,8 @@ example), or its connection failed. Traffic stays blocked, and:
   trying, and whose routes hold the requests to the FuzeVPN API. An attempt of
   the application that needs the API, for another server or with OpenVPN
   instead of the other protocols, or the reverse, stops that engine first, as
-  does any attempt after a lost AmneziaWG tunnel. Traffic stays blocked, and
-  the application reaches the API through the relay;
+  does any attempt after a lost AmneziaWG tunnel. The application reaches the
+  API through the relay, including when a confirmed standby has exclusions;
 - blocking settings that macOS refuses are applied again with the same delays.
   Until then the session never claims a tunnel, and a new preparation applies
   them first.
@@ -442,15 +454,14 @@ for a server-side location change sends nothing to the application's native
 side: when the stop it ended is still reported once the change is ready, the
 reconnection counts as the user's own connection and ends that stop.
 
-The window also follows what macOS does without it. While it shows no
-session, it reads the extension's state at each tunnel check (every 4
-seconds): a session started from System Settings or restored on demand is
-shown connected, with no notice left over, a blocking standby is shown
-blocked and resumed by the automatic reconnection, and a block that ends is
-shown as an interruption. This also holds after a connection that failed: a
-blocking standby that on-demand restores behind the error is shown blocked,
-with **Disconnect**. A session that ends after a **Disconnect** that failed
-is that Disconnect, not an interruption. An unanswered read changes nothing.
+The window checks the extension every 4 seconds while idle. It compares
+the current account, engine, generation and acknowledged routing scope
+even when the session phase stays the same. A tunnel started from System
+Settings or restored on demand appears as connected. Only a confirmed
+standby without direct routes is shown as fully blocked. An incomplete
+observation withdraws a previous confirmation and keeps **Disconnect**
+available until a complete observation resolves the state. If a session ends
+after a failed **Disconnect**, the window treats this as the requested stop.
 
 When a kill-switch session ends with no stop reported, the window waits
 three tunnel checks (about 12 seconds) for on-demand to restore it, or for
@@ -480,21 +491,33 @@ it has checked the first bytes of a connection, within 5 seconds:
 - then a TLS ClientHello that names the API host exactly. Another name, no
   name or an encrypted one (ECH) closes the connection.
 
-At most 16 connections of the application run at once, with a 60-second idle
-timeout. Connections without the token never take their place: at most 16 of
-them wait, and the oldest one makes room for a new one. An address that does
-not answer within 3 seconds is left for the next one, and the following
-connections start with the address that answered.
+At most 16 connections of the application run at once. Every 15 seconds the
+relay closes connections idle for at least 60 seconds. Changing the system
+clock does not affect this interval. Connections without the token never take
+their place. At most 16 of them wait, and the oldest one makes room for a new
+one. If TCP cannot connect within 3 seconds, the relay tries the next address.
+Once TCP connects, the relay never replays the stream. It prefers the last
+address that returned data. If the server closes before replying or sends
+nothing for 3 seconds, the next connection tries other addresses first. A late
+reply restores the preference.
 
 The extension asks the resolvers again each time the application asks for the
 relay: at most every 30 seconds, and after each connection that failed. The
 names it resolves outside the tunnel (the API host and VPN servers given by
 name) are asked in clear, so the resolvers see them: those typed in System
 Settings first, then those the network announced when the first ones give no
-usable answer. A resolver on the Mac itself (`127.0.0.1`) is not used, because
-it is out of reach of the physical interface, nor an IPv6 one with **IPv4
-only**. When the network service has no other resolver, `1.1.1.1`, `9.9.9.9`
-and `8.8.8.8` are asked.
+usable answer. On a network without IPv4 the extension prioritises IPv6
+resolvers, keeping that order within each family. The physical interface
+cannot reach a resolver on the Mac itself (`127.0.0.1`), so the extension
+skips it. With **IPv4 only** it also skips IPv6 resolvers. When the network
+service has no other resolver, `1.1.1.1`, `9.9.9.9` and `8.8.8.8` are asked.
+If the physical interface or its network service is unknown, or the DNS
+settings cannot be read, the lookup fails without using those public
+resolvers. The extension keeps up to eight candidate addresses,
+alternating IPv4 and IPv6 when both are available. On a network without IPv4
+it uses the first resolver that provides a usable IPv6 address. If none does,
+it tries IPv4 answers within the remaining lookup time. The relay tries IPv6
+before IPv4 on that network even if IPv4 worked on the previous network.
 
 Through this relay a window opened under a blocking kill switch loads the
 account, the locations and the devices, and can retry the connection. When
@@ -521,10 +544,15 @@ one that the extension resumes. After Stealth, the last step of **Automatic**,
 it asks for a WireGuard connection: if the last one used AmneziaWG or OpenVPN,
 the traffic stays blocked until the sign-in.
 
-On macOS the account that enrolled this Mac signs in again without a
-Disconnect, with its e-mail address and password under the block, as the kill
-switch stops the browser; the connection then starts, and the block stays until
-the tunnel is up. It starts later when the service is still carrying out a
+On macOS the account that enrolled this Mac can sign in again over a running
+tunnel with a known scope. Under a confirmed full block, only e-mail and
+password sign-in is available through the extension's relay. The browser
+cannot use the relay. With a partial standby or unknown protection, choose
+**Disconnect** before signing in. The prompt checks these conditions again
+if the applied routes change while credentials are being entered.
+
+After sign-in under a full block, the connection starts and the block stays
+until the tunnel is up. It starts later when the service is still carrying out a
 change of server: once that change ends, and to the server chosen since, if
 another one was. If the connection fails, the automatic reconnection goes on,
 now with the account and to that same server. Another account, and Windows,
@@ -597,6 +625,14 @@ a browser reads it (UTS #46), by the ICU library of the system: invisible
 characters that came with a paste are removed or refused. AmneziaWG with split
 tunnelling is refused, as on Windows.
 
+The extension can restore a session whose routes differ from the saved
+preferences. Its status confirms the routing mode and whether the plan has
+exceptions. It does not identify individual destinations. While connected,
+Settings shows the current coverage separately from **Settings for the next
+connection**. The DNS warning follows the active inclusion mode. A session
+that permits local network access alone can have exceptions even when both
+lists are empty.
+
 - **Address ranges** become the included or excluded routes of the tunnel
   settings, computed by the same subtraction and normalisation rules as the
   Windows service. A tunnel without IPv6 still takes the included IPv6 ranges
@@ -632,29 +668,35 @@ tunnelling is refused, as on Windows.
     1024 routes, those no answer has carried for the longest time leave when
     new ones need their place; an answer that carries one of them meanwhile
     also waits for the change, within the same second, so that its connections
-    start inside the VPN and are not cut. Only the addresses of the listed
-    domains, of their subdomains and of the names these are aliases of are
-    excluded: another name that is an alias of a listed domain does not choose
-    any. An address shared with other names (CDNs) is excluded for them too.
+    start inside the VPN and are not cut. Listed domains and their subdomains
+    can also lead to addresses through CNAME, HTTPS or SVCB records. A later
+    lookup of a target can add routes only while at least one chain from a
+    listed domain or subdomain is still valid. Each link expires with its DNS
+    TTL or when a new set of records of that type replaces it. The TTL counts
+    time spent asleep. A clock adjustment backwards cannot extend the link
+    beyond its TTL in awake time. Expiry leaves installed IP routes in place.
+    An address shared with
+    other names (CDNs) is excluded for them too. A name pointing back to a
+    listed domain cannot add its own addresses.
 - The listed names themselves are also resolved, before the connection request
   completes (A and AAAA records asked to the VPN DNS servers through the
   tunnel, at most 32 addresses of each kind per domain and 1024 in total), and
   their addresses are routed for the applications that do not use the system
-  resolver. A question without an answer is asked again, to the next VPN DNS
-  server, up to four times within six seconds. In include mode, a name still
-  without an answer is asked again while the tunnel runs (after 5 seconds, 15
-  seconds, one minute, then every 5 minutes): until then, those applications
-  reach it outside the VPN. In exclude mode it stays in the VPN. With the kill
-  switch in include mode, a connection keeps all the traffic in the tunnel
-  until this first resolution ends, so that none of these names is reached in
-  clear before it has its routes; the connection fails, and stays blocked, if
-  macOS then refuses the final routes.
+  resolver. Each round lasts at most six seconds and allows up to four
+  attempts per name and address family. In include mode, unanswered questions
+  resume at the next VPN DNS server after 5 seconds, 15 seconds, one minute,
+  then every 5 minutes while the tunnel runs. Until an address is routed,
+  those applications reach it outside the VPN. In exclude mode it stays in
+  the VPN. With the kill switch in include mode, a connection keeps all
+  traffic in the tunnel until the first resolution ends, so that none of
+  these names is reached in clear before it has its routes. The connection
+  fails and stays blocked if macOS then refuses the final routes.
 - DNS stays in the VPN in exclude mode. In include mode the tunnel is not the
   primary network service: the listed domains and their subdomains are asked
   to the VPN DNS servers only; the other names are asked to them too, but macOS
   may turn to the resolvers of the physical network when they do not answer or
   answer with an error, also with the kill switch. This holds for every
-  protocol, whether **DNS protection** is on or not.
+  protocol, regardless of the stored **DNS protection** preference.
 - Browsers with their own encrypted DNS, applications with their own resolver
   and encrypted-DNS configuration profiles do not use the VPN resolver: they
   bypass the ad blocker, and domain split tunnelling covers them only for the
@@ -695,16 +737,18 @@ tunnelling is refused, as on Windows.
 
 ## DNS and WebRTC protections
 
-On Windows these protections are firewall rules. On macOS they are route-based
-(`PlatformFeatures.routeBasedLeakProtection`): while connected, DNS and all the
-traffic that split tunnelling does not leave outside go through the tunnel (in
-include mode, some DNS questions can leave it too, see
-[split tunnelling](#split-tunnelling)). They are **guaranteed only together
-with the kill switch**; with split tunnelling, only while the extension runs (see
-**Kill switch with split tunnelling** in
-[known limitations](#known-limitations)). macOS cannot block DNS ports (53
-and 853) to excluded ranges without a content filter, which FuzeVPN does not
-install.
+Windows uses firewall rules. On macOS the network extension applies the VPN
+routes to DNS and WebRTC (`PlatformFeatures.routeBasedLeakProtection`). The
+settings explain this behaviour. There are no independent switches for these
+two protections on macOS. A stored DNS preference can still change the local
+OpenVPN profile, but that directive does not instruct the server to block DNS.
+
+Traffic outside the VPN routes can include WebRTC and, in inclusion mode,
+some DNS requests. FuzeVPN installs no content filter to block DNS ports 53
+and 853 on excluded ranges. See [split tunnelling](#split-tunnelling).
+At first authorization, no traffic is blocked while macOS waits for consent.
+An interruption of the extension can also leave traffic outside the tunnel,
+even with the kill switch. See [known limitations](#known-limitations).
 
 ## Known limitations
 
@@ -722,10 +766,10 @@ install.
 | Apple device services | AirDrop, Continuity, Sidecar and Internet Sharing may not work while the kill switch is on. |
 | Traffic macOS always exempts | With the kill switch and no split tunnelling (`includeAllNetworks`), macOS still keeps out of the tunnel network control traffic such as DHCP, captive portal negotiation, cellular-only services, companion devices such as an Apple Watch and, from macOS 14.4, communication with devices connected over USB or Wi-Fi, for example Xcode with an iPhone. Under `enforceRoutes` (with split tunnelling, or without the kill switch), the device-communication exemption does not apply: that traffic follows the tunnel's routes. |
 | System Settings | macOS always lets the user disconnect the VPN from System Settings, the VPN menu or `scutil`; FuzeVPN treats it as an explicit Disconnect (see [turning FuzeVPN off outside the application](#turning-fuzevpn-off-outside-the-application)). Connecting from there works only with the kill switch and when no Disconnect came first; otherwise connect in the application. macOS may show the refused start. |
-| Multiple users | One FuzeVPN account per Mac: the VPN configuration, the extension and its restore record are shared by every account of the Mac. A logout or a user switch keeps the protection, so the next account's traffic goes through the previous account's connection, with the settings of that one, until it connects or disconnects in FuzeVPN. The window says so, also when that connection has no kill switch while its own account asks for one, and shows no server. It cannot tell whether the split tunnelling of the other account leaves traffic outside the VPN, so neither the window nor the menu bar icon says that this one is protected. Nothing automatic replaces the session of another account, nor resumes one that was disconnected or replaced from another account; signing out of FuzeVPN leaves it, and **Sign out and forget this device** ends it. Logging in through Screen Sharing opens a desktop without a user switch: when macOS refused to save a **Disconnect** made from one account for the VPN of another, and that other account then connects from such a desktop, FuzeVPN in the first account can end this new connection too, and turn its kill switch off. A session shown as connected is checked for this about every 16 seconds. |
+| Multiple users | All macOS accounts share one VPN configuration, extension and restore record. Logging out of macOS or switching users leaves the connection and its settings in place for everyone. The window identifies a connection from another account, hides its server and cannot show its exact split tunnelling list. It checks ownership on each healthy tunnel observation, normally every four seconds. Automatic reconnect, cancellation, local device removal and **Sign out of account** cannot take over another account’s session. **Sign out and forget this device** can end another account’s connection when the window already showed it and the same session can still be verified. **Disconnect** can also release a saved rule or an unidentified session. When a session identifier is available, a change of connection or routes before the command invalidates that choice, even on the same desktop. The app checks the profile and active connection again before asking macOS to stop. These checks, saving the rule and stopping the VPN are separate operations. A simultaneous change from another desktop, including through Screen Sharing, can still race a system operation. A rule saved before a change was detected can already be off. |
 | Stop outside the application while it is closed | The application does not look up an earlier refusal by itself at launch, so that an old error does not turn protection off: it reads the last error only after a status notification (whether macOS sends one at launch remains to be checked, see the [port status](porting-status.md#to-validate-on-a-mac)). Without the kill switch, a stop made while the application is not running is not seen by it. With the kill switch, the extension keeps refusing on-demand's attempts, and the application sees the stop at the first one made while it runs. In both cases the connection at launch is not refused, unless another VPN configuration was enabled meanwhile; one that resumes a session the application saw running is refused by the extension (see [on-demand restore](#on-demand-restore)). |
 | Stealth with the application closed for long | Only the application renews the access to the Stealth entries, which has an end date. When the Mac restarts, or the extension ends, after that date and before FuzeVPN was opened again, the extension replays the last access it received. If the server refuses it (not known yet, see the [port status](porting-status.md#to-validate-on-a-mac)), the attempts go on every 5 minutes and, with the kill switch, traffic stays blocked until FuzeVPN is opened, which can connect with a new access. **Open FuzeVPN at login** avoids the wait. |
-| Stages | The Windows connection stages `adapter_pending` and `routes_apply` are never reported on macOS. `adapter_create`, for AmneziaWG only, means that the extension could not find or use the `utun` interface of the tunnel. |
+| Stages | macOS never reports the Windows stages <!-- unreported-stages -->`adapter_pending` and `routes_apply`<!-- /unreported-stages -->. `adapter_create`, for AmneziaWG only, means that the extension could not find or use the `utun` interface of the tunnel. |
 | Keychain | The items of the application survive its removal. **Sign out of account** deletes the session but keeps the WireGuard, AmneziaWG and OpenVPN keys, which stay on this Mac, bound to their account. **Sign out and forget this device** also revokes the device of the account signed in and deletes its keys; those of another account used on this Mac stay until that account does the same. Preferences stay in both cases. |
 | Wrong date of the Mac | WireGuard servers leave without an answer a connection dated before the last one they accepted, and the API and OpenVPN refuse certificates out of their dates: after the clock went back, or while it is behind, WireGuard and Stealth may not reconnect. The window then says that the date seems wrong or that the clock went back, also while traffic is blocked. The kill switch has no exception for time servers: whether macOS can correct its clock while blocked is not yet checked on a Mac (see the [port status](porting-status.md#to-validate-on-a-mac)). A **Disconnect** gives it access again. |
 
@@ -769,9 +813,12 @@ connection in FuzeVPN asks to add it again.
 2. In the **macOS** section of the settings, choose **Uninstall network
    extension**. The application turns on-demand off, stops the session,
    removes the VPN configuration and asks macOS to deactivate the extension;
-   macOS may ask for confirmation. FuzeVPN also stops opening at login, and
-   asks for the extension again only when you connect. Without an account, the
-   same action is at the bottom of the sign-in window.
+   macOS may ask for confirmation. Once macOS accepts removal, FuzeVPN also
+   removes its login item. If the result includes a warning about opening at
+   login, check **System Settings → General → Login Items** and turn off
+   FuzeVPN there. FuzeVPN asks for the extension again only when you connect.
+   Without an account, the same removal action is at the bottom of the sign-in
+   window.
 3. To leave no VPN key in the Keychain, open the account window and choose
    **Sign out and forget this device**, once with each FuzeVPN account used on
    this Mac. **Sign out of account** keeps the keys, and nothing removes them

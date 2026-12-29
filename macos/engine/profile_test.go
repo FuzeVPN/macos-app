@@ -338,15 +338,25 @@ func TestWireGuardProfileRejectsMalformedFields(t *testing.T) {
 
 func TestPeerStatsIgnoreOtherPeers(t *testing.T) {
 	stats := peerStats{key: "expected"}
-	_, _ = stats.Write([]byte("public_key=expected\nlast_handshake_time_sec=41\nrx_bytes=42\ntx_bytes=43\n" +
-		"public_key=other\nlast_handshake_time_sec=51\nrx_bytes=52\ntx_bytes=53\n"))
-	if !stats.complete() || stats.handshake != 41 || stats.received != 42 || stats.sent != 43 {
+	_, _ = stats.Write([]byte("public_key=expected\nlast_handshake_time_sec=41\nlast_handshake_time_nsec=123\nrx_bytes=42\ntx_bytes=43\n" +
+		"public_key=other\nlast_handshake_time_sec=51\nlast_handshake_time_nsec=456\nrx_bytes=52\ntx_bytes=53\n"))
+	if !stats.complete() || stats.handshake != 41 || stats.handshakeNsec != 123 || stats.received != 42 || stats.sent != 43 {
 		t.Fatalf("incorrect statistics for expected peer: %+v", stats)
 	}
 	missing := peerStats{key: "expected"}
-	_, _ = missing.Write([]byte("public_key=other\nlast_handshake_time_sec=1\nrx_bytes=2\ntx_bytes=3\n"))
+	_, _ = missing.Write([]byte("public_key=other\nlast_handshake_time_sec=1\nlast_handshake_time_nsec=0\nrx_bytes=2\ntx_bytes=3\n"))
 	if missing.complete() {
 		t.Fatal("statistics of another peer were accepted")
+	}
+}
+
+func TestPeerStatsRequireValidNanoseconds(t *testing.T) {
+	for _, ns := range []string{"", "last_handshake_time_nsec=1000000000\n", "last_handshake_time_nsec=-1\n"} {
+		stats := peerStats{key: "expected"}
+		_, _ = stats.Write([]byte("public_key=expected\nlast_handshake_time_sec=41\n" + ns + "rx_bytes=42\ntx_bytes=43\n"))
+		if stats.complete() {
+			t.Fatalf("accepted invalid nanoseconds %q", ns)
+		}
 	}
 }
 

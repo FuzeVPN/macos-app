@@ -22,6 +22,7 @@ const (
 	tcpFIN           = 0x01
 	tcpSYN           = 0x02
 	tcpRST           = 0x04
+	tcpACK           = 0x10
 	protocolICMP     = 1
 	protocolTCP      = 6
 	protocolUDP      = 17

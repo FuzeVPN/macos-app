@@ -6,7 +6,8 @@ shared with the Windows client. `source.json` defines the message keys and the
 source wording; each locale contains the same keys and preserves their
 placeholders.
 
-Edit the JSON catalogs, then regenerate the committed Dart constants:
+Edit the JSON catalogs, then regenerate the Dart constants and Swift startup
+messages with the same command.
 
 ```sh
 dart run tool/l10n/generate_catalogs.dart
@@ -16,8 +17,9 @@ flutter test --no-pub test/catalog_integrity_test.dart test/localization_test.da
 
 The `--check` command is read-only and fails if a catalog is incomplete, has an
 unknown key, an empty translation, invalid Unicode, different placeholders, or
-if the committed generated file is stale. Do not hand-edit
-`lib/l10n/generated_catalogs.dart`. The Flutter job of the CI runs the check
+if either generated file is stale. Do not hand-edit
+`lib/l10n/generated_catalogs.dart` or
+`macos/Runner/Platform/StartupFailureCatalog.swift`. The Flutter job of the CI runs the check
 ([when it runs](ci-costs.md#when-each-job-runs)).
 
 A text that no catalog holds is shown in French in every language, without an
@@ -68,9 +70,8 @@ Dart layer maps to catalog messages. The native texts are:
 - the startup failure dialog, shown before Flutter runs (for example when
   another instance cannot be activated):
   `macos/Runner/Platform/StartupFailureCatalog.swift` holds its texts for every
-  catalog, derived from the same JSON catalogs (the `startup_failure` and
-  `close` texts of the Windows native catalog). Keep it in sync when those
-  texts change;
+  catalog. The generator takes the `startup_failure` and `close` messages
+  from the same JSON catalogs as the rest of the interface.
 - the menu bar of the application at the top of the screen (application, Edit,
   View, Window and Help menus): `macos/Runner/Base.lproj/MainMenu.xib` holds
   it in English, and Dart renames its items from the catalogs as soon as the

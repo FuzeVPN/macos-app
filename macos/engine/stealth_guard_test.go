@@ -123,20 +123,29 @@ func TestStealthGuardKeepsOneScopedSession(t *testing.T) {
 // datagrams.
 type briefOutbound struct {
 	outbound.Handler
-	sessions, running, overlaps atomic.Int32
+	completed, running, overlaps atomic.Int32
+	progress                     chan struct{}
 }
 
 func (o *briefOutbound) Dispatch(ctx context.Context, link *transport.Link) {
-	o.sessions.Add(1)
 	if o.running.Add(1) > 1 {
 		o.overlaps.Add(1)
 	}
-	defer o.running.Add(-1)
+	defer func() {
+		o.running.Add(-1)
+		o.completed.Add(1)
+		select {
+		case o.progress <- struct{}{}:
+		default:
+		}
+	}()
 	read := make(chan struct{})
 	go func() {
 		defer close(read)
-		for range 3 {
+		// A read may return a batch of datagrams. Count packets, not reads.
+		for received := 0; received < 3; {
 			datagrams, err := link.Reader.ReadMultiBuffer()
+			received += len(datagrams)
 			buf.ReleaseMulti(datagrams)
 			if err != nil {
 				return
@@ -165,19 +174,31 @@ func TestStealthSessionsFollowEachOther(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stopTestRelay(t, instance, guard, port)
-	brief := &briefOutbound{Handler: guard.Handler}
+	brief := &briefOutbound{Handler: guard.Handler, progress: make(chan struct{}, 1)}
 	guard.Handler = brief
 	device := dialRelay(t, guard, port)
-	for sent := 0; sent < 200_000 && brief.overlaps.Load() == 0; sent++ {
-		if _, err := device.Write(make([]byte, 148)); err != nil {
+	// The UDP queue can drop a burst before a busy receiver is scheduled.
+	// Pace short bursts by completions until the minimum has been exercised,
+	// then continue at full rate. Never block if a partial session needs more
+	// packets, or wait indefinitely when the relay is broken.
+	const minimum = 100
+	var packet [148]byte
+	for sent := 1; sent <= 200_000 && brief.overlaps.Load() == 0; sent++ {
+		if _, err := device.Write(packet[:]); err != nil {
 			t.Fatal(err)
 		}
+		if sent%64 == 0 && brief.completed.Load() < minimum {
+			select {
+			case <-brief.progress:
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
 	}
-	sessions := brief.sessions.Load()
+	sessions := brief.completed.Load()
 	if brief.overlaps.Load() != 0 {
 		t.Fatalf("one of %d sessions opened while the previous one ran", sessions)
 	}
-	if sessions < 100 {
+	if sessions < minimum {
 		t.Fatalf("only %d sessions ended under load", sessions)
 	}
 }

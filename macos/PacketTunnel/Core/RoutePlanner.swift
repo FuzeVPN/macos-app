@@ -31,6 +31,10 @@ struct FamilyRoutePlan: Equatable {
 
 /// Complete settings of the utun interface.
 struct RoutePlan: Equatable {
+    /// What produced these settings. The live options alone may already
+    /// belong to a replacement which the system has not yet accepted.
+    let protection: SessionProtection
+    let phase: TunnelPhase
     var ipv4: FamilyRoutePlan?
     var ipv6: FamilyRoutePlan?
     /// nil = no DNS settings (system resolvers untouched).
@@ -55,29 +59,56 @@ struct RoutePlan: Equatable {
 struct PlanInForce {
     /// nil while settings are applied, and after a refusal or no answer.
     private(set) var plan: RoutePlan?
-    private var number: UInt64 = 0
+    private(set) var generation = UUID()
 
-    /// The turn of `next` came: the number of this application, nil when
+    /// The turn of `next` came: the generation of this application, nil when
     /// `next` is in force already.
-    mutating func begin(_ next: RoutePlan) -> UInt64? {
+    mutating func begin(_ next: RoutePlan) -> UUID? {
         guard plan != next else { return nil }
-        number &+= 1
-        plan = nil
-        return number
+        forget()
+        return generation
     }
 
     /// The system accepted `applied`. False when other settings followed: an
     /// answer that comes after the timeout says nothing about them.
-    mutating func accepted(_ applied: RoutePlan, number answered: UInt64) -> Bool {
-        guard answered == number else { return false }
+    mutating func accepted(_ applied: RoutePlan, number answered: UUID) -> Bool {
+        guard answered == generation else { return false }
         plan = applied
         return true
     }
 
     /// The settings went with their session.
     mutating func forget() {
-        number &+= 1
+        generation = UUID()
         plan = nil
+    }
+
+    /// The waiting queue alone may commit an acknowledgement. Late system
+    /// callbacks only fill a discarded slot, even without a subsequent retry.
+    static func waitForSettings(timeout: TimeInterval, apply: (@escaping (Error?) -> Void) -> Void) -> Error? {
+        let answer = WireGuardWaitSlot<Error?>()
+        apply { answer.fill($0) }
+        guard let result = answer.wait(timeout: timeout) else {
+            return NSError(domain: TunnelIPC.errorDomain, code: Int(ETIMEDOUT))
+        }
+        return result ?? nil
+    }
+
+    /// A loss changes the phase before standby is applied. Likewise a new
+    /// request changes the options before its settings have been accepted.
+    /// Neither transition can reuse an acknowledgement of different routes.
+    func confirmed(_ protection: SessionProtection, phase: TunnelPhase, running: Bool,
+                   includeAllNetworks: Bool, enforceRoutes: Bool) -> TunnelAppliedProtection? {
+        guard let plan = plan, phase != .connecting, plan.phase == phase, plan.protection == protection,
+              running == (phase == .tunnel), plan.enforced == enforceRoutes,
+              TunnelRoutingMode(killSwitch: protection.killSwitch, splitActive: protection.split.isActive)
+                .matches(includeAllNetworks: includeAllNetworks, enforceRoutes: enforceRoutes) else { return nil }
+        let exceptions = (phase == .tunnel && protection.split.mode == .include) ||
+            plan.ipv4?.excluded.isEmpty == false || plan.ipv6?.excluded.isEmpty == false
+        return TunnelAppliedProtection(
+            splitMode: protection.split.mode.rawValue,
+            hasRouteExceptions: exceptions,
+            killSwitchVerified: protection.killSwitch)
     }
 }
 
@@ -167,7 +198,8 @@ enum RoutePlanner {
                 included: [IpPrefix.ipv6Default],
                 excluded: protection.ipv4Only ? [] : exclusions(protection, learned: learned, ipv6: true)
             )
-            return RoutePlan(ipv4: ipv4, ipv6: ipv6, dnsServers: [standbyDnsServer], mtu: standbyMtu,
+            return RoutePlan(protection: protection, phase: .standby,
+                             ipv4: ipv4, ipv6: ipv6, dnsServers: [standbyDnsServer], mtu: standbyMtu,
                              enforced: enforced)
         }
         if protection.ipv4Only {
@@ -177,10 +209,12 @@ enum RoutePlanner {
                 included: [IpPrefix.ipv6Default],
                 excluded: []
             )
-            return RoutePlan(ipv4: nil, ipv6: ipv6, dnsServers: nil, mtu: standbyMtu, enforced: enforced)
+            return RoutePlan(protection: protection, phase: .standby,
+                             ipv4: nil, ipv6: ipv6, dnsServers: nil, mtu: standbyMtu, enforced: enforced)
         }
         // Transient state of a connect without protection: nothing captured.
-        return RoutePlan(ipv4: nil, ipv6: nil, dnsServers: nil, mtu: standbyMtu, enforced: enforced)
+        return RoutePlan(protection: protection, phase: .standby,
+                         ipv4: nil, ipv6: nil, dnsServers: nil, mtu: standbyMtu, enforced: enforced)
     }
 
     // MARK: Tunnel
@@ -202,7 +236,8 @@ enum RoutePlanner {
         let vpnDns = IpPrefix.hostPrefixes(addressing.dns)
         let split = protection.split
         let carriesIpv6 = addressing.ipv6 != nil && !protection.ipv4Only
-        let includesOnly = split.mode == .include && !(connecting && holdsUntilLookup(protection))
+        let holding = connecting && holdsUntilLookup(protection)
+        let includesOnly = split.mode == .include && !holding
 
         // IPv4
         var ipv4Included: [IpPrefix]
@@ -254,7 +289,8 @@ enum RoutePlanner {
                 )
             }
         }
-        var plan = RoutePlan(ipv4: ipv4, ipv6: ipv6, dnsServers: addressing.dns, mtu: addressing.mtu,
+        var plan = RoutePlan(protection: protection, phase: holding ? .connecting : .tunnel,
+                             ipv4: ipv4, ipv6: ipv6, dnsServers: addressing.dns, mtu: addressing.mtu,
                              enforced: isEnforced(protection))
         // The system asks the resolvers with the most specific match only:
         // with "" alone, the physical ones match as well, and one of them

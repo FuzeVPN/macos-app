@@ -7,21 +7,124 @@ part of '../app_controller.dart';
 // stop the VPN and end sessions, so they extend [AppController]; the device
 // list and this PC's binding live in [DeviceRegistry].
 extension DeviceFlow on AppController {
-  /// The account no longer lists this PC. The background preparation must
-  /// not enroll it again on its own: a removal holds until the user asks for
-  /// a connection, across restarts.
-  Future<void> _rememberDeviceRemoval() async {
-    final userId = profile?.userId;
-    if (userId == null) return;
-    _profiles.removedDeviceFor = userId;
-    await _safe<void>(_store.saveRemovedDeviceAccount(userId));
+  Future<String?> _readDeviceBinding() async {
+    try {
+      return await _store.currentDeviceId();
+    } catch (_) {
+      _deviceRegistry.bindingUnknown = true;
+      rethrow;
+    }
+  }
+
+  Future<void> _loadDeviceRemovals() async {
+    final removals = _deviceRegistry.removals;
+    removals.deferredReadable = false;
+    try {
+      removals.deferred.addAll(await _store.deferredDeviceRemovals());
+      removals.deferredReadable = true;
+      if (removals.deferred.isNotEmpty) {
+        removals.removed.addAll(removals.deferred);
+        removals.needsWrite = true;
+      }
+      removals.load(await _store.removedDeviceAccount());
+      removals.unreadable = false;
+    } catch (_) {
+      // Neither re-enroll nor overwrite another account's removal on a
+      // transient read failure.
+      removals.unreadable = true;
+    }
+  }
+
+  Future<bool> _saveDeviceRemovals() async {
+    final removals = _deviceRegistry.removals;
+    if (removals.unreadable) {
+      await _loadDeviceRemovals();
+      if (removals.unreadable) {
+        removals.needsWrite = true;
+        return false;
+      }
+    }
+    final encoded = removals.encode();
+    final write = removals.writes.then((_) async {
+      if (encoded == null) {
+        await _store.clearRemovedDeviceAccount();
+      } else {
+        await _store.saveRemovedDeviceAccount(encoded);
+      }
+      if (removals.deferred.isNotEmpty) {
+        await _store.saveDeferredDeviceRemovals({});
+        removals.deferred.clear();
+      }
+    });
+    removals.writes = write.catchError((_) {});
+    try {
+      await write;
+      removals.needsWrite = false;
+      return true;
+    } catch (_) {
+      removals.needsWrite = true;
+      return false;
+    }
+  }
+
+  /// The server may show a device to the Devices page before returning
+  /// the enrollment answer. A concurrent DELETE then decides its fate.
+  Future<bool> _acceptEnrolledDevice(
+    String? userId,
+    String deviceId,
+    int started,
+  ) async {
+    if (revokingDeviceId == deviceId && !_isRevokingCurrentDevice) {
+      final removal = _deviceRevocationCommand;
+      if (removal != null) await _safe<DeviceRevocationResult>(removal);
+    }
+    if (userId == null ||
+        _disposed ||
+        _session.isSigningOut ||
+        profile?.userId != userId) {
+      return false;
+    }
+    final key = (userId, deviceId);
+    final uncertain = _deviceRegistry.uncertainRevocations[key];
+    if (uncertain != null && uncertain > started) {
+      // A transport failure can follow a successful DELETE. The POST
+      // response alone cannot authorize use of this device any more.
+      await _refreshDevices();
+      if (_deviceRegistry.uncertainRevocations.containsKey(key) ||
+          profile?.userId != userId ||
+          _disposed ||
+          _session.isSigningOut) {
+        return false;
+      }
+    }
+    final revoked = _deviceRegistry.revokedAt[(userId, deviceId)];
+    if (revoked == null || revoked <= started) return true;
+    // The device the user removed as a remote one was being enrolled
+    // here. Do not retry this request during background preparation.
+    _deviceRegistry.removals.provisional.remove(userId);
+    _deviceRegistry.removals.removed.add(userId);
+    if (await _saveDeviceRemovals()) {
+      await _safe<void>(_store.clearDeviceEnrollment(userId));
+    }
+    return false;
   }
 
   /// Called once this PC's device is known to be the account's.
   void _rememberDeviceOwner() {
     final accountId = profile?.userId;
     final deviceId = currentDeviceId;
-    if (accountId == null || deviceId == null) return;
+    if (accountId == null ||
+        deviceId == null ||
+        _deviceRegistry.bindingUnknown) {
+      return;
+    }
+    final removals = _deviceRegistry.removals;
+    final provisional = removals.provisional.remove(accountId);
+    if ((provisional || _connectionRequestedByUser) &&
+        removals.removed.remove(accountId)) {
+      removals.pending.remove(accountId);
+      unawaited(_saveDeviceRemovals());
+    }
     final owner = (accountId: accountId, deviceId: deviceId);
     if (_deviceRegistry.owner == owner) return;
     _deviceRegistry.owner = owner;
@@ -46,28 +149,72 @@ extension DeviceFlow on AppController {
   /// [userId] has just signed in. Its own device is found again. The device
   /// of another account goes out of use with the identity of that account:
   /// nobody removed this PC from the account that signs in.
-  Future<void> _recallDevice(String userId) async {
-    final owner = await _enrolledDevice();
-    if (profile?.userId != userId) return;
-    var deviceId = owner?.deviceId;
-    if (owner?.accountId != userId) {
-      deviceId = await _safe<String?>(
-        _store.changeDeviceOwner(
+  Future<void> _recallDevice(
+    String userId, {
+    String? cachedOwner,
+    bool retry = false,
+  }) async {
+    final epoch = _session.epoch;
+    bool current() => _isCurrentSession(epoch, userId);
+    try {
+      var owner = _deviceRegistry.owner ?? await _store.deviceOwner();
+      if (!current()) return;
+      _deviceRegistry.legacyBinding = null;
+      final legacyId = retry && owner == null
+          ? await _store.currentDeviceId()
+          : currentDeviceId;
+      if (!current()) return;
+      if (owner == null && cachedOwner != null && legacyId != null) {
+        owner = (accountId: cachedOwner, deviceId: legacyId);
+        await _store.saveDeviceOwner(
+          accountId: cachedOwner,
+          deviceId: legacyId,
+        );
+        if (!current()) return;
+      }
+      var deviceId = owner?.deviceId;
+      if (owner?.accountId != userId) {
+        // Clear the previous binding BEFORE switching the durable owner.
+        // A restart on either side can then repeat this reconciliation.
+        if (owner != null) {
+          _deviceRegistry.owner = null;
+          await _forgetCurrentDeviceBinding(keepOwner: true);
+          if (!current()) return;
+        }
+        deviceId = await _store.changeDeviceOwner(
           userId,
           keepOthers: PlatformFeatures.identityPerAccount,
-        ),
-      );
-      if (profile?.userId != userId) return;
-      if (owner != null) await _forgetCurrentDeviceBinding();
+        );
+        if (!current()) return;
+      }
+      if (deviceId == null) {
+        // A bare legacy identifier does not establish an account. Only a
+        // successful GET under this session may adopt it.
+        if (owner == null && legacyId != null) {
+          _deviceRegistry.legacyBinding = (account: userId, device: legacyId);
+          // Retain the last recorded identifier if the list is unavailable.
+          // Do not enroll, move, use or delete it before confirmation.
+          _deviceRegistry.bindingUnknown = true;
+        }
+        if (owner != null || (retry && legacyId == null)) {
+          _deviceRegistry.bindingUnknown = false;
+        }
+        return;
+      }
+      _deviceRegistry.bindingUnknown = false;
+      _deviceRegistry.owner = (accountId: userId, deviceId: deviceId);
+      if (currentDeviceId == deviceId) return;
+      currentDeviceId = deviceId;
+      await _safe<void>(_persistBoundDeviceId(deviceId));
+    } catch (_) {
+      if (!current()) return;
+      _deviceRegistry.bindingUnknown = true;
+      currentDeviceId = null;
     }
-    if (deviceId == null || currentDeviceId != null) return;
-    currentDeviceId = deviceId;
-    _rememberDeviceOwner();
-    await _safe<void>(_store.saveCurrentDeviceId(deviceId));
   }
 
-  Future<void> _forgetCurrentDeviceBinding() async {
-    _forgetDeviceOwner();
+  Future<void> _forgetCurrentDeviceBinding({bool keepOwner = false}) async {
+    if (!keepOwner) _forgetDeviceOwner();
     currentDeviceId = null;
     _amneziaWgProfile = null;
     realDeviceLocation = null;
@@ -76,8 +223,56 @@ extension DeviceFlow on AppController {
     final abandoned = isLocationMigrationActive;
     _migration.clear();
     if (abandoned) _noteLocationMigrationEndedWithoutReconnect();
-    await _safe<void>(_store.clearCurrentDeviceId());
+    if (keepOwner) {
+      await _store.clearCurrentDeviceId();
+    } else {
+      await _safe<void>(_store.clearCurrentDeviceId());
+    }
     await _safe<void>(_store.clearLocationMigration());
+  }
+
+  /// The service only recognizes a device by the key of the enrolling
+  /// protocol. Commit the first request before sending it. A timeout, a
+  /// cancelled command or an interrupted write of the id must leave enough
+  /// evidence to retry with that same key, even after restarting.
+  Future<T?> _requestEnrollment<T>({
+    required VpnProtocol protocol,
+    required String locationId,
+    required bool Function() current,
+    required Future<T> Function() send,
+    bool Function()? destinationAllowed,
+  }) {
+    if (destinationAllowed?.call() == false) return Future<T?>.value();
+    if (currentDeviceId != null) return _requestDeviceMove(send);
+    final userId = profile!.userId;
+    final request = (protocol: protocol, locationId: locationId);
+    return _requestDeviceMove<T?>(() async {
+      final previous = await _store.beginDeviceEnrollment(userId, request);
+      if (!current() || profile?.userId != userId || currentDeviceId != null) {
+        return null;
+      }
+      if (previous != null && previous.protocol != protocol) {
+        // A concurrent preparation reached the protected record first.
+        // Only a connection that reconciled its answer may change family.
+        throw StateError('Unresolved device enrollment');
+      }
+      if (destinationAllowed?.call() == false) {
+        // Only a marker just created here is known never to have been sent.
+        if (previous == null) {
+          await _safe<void>(_store.clearDeviceEnrollment(userId));
+        }
+        return null;
+      }
+      try {
+        return await send();
+      } on ApiException catch (error) {
+        // A refusal of a retry does not disprove an earlier enrollment.
+        if (_refusedByService(error) && previous == null) {
+          await _safe<void>(_store.clearDeviceEnrollment(userId));
+        }
+        rethrow;
+      }
+    });
   }
 
   /// Sends a request that enrolls this PC or can move its device to another
@@ -86,10 +281,7 @@ extension DeviceFlow on AppController {
   Future<T> _requestDeviceMove<T>(Future<T> Function() request) async {
     final deviceId = currentDeviceId;
     final evidence = _deviceRegistry.serverEvidence;
-    final unanswered = _deviceRegistry.unansweredEnrollmentFor;
-    if (deviceId == null) {
-      _deviceRegistry.unansweredEnrollmentFor = profile?.userId;
-    } else {
+    if (deviceId != null) {
       _deviceRegistry.serverEvidence = DeviceServerEvidence.uncertain;
     }
     final answer = Future.sync(request);
@@ -101,9 +293,7 @@ extension DeviceFlow on AppController {
       return await answer;
     } on ApiException catch (error) {
       if (_refusedByService(error) && currentDeviceId == deviceId) {
-        _deviceRegistry
-          ..serverEvidence = evidence
-          ..unansweredEnrollmentFor = unanswered;
+        _deviceRegistry.serverEvidence = evidence;
       }
       rethrow;
     } finally {
@@ -131,11 +321,7 @@ extension DeviceFlow on AppController {
     currentDeviceId = deviceId;
     _rememberDeviceOwner();
     _confirmDeviceServer(location);
-    try {
-      await _store.saveCurrentDeviceId(deviceId);
-    } catch (_) {
-      _deviceRegistry.unsavedDeviceId = deviceId;
-    }
+    await _safe<void>(_persistBoundDeviceId(deviceId));
     return _isCurrentSession(sessionEpoch, userId) &&
         currentDeviceId == deviceId &&
         !_isRevokingCurrentDevice;
@@ -188,6 +374,13 @@ extension DeviceFlow on AppController {
         !isLoadingDevices &&
         !_subscriptionApiBlocked) {
       unawaited(refreshDevices());
+    }
+  }
+
+  void _clearResolvedDeviceLimit() {
+    if (deviceEnrollmentIssue?.kind == DeviceEnrollmentIssueKind.deviceLimit &&
+        devices.length < deviceLimit) {
+      deviceEnrollmentIssue = null;
     }
   }
 
@@ -258,23 +451,88 @@ extension DeviceFlow on AppController {
     try {
       final deviceList = await _api.devices(token);
       if (!current()) return;
+      final previousPlaces = deviceLimit - devices.length;
       deviceLimit = deviceList.limit;
       devices = deviceList.devices;
-      final missing = currentDeviceId;
-      if (missing != null && _deviceRegistry.current == null) {
-        if (_deviceRegistry.unansweredRemoval == missing &&
-            _deviceRevocationCommand == null &&
-            !isConnectionBusy &&
-            !requiresExplicitDisconnect) {
-          // The removal the user asked for here was carried out: sent again,
-          // it ends with the local cleanup. A tunnel or a kill switch that
-          // is still up stays until the user ends it.
-          devicesReachable = true;
-          unawaited(_revokeDeviceById(missing));
+      // Protected storage can recover while this session remains open.
+      // Reconcile only against a fresh authenticated list. A second
+      // failure leaves irreversible actions disabled.
+      if (userId != null &&
+          _deviceRegistry.bindingUnknown &&
+          _deviceRegistry.legacyBinding == null) {
+        await _recallDevice(userId, retry: true);
+        mutationEpoch = _deviceRegistry.mutationEpoch;
+        if (!current()) return;
+        if (_deviceRegistry.bindingUnknown &&
+            _deviceRegistry.legacyBinding == null) {
+          deviceErrorMessage = AppController._deviceStorageError;
           return;
         }
+      }
+      final uncertain = _deviceRegistry.uncertainRevocations;
+      for (final entry in uncertain.entries.toList()) {
+        if (entry.key.$1 != userId) continue;
+        if (!devices.any((device) => device.deviceId == entry.key.$2)) {
+          _deviceRegistry.revokedAt[entry.key] = entry.value;
+        }
+        uncertain.remove(entry.key);
+      }
+      final legacy = _deviceRegistry.legacyBinding;
+      if (legacy != null && legacy.account == userId) {
+        if (devices.any((device) => device.deviceId == legacy.device)) {
+          currentDeviceId = legacy.device;
+          mutationEpoch = _deviceRegistry.mutationEpoch;
+        } else {
+          await _store.clearCurrentDeviceId();
+          if (!current()) return;
+          currentDeviceId = null;
+          mutationEpoch = _deviceRegistry.mutationEpoch;
+        }
+        _deviceRegistry.legacyBinding = null;
+        _deviceRegistry.bindingUnknown = false;
+      }
+      final removals = _deviceRegistry.removals;
+      final pending = removals.pending[userId];
+      final missing = currentDeviceId;
+      if (userId != null &&
+          pending != null &&
+          missing == null &&
+          !removals.removed.contains(userId) &&
+          !devices.any((device) => device.deviceId == pending) &&
+          _deviceRevocationCommand == null) {
+        // The server carried out the request. Keep the cleanup obligation
+        // across a live tunnel, an explicit stop and a window restart.
+        removals.removed.add(userId);
+        await _saveDeviceRemovals();
+        if (!current()) return;
+      }
+      if (missing != null && _deviceRegistry.current == null) {
+        if (_isRevokingCurrentDevice) return;
         final owner = await _enrolledDevice();
         if (!current()) return;
+        if (userId != null &&
+            (owner?.accountId == userId || pending == missing) &&
+            _profiles.release?.deviceId != missing) {
+          removals.removed.add(userId);
+          if (!await _saveDeviceRemovals()) {
+            // Preserve the durable owner and binding so the next launch
+            // can still verify their absence and retry this write.
+            if (!current()) return;
+            currentDeviceId = null;
+            _deviceRegistry.bindingUnknown = true;
+            deviceErrorMessage = AppController._localCleanupWarningMessage;
+            if (removals.deferredReadable) {
+              removals.deferred.add(userId);
+              await _safe<void>(
+                _store.saveDeferredDeviceRemovals(removals.deferred),
+              );
+            }
+            return;
+          }
+          if (!current()) return;
+          await _safe<void>(_store.clearDeviceEnrollment(userId));
+          if (!current()) return;
+        }
         // The device may have been removed from another client while this
         // application was still open. Do not keep using its revoked logical
         // id for OpenVPN enrollment or location checks.
@@ -287,15 +545,12 @@ extension DeviceFlow on AppController {
           // It held only the AmneziaWG profile this PC gave back: nobody
           // removed this PC from the account.
           await _settleAmneziaWgRelease(missing);
-        } else if (owner?.accountId == userId) {
-          await _rememberDeviceRemoval();
         }
         if (!current()) return;
       }
-      if (devices.isEmpty) {
-        _deviceRegistry
-          ..unansweredEnrollmentFor = null
-          ..unansweredAmneziaWg = null;
+      if (pending != null && !isConnectionBusy) {
+        await _finishDeferredDeviceRemoval();
+        if (!current()) return;
       }
       if (currentDeviceId != null) {
         _rememberDeviceOwner();
@@ -320,6 +575,16 @@ extension DeviceFlow on AppController {
       );
       if (!current()) return;
       devicesReachable = true;
+      // Listeners must see the selection that belongs to this inventory,
+      // even when no background profile preparation follows the refresh.
+      _restoreStealthSelection();
+      // The GET accompanying a refusal can still show the same spare places
+      // as before it. Keep the refusal until a place actually opens up or
+      // a subsequent refresh confirms capacity after the attempt.
+      if (!isConnectionCommandRunning ||
+          deviceLimit - devices.length > previousPlaces) {
+        _clearResolvedDeviceLimit();
+      }
       _traceControllerPhase(
         'devices',
         'device_catalogue_refresh',
@@ -353,15 +618,35 @@ extension DeviceFlow on AppController {
     final running = _deviceRevocationCommand;
     if (running != null) {
       if (revokingDeviceId == deviceId) return running;
-      return running
+      final epoch = _session.epoch;
+      final userId = profile?.userId;
+      final local = currentDeviceId == deviceId;
+      if (local) _joinSharedStop(_StopReason.localCleanup);
+      final queued = running
           .then<void>((_) {}, onError: (Object _) {})
-          .then((_) => _revokeDeviceById(deviceId));
+          .then<DeviceRevocationResult>((_) {
+            if (!_isCurrentSession(epoch, userId) ||
+                (currentDeviceId == deviceId) != local) {
+              return DeviceRevocationResult.failed;
+            }
+            return _revokeDeviceById(deviceId);
+          });
+      return local ? queued.whenComplete(_leaveSharedStop) : queued;
     }
-    if (_disposed || _session.isSigningOut || _isInstallingUpdate) {
+    if (_disposed ||
+        _session.isSigningOut ||
+        _deviceRegistry.cleanup != null ||
+        _isInstallingUpdate) {
+      return Future.value(DeviceRevocationResult.failed);
+    }
+    if (_deviceRegistry.bindingUnknown) {
+      deviceErrorMessage = AppController._deviceStorageError;
+      _notify();
       return Future.value(DeviceRevocationResult.failed);
     }
     // Reserve the native lifecycle before reading the token or issuing DELETE.
     final revokingCurrentDevice = deviceId == currentDeviceId;
+    if (revokingCurrentDevice) _joinSharedStop(_StopReason.localCleanup);
     _isRevokingCurrentDevice = revokingCurrentDevice;
     revokingDeviceId = deviceId;
     final completion = Completer<DeviceRevocationResult>();
@@ -378,6 +663,8 @@ extension DeviceFlow on AppController {
       } catch (error, stackTrace) {
         completion.completeError(error, stackTrace);
       } finally {
+        if (revokingCurrentDevice) _leaveSharedStop();
+        _deviceStopPending = false;
         _isRevokingCurrentDevice = false;
         _deviceRevocationCommand = null;
         revokingDeviceId = null;
@@ -403,21 +690,27 @@ extension DeviceFlow on AppController {
       if (interrupted) await _settleInterruptedConnection();
       return DeviceRevocationResult.failed;
     }
+    // Quit must wait even while the journal of the accepted removal is
+    // being saved, before the native disconnect can be sent.
+    _deviceStopPending =
+        revokingCurrentDevice && PlatformFeatures.interfaceDrivesDisconnect;
     if (_isCurrentSession(sessionEpoch, userId)) {
       _deviceRegistry.invalidateSnapshots();
+      if (userId != null) {
+        _deviceRegistry.revokedAt[(userId, deviceId)] =
+            _deviceRegistry.mutationEpoch;
+      }
       // The server's confirmed outcome cannot be undone by a disk or native
       // cleanup failure. Update the visible account list immediately.
       _deviceRegistry.removeLocally(deviceId);
-      // A place is free again. Until then, the card of a connection refused
-      // at the device limit keeps saying why.
-      deviceEnrollmentIssue = null;
+      _clearResolvedDeviceLimit();
       _notify();
     }
     if (!revokingCurrentDevice) return DeviceRevocationResult.revoked;
     // The server no longer accepts this PC's identity, whatever happened to
     // the session while the request was in flight: its tunnel, identity and
     // binding are cleaned up, and the state settled, in every case.
-    final cleanedUp = await _forgetRevokedLocalDevice(deviceId);
+    final cleanedUp = await _forgetRevokedLocalDevice(deviceId, userId!);
     if (cleanedUp) return DeviceRevocationResult.revoked;
     if (_isCurrentSession(sessionEpoch, userId)) {
       deviceErrorMessage = AppController._localCleanupWarningMessage;
@@ -469,7 +762,7 @@ extension DeviceFlow on AppController {
   }) async {
     final token = await _safe(_accessToken());
     if (!_isCurrentSession(sessionEpoch, userId)) return false;
-    if (profile == null || token == null) {
+    if (profile == null || token == null || userId == null) {
       deviceErrorMessage =
           'Connectez-vous à votre compte pour gérer vos appareils.';
       _notify();
@@ -478,6 +771,51 @@ extension DeviceFlow on AppController {
     deviceErrorMessage = null;
     _pendingSignIn = null;
     _notify();
+    final removals = _deviceRegistry.removals;
+    final removingLocal = _isRevokingCurrentDevice;
+    final alreadyPending = removals.pending[userId] == deviceId;
+    var uncertainEnrollment = false;
+    if (!removingLocal &&
+        currentDeviceId == null &&
+        !removals.removed.contains(userId)) {
+      // The service may already have published our first device even if
+      // the POST answer never reaches us. A DELETE on that row must also
+      // protect against a later automatic enrollment under a different key.
+      try {
+        final enrollment = await _store.pendingDeviceEnrollment(userId);
+        if (!_isCurrentSession(sessionEpoch, userId)) return false;
+        uncertainEnrollment = enrollment != null && currentDeviceId == null;
+      } catch (_) {
+        deviceErrorMessage = AppController._deviceStorageError;
+        _notify();
+        return false;
+      }
+    }
+    void undoIntent() {
+      if (uncertainEnrollment) {
+        removals.provisional.remove(userId);
+        removals.removed.remove(userId);
+      } else {
+        removals.pending.remove(userId);
+      }
+    }
+
+    final newIntent = (removingLocal && !alreadyPending) || uncertainEnrollment;
+    if (newIntent) {
+      if (uncertainEnrollment) {
+        removals.provisional.add(userId);
+        removals.removed.add(userId);
+      } else {
+        removals.pending[userId] = deviceId;
+      }
+      if (!await _saveDeviceRemovals()) {
+        undoIntent();
+        deviceErrorMessage = AppController._deviceStorageError;
+        _notify();
+        return false;
+      }
+      if (!_isCurrentSession(sessionEpoch, userId)) return false;
+    }
     try {
       _deviceRegistry.invalidateSnapshots();
       await _api.revokeDevice(token: token, deviceId: deviceId);
@@ -490,16 +828,22 @@ extension DeviceFlow on AppController {
         // client.
         return true;
       }
+      if (newIntent && error is ApiException && _refusedByService(error)) {
+        undoIntent();
+        await _saveDeviceRemovals();
+      }
       if (!_isCurrentSession(sessionEpoch, userId)) return false;
+      if (!removingLocal &&
+          (error is! ApiException || !_refusedByService(error))) {
+        _deviceRegistry.invalidateSnapshots();
+        _deviceRegistry.uncertainRevocations[(userId, deviceId)] =
+            _deviceRegistry.mutationEpoch;
+      }
       if (error is ApiException &&
           error.isUnauthorized &&
           !_hasLocalApiCause(error)) {
         await _expireLocalSession();
         return false;
-      }
-      if (deviceId == currentDeviceId &&
-          (error is! ApiException || !_refusedByService(error))) {
-        _deviceRegistry.unansweredRemoval = deviceId;
       }
       deviceErrorMessage = 'Cet appareil n’a pas pu être retiré. Vérifiez votre connexion puis réessayez.';
       _notify();
@@ -507,11 +851,67 @@ extension DeviceFlow on AppController {
     }
   }
 
+  Future<bool> _eraseDeviceIdentity() async {
+    var succeeded = true;
+    for (final erase in [
+      _wireguard.resetIdentity,
+      // A temporarily absent runtime does not establish that the account's
+      // protected key has been erased.
+      _wireguard.resetAmneziaWgIdentity,
+      _openVpn.deleteProfile,
+    ]) {
+      try {
+        await erase();
+      } catch (_) {
+        succeeded = false;
+      }
+    }
+    return succeeded;
+  }
+
+  /// Never erase a replacement device's keys, or the keys of the account
+  /// that signed in while the removal was pending.
+  Future<void> _finishDeferredDeviceRemoval() async {
+    final running = _deviceRegistry.cleanup;
+    if (running != null) return running;
+    final account = profile?.userId;
+    final removals = _deviceRegistry.removals;
+    if (account == null ||
+        !removals.removed.contains(account) ||
+        !removals.pending.containsKey(account) ||
+        currentDeviceId != null ||
+        _deviceRegistry.bindingUnknown ||
+        _nativeOwnedByAnotherUser ||
+        _runtimeVerificationPending ||
+        activeProtocol != null ||
+        requiresExplicitDisconnect ||
+        restartsOnDemand ||
+        _isRevokingCurrentDevice ||
+        _disposed) {
+      return;
+    }
+    final completion = Completer<void>();
+    _deviceRegistry.cleanup = completion.future;
+    try {
+      if (await _eraseDeviceIdentity()) {
+        removals.pending.remove(account);
+        if (await _saveDeviceRemovals()) return;
+      }
+      deviceErrorMessage = AppController._localCleanupWarningMessage;
+    } finally {
+      _deviceRegistry.cleanup = null;
+      completion.complete();
+    }
+  }
+
   /// Stops both tunnels, erases this PC's WireGuard identity and OpenVPN
   /// profile, then forgets the binding of the revoked [deviceId]. The final
   /// VPN state is the native one, read again: never a leftover
   /// `disconnecting`. Returns whether every local step succeeded.
-  Future<bool> _forgetRevokedLocalDevice(String deviceId) async {
+  Future<bool> _forgetRevokedLocalDevice(
+    String deviceId,
+    String account,
+  ) async {
     var cleanupFailed = false;
     Future<void> cleanup(Future<void> Function() action) async {
       try {
@@ -521,6 +921,11 @@ extension DeviceFlow on AppController {
       }
     }
 
+    final removals = _deviceRegistry.removals;
+    removals.removed.add(account);
+    // The pending intent already survives a restart. Confirm it before
+    // clearing the owner, even if key deletion has to be retried later.
+    await _saveDeviceRemovals();
     _noteUserStop();
     _cancelStartupAutoConnect();
     _cancelAutomaticReconnect();
@@ -530,28 +935,29 @@ extension DeviceFlow on AppController {
     );
     await _endCancelledCommand(running);
     if (_disposed) return false;
-    _killSwitchReleaseRefused = false;
-    await cleanup(_disconnectActiveTunnel);
-    await cleanup(_wireguard.resetIdentity);
-    if (currentDeviceHasAmneziaWgProfile || _amneziaWgRuntimeAvailable) {
-      await cleanup(_wireguard.resetAmneziaWgIdentity);
-    }
-    await cleanup(_openVpn.deleteProfile);
+    await cleanup(() => _disconnectActiveTunnel(explicit: true));
+    if (!cleanupFailed && !await _eraseDeviceIdentity()) cleanupFailed = true;
     // No command can begin while this device is being removed, so this
     // read settles the state the invalidation above left in `disconnecting`.
-    await _restoreNetworkStateAfterFailedDisconnect(activeProtocol);
+    await _restoreNetworkStateAfterFailedDisconnect(
+      activeProtocol,
+      beforeStop: _sharedStop?.beforeStop,
+    );
     if (_disposed) return false;
     errorMessage = killSwitchReleaseNotice ?? errorMessage;
     if (currentDeviceId == null || currentDeviceId == deviceId) {
-      _forgetDeviceOwner();
+      _deviceRegistry.owner = null;
+      await cleanup(_store.clearDeviceOwner);
+      await cleanup(() => _store.clearDeviceEnrollment(account));
       currentDeviceId = null;
       _amneziaWgProfile = null;
       realDeviceLocation = null;
       await cleanup(_store.clearCurrentDeviceId);
-      await _rememberDeviceRemoval();
     }
     _migration.clear();
     await cleanup(_store.clearLocationMigration);
+    if (!cleanupFailed) removals.pending.remove(account);
+    if (!await _saveDeviceRemovals()) cleanupFailed = true;
     if (!_disposed) _notify();
     return !cleanupFailed;
   }
@@ -595,15 +1001,26 @@ extension DeviceFlow on AppController {
 
   Future<DeviceForgetResult> _signOutAndForgetDevice() async {
     final activeProfile = profile;
+    final epoch = _session.epoch;
     if (_disposed ||
         _session.isSigningOut ||
         _session.isExpiring ||
+        _deviceRegistry.cleanup != null ||
         _isInstallingUpdate ||
         activeProfile == null ||
         runtimeOwnedByAnotherUser) {
       return DeviceForgetResult.failed;
     }
+    if (_deviceRegistry.bindingUnknown) {
+      deviceErrorMessage = AppController._deviceStorageError;
+      _notify();
+      return DeviceForgetResult.failed;
+    }
     if (currentDeviceId == null) await _endFirstEnrollment();
+    final account = activeProfile.userId;
+    if (!_isCurrentSession(epoch, account) || _deviceRegistry.bindingUnknown) {
+      return DeviceForgetResult.failed;
+    }
     final deviceId = currentDeviceId;
     var localCleanupFailed = false;
     if (deviceId != null) {
@@ -618,40 +1035,67 @@ extension DeviceFlow on AppController {
       await _safe<void>(
         _runConnectionCommand(
           (operationId) async {
-            ran = true;
+            bool current() =>
+                _isCurrentSession(epoch, account) &&
+                _acceptConnectionOperation(operationId) &&
+                currentDeviceId == null &&
+                !_deviceRegistry.bindingUnknown;
+            // A request whose answer was lost can still occupy a place
+            // on the account. Never silently enroll a replacement key.
+            final removals = _deviceRegistry.removals;
+            removals.provisional.remove(account);
+            removals.removed.add(account);
+            deviceErrorMessage = null;
+            final saved = await _saveDeviceRemovals();
+            if (!saved || !current()) {
+              await _restoreNetworkStateAfterFailedDisconnect(
+                activeProtocol ?? _retainedProtectionProtocol,
+                operationId: operationId,
+                beforeStop: _sharedStop?.beforeStop,
+              );
+              if (!saved && current()) {
+                deviceErrorMessage = AppController._deviceStorageError;
+                _notify();
+              }
+              return;
+            }
             _noteUserStop();
             _cancelAutomaticReconnect();
             _migration.reconnectProtocol = null;
             var cleanupFailed = false;
-            _killSwitchReleaseRefused = false;
             try {
-              await _disconnectActiveTunnel();
+              await _disconnectActiveTunnel(explicit: true);
             } catch (_) {
               cleanupFailed = true;
             }
             await _restoreNetworkStateAfterFailedDisconnect(
               activeProtocol ?? _retainedProtectionProtocol,
               operationId: operationId,
+              beforeStop: _sharedStop?.beforeStop,
             );
+            if (!current()) return;
             // An identity is erased only once its tunnel is confirmed down.
             if (!cleanupFailed && vpnStatus == VpnStatus.disconnected) {
-              _forgetDeviceOwner();
-              for (final erase in [
-                _wireguard.resetIdentity,
-                if (_amneziaWgRuntimeAvailable)
-                  _wireguard.resetAmneziaWgIdentity,
-                _openVpn.deleteProfile,
-              ]) {
-                try {
-                  await erase();
-                } catch (_) {
-                  cleanupFailed = true;
+              try {
+                await _store.clearDeviceOwner();
+                if (!current()) return;
+                // This journal can only be replayed with the original keys.
+                await _store.clearDeviceEnrollment(account);
+              } catch (_) {
+                if (current()) {
+                  deviceErrorMessage = AppController._deviceStorageError;
+                  _notify();
                 }
+                return;
               }
+              if (!current()) return;
+              _deviceRegistry.owner = null;
+              cleanupFailed = !await _eraseDeviceIdentity();
             } else {
               cleanupFailed = true;
             }
             localCleanupFailed = cleanupFailed;
+            ran = true;
           },
           initialState: VpnStatus.disconnecting,
           // Like the revocation of this device, this stop is not cancellable.
@@ -661,7 +1105,7 @@ extension DeviceFlow on AppController {
       if (!ran) return DeviceForgetResult.failed;
     }
     if (_disposed) return DeviceForgetResult.failed;
-    if (profile?.userId == activeProfile.userId) await signOut();
+    if (profile?.userId == activeProfile.userId) await _signOut();
     if (_disposed) return DeviceForgetResult.failed;
     final signedOut = profile == null;
     if (localCleanupFailed && errorMessage == null) {
@@ -678,6 +1122,12 @@ extension DeviceFlow on AppController {
 
   Future<void> _signOut() async {
     if (_session.isSigningOut || _disposed || _isInstallingUpdate) return;
+    final sharedStop = _sharedStop;
+    final beforeStop = sharedStop?.beforeStop ?? trafficSampleKey;
+    final foreignAtRequest = usesAnotherAccountsVpn;
+    final cancelling = _connectionCommandCancellable;
+    final displayed = _displayedTunnel;
+    final lastSeen = _lastVisibleLocalTunnel;
     final clock = Stopwatch()..start();
     _session.isSigningOut = true;
     _cancelStartupAutoConnect();
@@ -714,33 +1164,80 @@ extension DeviceFlow on AppController {
       await _endCancelledCommand(running);
       final revocation = _deviceRevocationCommand;
       if (revocation != null) await _safe<DeviceRevocationResult>(revocation);
+      await _deviceRegistry.cleanup;
+      // A joined operation may have already stopped the original VPN, or
+      // been refused. The account transition must never issue a second stop.
+      var preserveSharedVpn =
+          foreignAtRequest ||
+          usesAnotherAccountsVpn ||
+          sharedStop?.release != null;
       final protocolToDisconnect = _runtimeVerificationPending
           ? null
           : await _protocolRequiringDisconnect();
       if (protocolToDisconnect != null &&
           PlatformFeatures.sharedVpnConfiguration) {
-        await _networkProtectionOwner();
+        final lastOwner = await _networkProtectionOwner();
+        // A failed snapshot may leave only a presence bit. That cannot
+        // authorize a sign-out to stop a VPN shared by other Mac users.
+        preserveSharedVpn =
+            preserveSharedVpn ||
+            usesAnotherAccountsVpn ||
+            AppController._nativeOwners.any(
+              (owner) => _nativeProtectionStates[owner] == null,
+            ) ||
+            (lastOwner != null &&
+                lastOwner.nativeOwner != protocolToDisconnect.nativeOwner);
       }
-      if (!usesAnotherAccountsVpn) _noteUserStop();
-      if (protocolToDisconnect != null && usesAnotherAccountsVpn) {
+      if (!preserveSharedVpn) _noteUserStop();
+      if (preserveSharedVpn) {
         // macOS: the VPN of another account of this Mac, which only an
         // explicit Disconnect stops from here.
-        await _loadTunnelState(observationOnly: true);
+        await _loadTunnelState(observationOnly: true, beforeStop: beforeStop);
       } else if (protocolToDisconnect != null) {
+        // The last observation could still be idle when sign-out began.
+        // Quit must wait for this newly discovered tunnel or rule too.
+        if (PlatformFeatures.interfaceDrivesDisconnect && !_disposed) {
+          _transitionConnection(null, VpnStatus.disconnecting);
+          _notify();
+        }
         _killSwitchReleaseRefused = false;
         try {
-          if (_disconnectUnconfirmed) {
+          if (PlatformFeatures.protocolsShareSession) {
+            // A sign-out is local, even during a prior cancellation. Ask
+            // for one owner-checked stop across both possible families.
+            await _disconnectProtocol(
+              protocolToDisconnect,
+              shared: _SharedStop(
+                _StopScope.local,
+                displayed,
+                beforeStop,
+                lastSeen: lastSeen,
+                cancelling: cancelling,
+              ),
+            );
+            await _confirmNativeDisconnect();
+          } else if (_disconnectUnconfirmed) {
             await _disconnectActiveTunnel();
           } else {
             await _disconnectProtocol(protocolToDisconnect);
           }
           _markNativeDisconnected();
         } catch (_) {
-          await _restoreNetworkStateAfterFailedDisconnect(protocolToDisconnect);
+          await _restoreNetworkStateAfterFailedDisconnect(
+            protocolToDisconnect,
+            beforeStop: beforeStop,
+          );
         }
       } else if (!_runtimeVerificationPending) {
-        await _restoreNetworkStateAfterFailedDisconnect(null);
+        await _restoreNetworkStateAfterFailedDisconnect(
+          null,
+          beforeStop: beforeStop,
+        );
       }
+      if (!preserveSharedVpn) await _finishDeferredDeviceRemoval();
+      // Account switches can replace the last owner evidence, especially
+      // on platforms retaining one device. Retry the withdrawal first.
+      if (_deviceRegistry.removals.needsWrite) await _saveDeviceRemovals();
       try {
         // A local sign-in write already in progress must finish before the
         // sign-out clear. Otherwise its late completion could restore a token.
@@ -754,7 +1251,13 @@ extension DeviceFlow on AppController {
       }
       currentDeviceId = null;
       _amneziaWgProfile = null;
-      await _safe<void>(_store.clearCurrentDeviceId());
+      _deviceRegistry.legacyBinding = null;
+      try {
+        await _store.clearCurrentDeviceId();
+        _deviceRegistry.bindingUnknown = false;
+      } catch (_) {
+        _deviceRegistry.bindingUnknown = true;
+      }
       profile = null;
       devices = const [];
       revokingDeviceId = null;

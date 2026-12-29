@@ -11,21 +11,40 @@ struct WireGuardPeerStats: Equatable {
     var tx: UInt64 = 0
     var rx: UInt64 = 0
     var handshake: UInt64 = 0
+    var handshakeNanoseconds: UInt32 = 0
+    var receivedIPPackets: UInt64 = 0
     /// Sends the system refused, which `tx` does not count.
     var refused: UInt64 = 0
 
-    init(tx: UInt64 = 0, rx: UInt64 = 0, handshake: UInt64 = 0, refused: UInt64 = 0) {
+    init(tx: UInt64 = 0, rx: UInt64 = 0, handshake: UInt64 = 0, refused: UInt64 = 0,
+         receivedIPPackets: UInt64 = 0) {
         self.tx = tx
         self.rx = rx
         self.handshake = handshake
         self.refused = refused
+        self.receivedIPPackets = receivedIPPackets
     }
 
     init(_ status: EngineStatus) {
         tx = status.txBytes
         rx = status.rxBytes
         handshake = status.handshake
+        handshakeNanoseconds = status.lastHandshakeNanoseconds
+        receivedIPPackets = status.receivedIPPackets
         refused = status.refusedSends
+    }
+
+    func sameHandshake(as other: WireGuardPeerStats) -> Bool {
+        handshake == other.handshake && handshakeNanoseconds == other.handshakeNanoseconds
+    }
+
+    /// A clock correction can put a real exchange in the future. Only an
+    /// exchange in the current second has zero age. Reports accept seven days.
+    func diagnosticHandshakeAgeMs(nowUnix: UInt64) -> Int64? {
+        guard handshake > 0, nowUnix >= handshake else { return nil }
+        let seconds = nowUnix - handshake
+        guard seconds <= 604_800 else { return nil }
+        return Int64(seconds * 1000)
     }
 }
 
@@ -46,7 +65,7 @@ struct WireGuardPeerHealth {
     /// says nothing about the peer: the return of the network settles it.
     mutating func observe(_ current: WireGuardPeerStats, networkAvailable: Bool = true, nowMs: UInt64) -> Bool {
         if current.handshake == 0 { return false }
-        if !initialized || current.handshake != previous.handshake ||
+        if !initialized || !current.sameHandshake(as: previous) ||
             current.rx != previous.rx || current.tx < previous.tx {
             pending = false
             stalled = false

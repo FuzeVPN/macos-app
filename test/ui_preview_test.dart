@@ -14,6 +14,7 @@ import 'package:fuzevpn_macos/main.dart';
 import 'package:intl/intl.dart' show DateFormat;
 
 import 'connection_ux_test.dart' show ConnectionUxController;
+import 'support/material_fonts.dart';
 
 class _PreviewController extends ConnectionUxController {
   String previewSubscriptionState = 'active';
@@ -192,8 +193,7 @@ void main() {
         'Segoe UI': 'C:/Windows/Fonts/segoeui.ttf',
         'Roboto': 'C:/Windows/Fonts/segoeui.ttf',
         'Tahoma': 'C:/Windows/Fonts/tahoma.ttf',
-        'MaterialIcons':
-            '.toolchain/flutter/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
+        'MaterialIcons': materialIconsFont().path,
       }.entries) {
         final file = File(entry.value);
         if (!await file.exists()) continue;

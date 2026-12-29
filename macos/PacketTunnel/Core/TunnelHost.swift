@@ -62,6 +62,10 @@ protocol TunnelHost: AnyObject {
     /// addresses, keys, profile text or system error strings.
     func trace(area: String, event: String, code: String?)
 
+    /// Withdraw a stopped WireGuard tunnel before its relay finishes closing.
+    /// The caller still serializes observations and engine replacements.
+    func engineReleasedTunnel(owner: TunnelOwner)
+
     /// An engine stopped without being asked to (peer loss is not a stop).
     /// The provider keeps the session in standby when the kill switch is on,
     /// and otherwise cancels it with `error`. It acts later, on its work
@@ -78,6 +82,52 @@ protocol TunnelHost: AnyObject {
 
     /// Whether a physical network is available, whatever it can reach.
     func isPhysicalNetworkAvailable() -> Bool
+}
+
+/// The synchronous commit point on the provider's work queue. Neither a
+/// delayed stop nor a rejected standby may leave a tunnel advertised or
+/// let its successor start. The old owner keeps its protection on a stop
+/// failure (Core detaches the packet bridge even in that case).
+enum EngineHandoff {
+    /// State of a spontaneous shutdown while the relay is closing. The
+    /// provider owns the locks and increments its serial on every transition.
+    struct Interruption {
+        private var withdrawnAt: UInt64?
+
+        mutating func withdraw(stopped: TunnelOwner, owner: TunnelOwner, serial: inout UInt64,
+                               phase: inout TunnelPhase, running: inout Bool,
+                               healthy: inout Bool?, unrouted: inout Bool) {
+            guard owner == stopped, phase == .tunnel, running else { return }
+            serial &+= 1
+            withdrawnAt = serial
+            phase = .connecting
+            running = false
+            healthy = nil
+            unrouted = false
+        }
+
+        func pending(serial: UInt64, phase: TunnelPhase) -> Bool {
+            withdrawnAt == serial && phase == .connecting
+        }
+    }
+
+    /// Before standby, the relay is already needed to reach the API.
+    static func canOfferRelay(in phase: TunnelPhase) -> Bool { phase != .tunnel }
+
+    static func prepare(
+        from previous: TunnelOwner, to next: TunnelOwner,
+        publish: (TunnelOwner, TunnelPhase, Bool) -> Void,
+        stop: () -> Bool, configure: () -> Void, armStandby: () -> TunnelError?
+    ) -> TunnelError? {
+        if previous != .none { publish(previous, .connecting, false) }
+        let stopped = stop()
+        if stopped { configure() }
+        // The relay and recovery follow the phase even if macOS refuses
+        // the settings below. Only the next engine can publish .tunnel.
+        publish(stopped ? next : previous, .standby, false)
+        if let error = armStandby() { return error }
+        return stopped ? nil : TunnelError("tunnel_active")
+    }
 }
 
 /// One engine family inside the provider. The provider routes requests whose
@@ -97,9 +147,8 @@ protocol EngineController: AnyObject {
     /// up would let the next request meet an engine that is still changing.
     func handle(_ request: TunnelRequest) -> TunnelReply
 
-    /// Stops this controller's engine (no-op when none runs), keeping the
-    /// session. Called before another family takes the session and from
-    /// `stopTunnel`.
+    /// Stops this controller's engine at the end of the session. No new
+    /// engine may start on a timeout. Transfers use EngineHandoff instead.
     func stopEngine(completion: @escaping () -> Void)
 
     /// Whether this controller's engine currently runs.

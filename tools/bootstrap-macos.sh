@@ -77,12 +77,12 @@ fuze_require git curl shasum tar unzip
 
 # Host architecture as the Flutter tool sees it: Apple silicon even when this
 # shell runs under Rosetta (bin/internal/update_dart_sdk.sh does the same).
-if [[ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" == "1" ]]; then
+host_arch="$(fuze_host_arch)"
+go_host="$(fuze_go_arch "$host_arch")"
+if [[ "$host_arch" == arm64 ]]; then
   flutter_host="darwin-arm64"
-  go_host="arm64"
 else
   flutter_host="darwin-x64"
-  go_host="amd64"
 fi
 record_file="$FUZE_ROOT/build/flutter-artifact-pins.$flutter_host.json"
 downloads="$FUZE_TOOLCHAIN/downloads"
@@ -93,6 +93,9 @@ export FLUTTER_SUPPRESS_ANALYTICS=true
 export DART_SUPPRESS_ANALYTICS=true
 export GIT_TERMINAL_PROMPT=0
 export GOTOOLCHAIN=local
+if [[ "$offline" == 1 ]]; then
+  export GOPROXY=off GOSUMDB=off
+fi
 # These would select another engine build or storage host than the pinned one.
 unset FLUTTER_STORAGE_BASE_URL FLUTTER_PREBUILT_ENGINE_VERSION FLUTTER_REALM
 
@@ -102,7 +105,7 @@ unset FLUTTER_STORAGE_BASE_URL FLUTTER_PREBUILT_ENGINE_VERSION FLUTTER_REALM
 #   merge <record file> <pins file>
 fuze_flutter_artifacts() {
   /usr/bin/python3 -I - "$FUZE_PINS" "$@" <<'PY'
-import hashlib, json, os, shutil, subprocess, sys
+import hashlib, json, os, re, shutil, subprocess, sys
 
 DENYLIST_DEFAULT = ()
 
@@ -204,7 +207,7 @@ class Context(object):
         self.recorded_hashes = {}
         self.recorded_trees = {}
 
-    def fetch(self, artifact):
+    def validate_archive(self, artifact):
         name = artifact["name"]
         expected = artifact.get("hash")
         if artifact.get("algorithm", "SHA256") != "SHA256":
@@ -214,6 +217,13 @@ class Context(object):
                 "with --allow-unpinned-flutter-artifacts (see docs/development.md)." % name)
         if not valid_relative(name) or "/" in name:
             die("invalid artifact name: " + name)
+        if expected is not None and not re.fullmatch("[0-9a-f]{64}", expected):
+            die("invalid SHA-256 for " + name)
+
+    def fetch(self, artifact):
+        self.validate_archive(artifact)
+        name = artifact["name"]
+        expected = artifact.get("hash")
         path = os.path.join(self.downloads, name)
         if os.path.isfile(path) and not os.path.islink(path):
             actual = sha256_file(path)
@@ -381,6 +391,7 @@ class Context(object):
         groups = []
         index = {}
         for artifact in artifacts:
+            self.validate_archive(artifact)
             destination = artifact["destination"]
             if not valid_relative(destination):
                 die("invalid pinned artifact destination: " + destination)
@@ -393,9 +404,22 @@ class Context(object):
                 die("no pinned tree digest for the artifact destination " + destination)
             expected = digests[destination]
             target = os.path.join(cache_root, destination)
+            needs_archive_hash = any(a.get("hash") is None for a in members)
+            self.recorded_trees.pop(destination, None)
+            for artifact in members:
+                self.recorded_hashes.pop(artifact["name"], None)
             if expected is not None:
                 problem = tree_problem(target, expected)
                 if problem is None:
+                    if needs_archive_hash:
+                        self.measure_unpinned(destination, members, target)
+                    else:
+                        # A verified tree is sufficient without the original
+                        # downloads. Do not silently keep a contradictory
+                        # archive for the next cold/offline installation.
+                        for artifact in members:
+                            if os.path.lexists(os.path.join(self.downloads, artifact["name"])):
+                                self.fetch(artifact)
                     continue
                 if problem != "missing":
                     warn("Replacing %s with its pinned archives (%s)." % (destination, problem))
@@ -423,7 +447,7 @@ class Context(object):
             problem = tree_problem(target, verified)
             if problem is not None:
                 die("the artifact tree %s could not be verified (%s)." % (destination, problem))
-            if expected is None:
+            if expected is None or needs_archive_hash:
                 self.recorded_trees[destination] = actual
 
 
@@ -438,40 +462,59 @@ def host_artifacts(pins, flutter_root, host):
         die("no Flutter artifact pins for the host " + host)
     universal = list(sets["universal"])
     host_list = list(sets[host])
-    # Universal archives outside the engine directory must be the ones the
-    # pinned checkout names; every other archive belongs to the pinned engine.
-    universal_urls = {}
+    # Mirror FlutterSdk, MacOSEngineArtifacts and FontSubsetArtifacts in the
+    # pinned SDK's flutter_cache.dart. Several ZIPs populate one directory,
+    # in order. A matching tree alone can hide a missing archive entry.
+    base = "https://storage.googleapis.com/flutter_infra_release/flutter/%s/" % engine
+    universal_urls = {
+        "artifacts/engine/common": [base + "flutter_patched_sdk.zip", base + "flutter_patched_sdk_product.zip"],
+        "pkg/sky_engine": [base + "sky_engine.zip"],
+        "pkg/flutter_gpu": [base + "flutter_gpu.zip"],
+    }
     for destination, version_file in (("artifacts/material_fonts", "material_fonts.version"),
                                       ("artifacts/gradle_wrapper", "gradle_wrapper.version")):
         with open(os.path.join(internal, version_file)) as stream:
-            universal_urls[destination] = "https://storage.googleapis.com/" + stream.read().strip()
-    engine_base = "https://storage.googleapis.com/flutter_infra_release/flutter/%s/" % engine
-    for artifact in universal + host_list:
-        url = artifact["url"]
-        if universal_urls.get(artifact["destination"]) == url:
-            continue
-        if not url.startswith(engine_base):
-            die("pinned Flutter artifact %s does not belong to the pinned engine revision" % artifact["name"])
-    for destination, url in universal_urls.items():
-        if len([a for a in universal if a["destination"] == destination and a["url"] == url]) != 1:
-            die("the Flutter artifact %s of the pinned checkout is not pinned" % destination)
-    if len([a for a in host_list if a["destination"] == "dart-sdk"]) != 1:
-        die("the Dart SDK of the pinned engine must be pinned exactly once for " + host)
+            universal_urls[destination] = ["https://storage.googleapis.com/" + stream.read().strip()]
+    # Both hosts use the darwin-x64 cache paths and desktop frameworks.
+    host_urls = {
+        "dart-sdk": [base + "dart-sdk-" + host + ".zip"],
+        "artifacts/engine/darwin-x64": [
+            base + host + "/artifacts.zip", base + "darwin-x64/framework.zip",
+            base + "darwin-x64/gen_snapshot.zip", base + host + "/font-subset.zip",
+        ],
+    }
+    for mode in ("profile", "release"):
+        folder = "darwin-x64-" + mode
+        host_urls["artifacts/engine/" + folder] = [
+            base + folder + "/" + name for name in ("framework.zip", "artifacts.zip", "gen_snapshot.zip")
+        ]
+    for group, members, expected in (("universal", universal, universal_urls), (host, host_list, host_urls)):
+        actual = {}
+        for artifact in members:
+            actual.setdefault(artifact["destination"], []).append(artifact["url"])
+        for destination in sorted(set(expected) | set(actual)):
+            if actual.get(destination) != expected.get(destination):
+                die("Flutter archive list or order differs from the pinned SDK for %s (%s)" % (destination, group))
+        if set(pins["flutter_artifact_trees"][group]) != set(expected):
+            die("Flutter artifact destinations and tree pins differ for " + group)
     return host_list + universal
 
 
+def measurement_inputs(pins, host):
+    # Archive ordering and extraction options are as significant as the URL.
+    inputs = [[pins[key][group] for group in (host, "universal")]
+              for key in ("flutter_artifacts", "flutter_artifact_trees")]
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def write_record(path, pins, host, context):
+    # The all pass measures the SDK again. Never mix hashes from this pass
+    # with a tree left by a previous run, even for the same engine.
     if not context.recorded_hashes and not context.recorded_trees:
         return
-    record = {"host": host, "engine": pins["flutter"]["engine"], "hashes": {}, "trees": {}}
-    if os.path.isfile(path):
-        with open(path) as stream:
-            previous = json.load(stream)
-        if previous.get("host") == host and previous.get("engine") == record["engine"]:
-            record["hashes"].update(previous.get("hashes", {}))
-            record["trees"].update(previous.get("trees", {}))
-    record["hashes"].update(context.recorded_hashes)
-    record["trees"].update(context.recorded_trees)
+    record = {"host": host, "engine": pins["flutter"]["engine"],
+              "inputs": measurement_inputs(pins, host),
+              "hashes": context.recorded_hashes, "trees": context.recorded_trees}
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as stream:
         json.dump(record, stream, indent=2, sort_keys=True)
@@ -488,25 +531,27 @@ def merge(record_path, pins_path):
     host = record["host"]
     if record.get("engine") != pins["flutter"]["engine"]:
         die("the recorded values belong to another engine revision")
+    if record.get("inputs") != measurement_inputs(pins, host):
+        die("the recorded values belong to another artifact manifest; measure again")
     changed = 0
-    for artifact in pins["flutter_artifacts"][host]:
-        value = record["hashes"].get(artifact["name"])
-        if value is None:
-            continue
-        if artifact.get("hash") not in (None, value):
-            die("%s is already pinned with another hash" % artifact["name"])
-        if artifact.get("hash") is None:
-            artifact["hash"] = value
-            changed += 1
-    trees = pins["flutter_artifact_trees"][host]
-    for destination, value in record["trees"].items():
-        if destination not in trees:
-            die("unknown destination in the record: " + destination)
-        if trees[destination] not in (None, value):
-            die("%s is already pinned with another tree digest" % destination)
-        if trees[destination] is None:
-            trees[destination] = value
-            changed += 1
+    for group in (host, "universal"):
+        trees = pins["flutter_artifact_trees"][group]
+        for artifact in pins["flutter_artifacts"][group]:
+            destination = artifact["destination"]
+            if artifact.get("hash") is not None and trees[destination] is not None:
+                continue
+            value = record["trees"].get(destination, "")
+            if not re.fullmatch("[0-9a-f]{64}", value) or trees[destination] not in (None, value):
+                die("no matching measured tree for " + destination)
+            if trees[destination] is None:
+                trees[destination] = value
+                changed += 1
+            if artifact.get("hash") is None:
+                digest = record["hashes"].get(artifact["name"], "")
+                if not re.fullmatch("[0-9a-f]{64}", digest):
+                    die("no measured hash for " + artifact["name"])
+                artifact["hash"] = digest
+                changed += 1
     with open(pins_path, "w") as stream:
         json.dump(pins, stream, indent=2, ensure_ascii=True)
         stream.write("\n")
@@ -527,20 +572,37 @@ def main():
         die("unknown command " + command)
     flutter_root, host, scope, offline, allow_unpinned, downloads, record_path = sys.argv[3:10]
     context = Context(downloads, offline == "1", allow_unpinned == "1")
+    if context.allow_unpinned and os.path.lexists(record_path):
+        os.remove(record_path)
     artifacts = host_artifacts(pins, flutter_root, host)
-    if scope == "dart":
-        artifacts = [a for a in artifacts if a["destination"] == "dart-sdk"]
     digests = dict(pins["flutter_artifact_trees"]["universal"])
     digests.update(pins["flutter_artifact_trees"][host])
-    try:
-        context.sync(artifacts, os.path.join(flutter_root, "bin", "cache"), digests)
-    finally:
+    if len({a["name"] for a in artifacts}) != len(artifacts):
+        die("duplicate Flutter artifact name")
+    for artifact in artifacts:
+        context.validate_archive(artifact)
+    for destination, digest in digests.items():
+        if digest is None and context.allow_unpinned:
+            continue
+        if not digest or not re.fullmatch("[0-9a-f]{64}", digest):
+            die("missing or invalid Flutter tree pin for " + destination)
+    if scope == "dart":
+        artifacts = [a for a in artifacts if a["destination"] == "dart-sdk"]
+    context.sync(artifacts, os.path.join(flutter_root, "bin", "cache"), digests)
+    if scope == "all" and context.allow_unpinned:
         write_record(record_path, pins, host, context)
 
 
 main()
 PY
 }
+
+# Serialize cache reads, staging and replacements together, even across
+# checkouts that explicitly share FUZE_TOOLCHAIN. A failed or interrupted
+# bootstrap releases the lock when its last file descriptor is closed.
+mkdir -p "$FUZE_TOOLCHAIN"
+exec 9>>"$FUZE_TOOLCHAIN/.bootstrap.lock"
+/usr/bin/python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
 
 if [[ "$merge_record" == "1" ]]; then
   [[ -f "$record_file" ]] || fuze_die "no recorded Flutter artifact values at $record_file"
@@ -556,7 +618,7 @@ if [[ "$check_xcode" == "1" ]]; then
   fi
 fi
 
-mkdir -p "$FUZE_TOOLCHAIN" "$downloads"
+mkdir -p "$downloads"
 
 # The upstream tray_manager archive: the third_party/tray_manager fork is
 # compared against it (third_party/tray_manager/FUZEVPN-PATCHES.md).
@@ -624,18 +686,25 @@ prepare_flutter() {
   [[ "$(tr -d '[:space:]' < "$flutter_root/bin/internal/engine.version")" == "$engine" ]] \
     || fuze_die "the pinned Flutter checkout does not name the pinned engine $engine"
 
-  if [[ "$offline" == "1" && ! -f "$flutter_root/bin/cache/flutter_tools.snapshot" ]]; then
-    fuze_die "offline bootstrap requires the already initialized pinned Flutter tool cache"
-  fi
-
   # The flutter script would otherwise download and run an unverified Dart
   # SDK whenever bin/cache/engine-dart-sdk.stamp differs from the engine.
-  fuze_flutter_artifacts sync "$flutter_root" "$flutter_host" dart "$offline" "$allow_unpinned" "$downloads" "$record_file"
+  # Offline, repair every pinned tree from local archives before running
+  # Flutter, which may otherwise start its own automatic downloads.
+  local scope=dart
+  [[ "$offline" == 1 ]] && scope=all
+  fuze_flutter_artifacts sync "$flutter_root" "$flutter_host" "$scope" "$offline" "$allow_unpinned" "$downloads" "$record_file"
   printf '%s\n' "$engine" > "$flutter_root/bin/cache/engine-dart-sdk.stamp"
 
   local flutter="$flutter_root/bin/flutter"
-  "$flutter" config --no-analytics >/dev/null
-  machine="$("$flutter" --version --machine)"
+  if [[ "$offline" == "1" ]]; then
+    fuze_require_offline_flutter "$flutter_root"
+    # Even --version --machine may fetch Git tags on a development branch.
+    # The cache was populated by the last online bootstrap.
+    machine="$(< "$flutter_root/bin/cache/flutter.version.json")"
+  else
+    "$flutter" config --no-analytics >/dev/null
+    machine="$("$flutter" --version --machine)"
+  fi
   /usr/bin/python3 -I - "$version" "$dart_version" "$engine" "$machine" <<'PY' || fuze_die "pinned Flutter, Dart or engine version mismatch; no other SDK is selected"
 import json, sys
 text = sys.argv[4]
@@ -647,14 +716,14 @@ sys.exit(0 if ok else 1)
 PY
   if [[ "$offline" != "1" ]]; then
     "$flutter" precache --macos
+    # Every cache tree the macOS build uses must now equal its pinned tree.
+    fuze_flutter_artifacts sync "$flutter_root" "$flutter_host" all "$offline" "$allow_unpinned" "$downloads" "$record_file"
   fi
-  # Every cache tree the macOS build uses must now equal its pinned tree.
-  fuze_flutter_artifacts sync "$flutter_root" "$flutter_host" all "$offline" "$allow_unpinned" "$downloads" "$record_file"
   fuze_log "Flutter $version (Dart $dart_version, engine ${engine:0:8}) at $flutter_root"
 
   if [[ "$pub_get" == "1" ]]; then
     local arguments=(pub get --enforce-lockfile)
-    [[ "$offline" == "1" ]] && arguments+=(--offline)
+    [[ "$offline" == "1" ]] && arguments=(--no-version-check "${arguments[@]}" --offline)
     (cd "$FUZE_ROOT" && "$flutter" "${arguments[@]}")
   fi
 }

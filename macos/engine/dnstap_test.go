@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn/bindtest"
@@ -125,7 +126,7 @@ func TestTapBoundsAndClose(t *testing.T) {
 	if _, err := tap.exchange(ctx, tapLocal, tapResolver, dnsQuery(1)); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
-	if tap.pending.Load() != 0 {
+	if tap.pending.Load() != 0 || tap.queued.Load() != 0 {
 		t.Fatal("an expired question is still pending")
 	}
 	tap = newDNSTap(nil)
@@ -171,6 +172,43 @@ func TestTapBoundsAndClose(t *testing.T) {
 	if tap.queued.Load() != 0 || tap.pending.Load() != 0 {
 		t.Fatal("close left questions behind")
 	}
+}
+
+func TestTapExpiresAnUnreadQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tap := newDNSTap(nil)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		for i := range tapMaxQueued {
+			go func() {
+				if _, err := tap.exchange(ctx, tapLocal, tapResolver, dnsQuery(uint16(i))); !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("unread question: %v", err)
+				}
+			}()
+		}
+		synctest.Wait()
+		if tap.queued.Load() != tapMaxQueued {
+			t.Fatal("the reader did not have a full queue")
+		}
+		<-ctx.Done()
+		synctest.Wait()
+		if tap.pending.Load() != 0 || tap.queued.Load() != 0 {
+			t.Fatal("expired questions still take up capacity")
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := tap.exchange(t.Context(), tapLocal, tapResolver, dnsQuery(999))
+			done <- err
+		}()
+		packet := nextQuestion(t, tap)
+		_, _, payload, ok := parseUDPPacket(packet)
+		if !ok || !bytes.Equal(payload, dnsQuery(999)) || tap.queued.Load() != 0 {
+			t.Fatal("an expired packet survived the pause")
+		}
+		if !tap.offer(answerFrom(t, packet, nil)) || <-done != nil {
+			t.Fatal("the new question failed")
+		}
+	})
 }
 
 // A question wakes an idle read; the interruption itself never reaches
@@ -287,6 +325,9 @@ func TestTapTUNWriteFiltersTheBatch(t *testing.T) {
 	case count := <-written:
 		if count != 3 {
 			t.Fatalf("write reported %d packets", count)
+		}
+		if got := tapped.receivedIP.Load(); got != 3 {
+			t.Fatalf("counted %d of 3 received packets", got)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("the write did not return")
@@ -564,6 +605,9 @@ func TestTunnelDropsPacketsCutShort(t *testing.T) {
 			pair.serverTUN.Outbound <- bytes.Clone(header)
 			if got := nextPacket(t, pair.clientTUN.channel.Inbound); !bytes.Equal(got, header) {
 				t.Fatalf("a packet of %d bytes reached the utun", len(got))
+			}
+			if got := pair.tapped.receivedIP.Load(); got != 1 {
+				t.Fatalf("received %d packets with complete IP headers, want 1", got)
 			}
 		})
 	}

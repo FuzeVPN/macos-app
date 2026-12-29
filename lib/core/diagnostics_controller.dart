@@ -130,20 +130,14 @@ class DiagnosticsController extends ChangeNotifier {
     required Map<String, Object?> environment,
   }) {
     try {
-      // Validate version and environment without contacting the update endpoint.
-      FrozenDiagnosticReport.create(
-        appVersion: appVersion,
-        createdAt: _now(),
-        manual: true,
-        full: true,
-        state: 'unknown',
-        fragments: {'environment': environment},
-      );
-      _appVersion = appVersion;
+      // Environment validation must not reject a valid observation merely
+      // because the system cannot provide a reliable report timestamp.
+      validateDiagnosticApplication(appVersion, _appBuild);
       _environment =
           DiagnosticSnapshot.fromMap({'environment': environment})
                   .reportFragments['environment']!
               as Map<String, Object?>;
+      _appVersion = appVersion;
     } catch (_) {
       lastFailure = const DiagnosticsFailure('diagnostic_environment_invalid');
       _notify();
@@ -180,8 +174,9 @@ class DiagnosticsController extends ChangeNotifier {
     _optOutPending = _locallyRevokedAccounts.contains(_accountId);
     _authPaused = false;
     // A session may also end before its account was ever verified.
-    if (_accountId == null || (previous != null && previous != _accountId)) {
+    if (_accountId == null || previous != _accountId) {
       _forgetEvidence();
+      lastFailure = null;
     }
     _sessionReady = () async {
       try {
@@ -236,15 +231,21 @@ class DiagnosticsController extends ChangeNotifier {
   /// touches the storage.
   void followLocalAccount(String? account) {
     if (_disposed) return;
-    if (account == null ||
-        (_localAccount != null && _localAccount != account)) {
+    if (account == null || _localAccount != account) {
       // A collection still running must not bring its result back.
       _generation = ++_nextGeneration;
-      _forgetEvidence();
+      if (account != null && _localAccount == null) {
+        // Keep startup errors on first verification, but the signed-out
+        // document and any pending checks were collected without an owner.
+        _lastSnapshot = null;
+        _preparedReport = null;
+      } else {
+        _forgetEvidence();
+      }
       lastFailure = null;
+      _localAccount = account ?? '';
       _notify();
     }
-    _localAccount = account ?? _localAccount ?? '';
   }
 
   Future<void> suspendSession({bool purge = false}) =>
@@ -468,6 +469,38 @@ class DiagnosticsController extends ChangeNotifier {
     return null;
   }
 
+  /// Parts of a manual diagnostic that can also be copied locally when the
+  /// clock cannot supply a valid report date. Event offsets are monotonic.
+  ({
+    Map<String, Object?> fragments,
+    DiagnosticError? error,
+    List<Map<String, Object?>> events,
+    int droppedEvents,
+  })
+  manualEvidence(Map<String, Object?> fields) {
+    final structured = DiagnosticSnapshot.fromMap(fields);
+    final fragments = Map<String, Object?>.of(structured.reportFragments);
+    if (_environment.isNotEmpty) {
+      fragments['environment'] = {
+        ..._environment,
+        ...?fragments['environment'] as Map<String, Object?>?,
+      };
+    }
+    final now = _tick;
+    _pruneEvents(now);
+    final start = now > const Duration(minutes: 10)
+        ? now - const Duration(minutes: 10)
+        : Duration.zero;
+    return (
+      fragments: fragments,
+      error: _recentError,
+      events: _events
+          .map((e) => e.value.toJson(offsetMs: (e.at - start).inMilliseconds))
+          .toList(),
+      droppedEvents: min(_droppedEvents, 1000000),
+    );
+  }
+
   FrozenDiagnosticReport? prepareManualReport({
     Map<String, Object?>? snapshot,
   }) {
@@ -478,19 +511,7 @@ class DiagnosticsController extends ChangeNotifier {
       );
       final protocol = raw.remove('protocol') ?? 'unknown';
       final state = raw.remove('state') ?? 'unknown';
-      final structured = DiagnosticSnapshot.fromMap(raw);
-      final fragments = Map<String, Object?>.of(structured.reportFragments);
-      if (_environment.isNotEmpty) {
-        fragments['environment'] = {
-          ..._environment,
-          ...?fragments['environment'] as Map<String, Object?>?,
-        };
-      }
-      final now = _tick;
-      _pruneEvents(now);
-      final start = now > const Duration(minutes: 10)
-          ? now - const Duration(minutes: 10)
-          : Duration.zero;
+      final evidence = manualEvidence(raw);
       final report = FrozenDiagnosticReport.create(
         appVersion: _appVersion,
         appBuild: _appBuild,
@@ -499,13 +520,11 @@ class DiagnosticsController extends ChangeNotifier {
         full: true,
         state: state as String,
         protocol: protocol as String,
-        error: _recentError,
-        fragments: fragments,
-        events: _events
-            .map((e) => e.value.toJson(offsetMs: (e.at - start).inMilliseconds))
-            .toList(),
-        droppedEvents: min(_droppedEvents, 1000000),
-        truncated: _droppedEvents > 0,
+        error: evidence.error,
+        fragments: evidence.fragments,
+        events: evidence.events,
+        droppedEvents: evidence.droppedEvents,
+        truncated: evidence.droppedEvents > 0,
       );
       if (_accountId != null) _preparedOwners[report] = _accountId!;
       _preparedReport = report;

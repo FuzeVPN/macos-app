@@ -1,7 +1,61 @@
 // SPDX-License-Identifier: MPL-2.0
 import 'dart:async';
+import 'dart:convert';
 
 import '../core/models.dart';
+
+/// Usually just the original location id. Extra facts belong to the same
+/// atomic preference, so a crash cannot separate them from the user's choice.
+class StoredLocationChoice {
+  const StoredLocationChoice(
+    this.id, {
+    this.afterMigration,
+    this.readingDeviceId,
+    this.refused = false,
+  });
+
+  final String id;
+  final String? afterMigration;
+  // If the marker itself is still being read when this choice is saved, the
+  // device scopes the preference until the next migration request replaces it.
+  final String? readingDeviceId;
+  final bool refused;
+
+  String encode() => afterMigration == null && readingDeviceId == null && !refused
+      ? id
+      : jsonEncode({
+          'version': 1,
+          'id': id,
+          if (afterMigration != null) 'after': afterMigration,
+          if (readingDeviceId != null) 'reading': readingDeviceId,
+          if (refused) 'full': true,
+        });
+
+  factory StoredLocationChoice.decode(String value) {
+    if (value.startsWith('{')) {
+      try {
+        final map = jsonDecode(value);
+        if (map is Map<String, dynamic> &&
+            map['version'] == 1 &&
+            map['id'] is String) {
+          return StoredLocationChoice(
+            map['id'] as String,
+            afterMigration: map['after'] is String
+                ? map['after'] as String
+                : null,
+            readingDeviceId: map['reading'] is String
+                ? map['reading'] as String
+                : null,
+            refused: map['full'] == true,
+          );
+        }
+      } on FormatException {
+        // An unreadable preference stays unresolved, never an implicit choice.
+      }
+    }
+    return StoredLocationChoice(value);
+  }
+}
 
 /// When the automatic reconnection takes over a migration that ends without
 /// a tunnel.
@@ -72,6 +126,13 @@ class LocationMigrationTracker {
   /// destination of a change stored earlier.
   String? chosenLocationId;
 
+  /// Stored change currently being read, before its first successful GET.
+  String? resumingId;
+  int markerReads = 0;
+  StoredLocationChoice? savedChoice;
+  bool reloadChoice = false;
+  bool get waitingForChoice => reloadChoice && savedChoice == null;
+
   /// When the current migration began to be followed, on the injectable
   /// clock.
   DateTime? pollingStartedAt;
@@ -99,13 +160,22 @@ class LocationMigrationTracker {
   /// migration (and therefore refuses connections) keeps following it: past
   /// the first two minutes, at a slower pace instead of never again.
   /// [onDue] runs when the poll is due, unless polling stopped meanwhile.
-  void schedulePoll(int seconds, void Function() onDue) {
+  void schedulePoll(
+    int seconds,
+    void Function() onDue, {
+    bool serverWait = false,
+  }) {
+    if (waitingForServer && !serverWait) return;
     _timer?.cancel();
+    _serverWait = serverWait && seconds > 0;
     // Any path that follows a migration starts the fast window's clock.
     pollingStartedAt ??= _now();
-    final delay = pollsSlowly
-        ? seconds.clamp(slowPollSeconds, 120)
-        : seconds.clamp(1, 120);
+    // Slow polling sets a floor. A longer Retry-After, including a quota
+    // response on a migration already in progress, remains in effect.
+    final delay = seconds.clamp(
+      pollsSlowly ? slowPollSeconds : 1,
+      maxServerRetrySeconds,
+    );
     final scheduled = epoch;
     _timer = Timer(Duration(seconds: delay), () {
       if (scheduled == epoch) {
@@ -116,6 +186,8 @@ class LocationMigrationTracker {
   }
 
   bool get hasScheduledPoll => _timer != null;
+  bool _serverWait = false;
+  bool get waitingForServer => hasScheduledPoll && _serverWait;
 
   /// Drops the scheduled poll only; the epoch and a poll in flight stay.
   void cancelScheduledPoll() {
@@ -158,6 +230,11 @@ class LocationMigrationTracker {
     awaitedTarget = null;
     storedUnread = false;
     chosenLocationId = null;
+    resumingId = null;
+    // The global server preference can still be unreadable after the
+    // account's device or migration is cleared.
+    reloadChoice = waitingForChoice;
+    savedChoice = null;
     pollingStartedAt = null;
   }
 }

@@ -52,13 +52,20 @@ A code outside the list is written `unknown_error`; the event is kept.
 The first line of a mirror that lacks older events is `truncated`. The
 application receives the trace from a running session only: the refusals of a
 session that never started appear once a later one runs.
+After an interrupted write the extension drops the unfinished line and marks
+the trace as truncated. In `windows.support.collection.native_log`, `status`
+describes the file read and `refresh` records the result of asking the running
+extension for a new copy. `origin` is `live` after a successful refresh, `cache`
+when the previous mirror supplied the events, or `none` when no file could be
+read. `age_ms` is the age of the mirror at collection when the clock permits
+that calculation. Individual events have their own timestamps.
 
 Domain names and addresses of split tunnelling are never logged, only counts.
 
 ## Complete diagnostic
 
-**Diagnostics → Diagnostic** runs the available checks, reads the current and
-rotated application trace, collects the sanitized native trace and asks the
+**Diagnostics → Diagnostic** runs the available checks, reads the current
+session's application trace, collects the sanitized native trace and asks the
 running network extension for a session snapshot (phase, owner, kill switch,
 engine state). It prepares one complete document with the checks, the state
 of the network extension, traffic counters and technical logs.
@@ -72,6 +79,37 @@ each attempt that fails renews it. Signing out, or an expired session, forgets
 the errors and events kept in memory, so the document of an account never
 carries those of the previous one. A saved session refused at launch, before its
 account was known, counts as another account for whoever signs in next.
+
+The timeline takes up to 1,024 application events from the current process.
+Sign-in and sign-out reset its starting position. The current and rotated
+files stay on disk for local troubleshooting. They lack an account boundary
+and are excluded from the copy. An asynchronous request keeps the session
+that started it even when its response arrives after another sign-in.
+
+On macOS the extension records a private monotonic timestamp and a per-event
+digest tied to the boot and the macOS user who owned the session at the time.
+The runner resets its lower bound at launch and each sign-in or sign-out.
+It checks each event against this bound and its own macOS user, even after
+the extension reloads an older file or the wall clock changes. A diagnostic
+can include a cached failure from the same desktop on the first attempt.
+Events from another desktop stay out of the copy even when the current
+desktop has since taken over the tunnel. Older lines without this marker and
+lines whose owner or session boundary is uncertain are also excluded.
+The boot UUID, user ID and private marker stay out of the document.
+Changing accounts also clears the displayed document and its copy action.
+
+The results show the UTC time of the native checks. The notes describe the
+protection observed then. The displayed age updates every second while the
+check is on screen and catches up when the window becomes visible again.
+Each measurement has its own clock reading. If the year was outside 2000–2099
+at measurement, its time and derived age stay hidden even after a clock
+correction. The copy keeps the ages supplied at collection.
+
+If the UTC year is outside 2000–2099 at collection, the copy has
+`status: unreliable_clock`, `clock_unreliable: true` and `collected_at: null`.
+It retains the available environment, events with relative times and any
+recent error, including during a VPN operation. It stays local and is
+ineligible for delivery.
 
 The complete document appears inline; **Copy** places it on the clipboard, so
 that it can be attached to a support request. That copy stays on this Mac:
@@ -90,16 +128,44 @@ the other sources.
 Collecting never starts, stops or repairs the VPN, and never activates the
 network extension.
 
+The local setting appears in `snapshot.local_kill_switch_requested`.
+`snapshot.kill_switch_requested` and the measured protocol describe the
+running session, which can belong to another macOS user. The extension
+compares the live engine owner with the desktop requesting the diagnostic.
+The report records `owned_by_another_user` when known. Session byte counters
+require both a stable live owner and a matching saved configuration. The
+shared trace and its mirror omit byte counters because their events can span
+multiple desktops.
+
 Some checks depend on the settings:
 
 - `tunnel_connection` fails when a tunnel is up but its server no longer
   answers, and is unknown until the first handshake is observed.
-- `kill_switch` passes only with both the blocking routing in the extension and
-  the on-demand rule in the application, without which nothing holds traffic
-  once the session ends.
+  The WireGuard family omits `handshake_age_ms` if the clock has moved
+  behind the last handshake or the age exceeds seven days.
+- During a confirmed full block, the extension's relay may still answer
+  requests to the FuzeVPN API. The report can show `api_reachability` as
+  `passed` while `connectivity` is `skipped`. It reports the state as
+  `degraded` even if the window has yet to notice the change.
+- A successful HTTP status can accompany an unreadable API response. The
+  panel retains the status and reports the decoding error or a response
+  that exceeded the size limit (`response_too_large`). Only HTTP 4xx
+  and 5xx statuses are described as HTTP errors.
+- `kill_switch` requires the on-demand rule and a routing mode that matches
+  the plan macOS acknowledged for the current phase. A request still pending,
+  refused or timed out cannot confirm protection. The extension omits
+  `traffic_blocked` while that evidence is unavailable. It reports a full
+  block only in standby with a confirmed kill switch and no direct routes.
+  An older extension can remain active after an update. Without explicit
+  confirmation of the applied plan, the app discards its blocking claim
+  and treats positive kill switch and tunnel configuration checks as unknown.
+  These checks describe the accepted settings. They do not measure traffic.
 - With only the listed ranges and domains in the VPN (include mode), the
   default route and the resolvers of the Mac are rightly those of the physical
   network: the route and DNS checks are then `skipped`, not failed.
+- `tunnel_configuration` fails if a component fails. It remains `unknown`
+  when the application lacks a required observation, including the primary
+  route or resolver list for a full tunnel.
 
 ### Report vocabulary
 

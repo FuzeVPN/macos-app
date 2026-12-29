@@ -36,9 +36,11 @@ type splitGate interface {
 	// outbound takes a packet on its way to the tunnel, which it may rewrite
 	// in place, and returns the length to send, 0 for none.
 	outbound(packet []byte) int
-	// route tells that the provider routes this address itself.
-	route(address netip.Addr)
-	// next, done and take serve exclude mode (splithold.go).
+	// route reserves an include route or confirms an exclude route.
+	// A full table refuses a new reservation.
+	route(address netip.Addr) bool
+	// next supplies an exclusion batch. done commits or rolls back the
+	// latest batch in either mode. take serves packets for OpenVPN.
 	next(timeout time.Duration) (string, int32)
 	done(result int32)
 	take() []byte
@@ -83,7 +85,7 @@ const (
 	splitMaxDomains = 64
 	splitMaxDirect  = 256 // prefixes of the configuration
 	// In exclude mode:
-	splitMaxAliases = 1 << 14 // targets of covered names
+	splitMaxAliases = 1 << 14 // links from covered names
 	splitMaxChain   = 16      // aliases followed in one answer
 	splitMaxAnswer  = 32      // addresses taken from one answer
 )
@@ -142,18 +144,169 @@ func newSplitGate(data []byte) (splitGate, error) {
 // include mode the system never learns them, see splitMap.messageLocked.)
 type splitNames struct {
 	domains []string
-	aliases map[string]struct{}
+	aliases map[string]struct{}                      // reachable targets until expires
+	links   map[string]map[splitAlias]splitAliasTime // owner -> record and expiry
+	count   int                                      // links, including shared targets
+	expires splitAliasTime                           // earliest expiry on each clock
+}
+
+type splitAlias struct {
+	kind   uint16
+	target string
+}
+
+// On Darwin the monotonic clock pauses during sleep. Count sleep towards a
+// DNS TTL, but never let a backward wall-clock adjustment extend that TTL.
+type splitAliasTime struct {
+	awake time.Time
+	wall  time.Time
+}
+
+func splitAliasNow() splitAliasTime {
+	now := time.Now()
+	return splitAliasTime{awake: now, wall: now.Round(0)}
+}
+
+func (until splitAliasTime) expired(now splitAliasTime) bool {
+	return !now.awake.Before(until.awake) || !now.wall.Before(until.wall)
+}
+
+// Links learned on opposite sides of a clock adjustment can expire in
+// different orders on the two clocks. Either minimum must trigger a prune.
+func (earliest *splitAliasTime) include(until splitAliasTime) {
+	if earliest.awake.IsZero() || until.awake.Before(earliest.awake) {
+		earliest.awake = until.awake
+	}
+	if earliest.wall.IsZero() || until.wall.Before(earliest.wall) {
+		earliest.wall = until.wall
+	}
+}
+
+func (n *splitNames) listed(name string) bool {
+	return slices.ContainsFunc(n.domains, func(domain string) bool {
+		return name == domain || len(name) > len(domain) && strings.HasSuffix(name, domain) &&
+			name[len(name)-len(domain)-1] == '.'
+	})
 }
 
 func (n *splitNames) covers(name string) bool {
-	if slices.ContainsFunc(n.domains, func(domain string) bool {
-		return name == domain || len(name) > len(domain) && strings.HasSuffix(name, domain) &&
-			name[len(name)-len(domain)-1] == '.'
-	}) {
-		return true
-	}
 	_, alias := n.aliases[name]
-	return alias
+	return alias || n.listed(name)
+}
+
+// prune rebuilds reachability from the policy roots. A shared target can
+// outlive one of its parents, but a cycle cannot keep itself covered.
+func (n *splitNames) prune(now splitAliasTime) {
+	clear(n.aliases)
+	n.count, n.expires = 0, splitAliasTime{}
+	var queue []string
+	for owner := range n.links {
+		if n.listed(owner) {
+			queue = append(queue, owner)
+		}
+	}
+	for index := 0; index < len(queue); index++ {
+		owner := queue[index]
+		for link, until := range n.links[owner] {
+			if until.expired(now) {
+				delete(n.links[owner], link)
+				continue
+			}
+			n.count++
+			n.expires.include(until)
+			if !n.covers(link.target) {
+				n.aliases[link.target] = struct{}{}
+				queue = append(queue, link.target)
+			}
+		}
+	}
+	for owner, links := range n.links {
+		if len(links) == 0 || !n.covers(owner) {
+			delete(n.links, owner)
+		}
+	}
+}
+
+func (n *splitNames) expire(now splitAliasTime) {
+	if n.count != 0 && n.expires.expired(now) {
+		n.prune(now)
+	}
+}
+
+func (m *dnsMessage) inetAnswer(record dnsRecord) bool {
+	return record.answer && binary.BigEndian.Uint16(m.wire[record.start+2:]) == dnsClassINET
+}
+
+// TTL zero and values with the high bit set are not cacheable.
+func (m *dnsMessage) aliasTTL(record dnsRecord) time.Duration {
+	ttl := int32(binary.BigEndian.Uint32(m.wire[record.start+4:]))
+	return time.Duration(max(ttl, 0)) * time.Second
+}
+
+// remember keeps a link only when its owner is itself covered beyond this
+// answer.
+func (n *splitNames) remember(m *dnsMessage, record dnsRecord, now splitAliasTime) {
+	ttl := m.aliasTTL(record)
+	if ttl == 0 || n.listed(record.target) {
+		return
+	}
+	link := splitAlias{record.kind, record.target}
+	links := n.links[record.owner]
+	if _, known := links[link]; !known {
+		if n.count >= splitMaxAliases {
+			return
+		}
+		if links == nil {
+			links = make(map[splitAlias]splitAliasTime)
+			n.links[record.owner] = links
+		}
+		n.count++
+	}
+	until := splitAliasTime{awake: now.awake.Add(ttl), wall: now.wall.Add(ttl)}
+	links[link] = until
+	n.aliases[record.target] = struct{}{}
+	n.expires.include(until)
+}
+
+// A complete new set of records replaces the old targets of the same
+// owner and type, even before expiry. Restore the renewed links before
+// pruning so their children stay reachable. An address alone does not
+// refresh or revoke a link.
+func (n *splitNames) replace(m *dnsMessage, now splitAliasTime) {
+	type rrset struct {
+		owner string
+		kind  uint16
+	}
+	renewed := map[rrset]map[string]bool{}
+	for _, record := range m.records {
+		if !m.inetAnswer(record) || len(n.links[record.owner]) == 0 {
+			continue
+		}
+		switch record.kind {
+		case dnsTypeCNAME, dnsTypeSVCB, dnsTypeHTTPS:
+		default:
+			continue
+		}
+		set := rrset{record.owner, record.kind}
+		if renewed[set] == nil {
+			renewed[set] = map[string]bool{}
+		}
+		renewed[set][record.target] = m.aliasTTL(record) > 0
+	}
+	changed := false
+	for set, targets := range renewed {
+		for link := range n.links[set.owner] {
+			if link.kind == set.kind && !targets[link.target] {
+				delete(n.links[set.owner], link)
+				n.count--
+				changed = true
+			}
+		}
+	}
+	if changed {
+		n.walk(m, now, true)
+		n.prune(now)
+	}
 }
 
 // coversMessage reports whether a covered name is asked for, or met on the
@@ -166,32 +319,48 @@ func (n *splitNames) coversMessage(m *dnsMessage) bool {
 		})
 }
 
-// follow walks from the covered names of an answer along their aliases,
-// remembers the targets as long as there is room, and returns the addresses
-// this leads to. Never the other way: anybody can make a name of theirs an
-// alias of a listed domain, and would choose what leaves the VPN.
-func (n *splitNames) follow(m *dnsMessage) (addresses []netip.Addr) {
+// walk follows the links of this answer in any order. Keep the targets
+// reachable only within the answer separate from the cached ones.
+func (n *splitNames) walk(m *dnsMessage, now splitAliasTime, cache bool) map[string]struct{} {
 	reached := map[string]struct{}{}
 	leads := func(name string) bool {
 		_, ok := reached[name]
 		return ok || n.covers(name)
 	}
 	for range splitMaxChain {
-		found := len(reached)
+		found := len(reached) + len(n.aliases)
 		for _, record := range m.records {
-			if record.answer && record.target != "" && leads(record.owner) && !leads(record.target) {
+			if m.inetAnswer(record) && record.target != "" && leads(record.owner) {
 				reached[record.target] = struct{}{}
-				if len(n.aliases) < splitMaxAliases {
-					n.aliases[record.target] = struct{}{}
+				if cache && n.covers(record.owner) {
+					n.remember(m, record, now)
 				}
 			}
 		}
-		if len(reached) == found {
+		if len(reached)+len(n.aliases) == found {
 			break
 		}
 	}
+	return reached
+}
+
+// follow walks from the covered names of an answer along their aliases,
+// remembers the targets as long as there is room, and returns the addresses
+// this leads to. Never the other way: anybody can make a name of theirs an
+// alias of a listed domain, and would choose what leaves the VPN.
+func (n *splitNames) follow(m *dnsMessage, now splitAliasTime) (addresses []netip.Addr) {
+	n.expire(now)
+	if m.wire[3]&dnsCode != 0 {
+		return nil
+	}
+	cache := m.wire[2]&dnsTruncated == 0
+	if cache && n.count > 0 {
+		n.replace(m, now)
+	}
+	reached := n.walk(m, now, cache)
 	for _, record := range m.records {
-		if record.answer && leads(record.owner) {
+		_, seen := reached[record.owner]
+		if m.inetAnswer(record) && (seen || n.covers(record.owner)) {
 			addresses = record.addresses(addresses)
 		}
 	}
@@ -330,9 +499,11 @@ func readDNSMessage(wire []byte) (m dnsMessage, ok bool) {
 			name: name, start: start, data: wire[data:offset:offset]}
 		switch record.kind {
 		case dnsTypeCNAME:
-			record.target, _, valid = readDNSName(wire, data)
+			var end int
+			record.target, end, valid = readDNSName(wire[:offset], data)
+			valid = valid && end == offset
 		case dnsTypeSVCB, dnsTypeHTTPS:
-			record.target, _, valid = readDNSName(wire, data+2)
+			record.target, _, valid = readDNSName(wire[:offset], data+2)
 		}
 		if !valid {
 			return m, false

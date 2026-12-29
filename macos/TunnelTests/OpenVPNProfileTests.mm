@@ -93,6 +93,30 @@ size_t Count(const std::string &text, std::string_view part) {
 
 @implementation OpenVPNProfileTests
 
+- (void)testStoredProtectionFlagsOnlyChangeTheLocalDNSDirective {
+    const Identity identity = NewIdentity();
+    XCTAssertFalse(identity.certificate.empty());
+    std::string reference;
+    for (bool dns : {false, true}) {
+        for (bool webRTC : {false, true}) {
+            ActivationInput activation = Activation(identity);
+            activation.protection.dns_protection = dns;
+            activation.protection.web_rtc_protection = webRTC;
+            std::string key = identity.key;
+            profile::PreparedProfile prepared;
+            XCTAssertTrue(profile::PrepareProfile(activation, &key, &prepared) == nullptr);
+            profile::BuildProfile(activation, &prepared);
+            std::string options = prepared.text.substr(0, prepared.text.find("<ca>"));
+            const std::string local = "block-outside-dns\n";
+            XCTAssertEqual(Count(options, local), dns ? 1u : 0u);
+            const auto at = options.find(local);
+            if (at != std::string::npos) options.erase(at, local.size());
+            if (!dns && !webRTC) reference = options;
+            XCTAssertTrue(options == reference);
+        }
+    }
+}
+
 - (void)testTheProfileVerifiesTheServerCertificate {
     const Identity identity = NewIdentity();
     XCTAssertFalse(identity.certificate.empty());

@@ -96,10 +96,12 @@ jobs:
           set -euo pipefail
           input="$RUNNER_TEMP/unsigned"
           mkdir -p "$input"
-          ditto "dist/macos/$FUZE_VERSION/FuzeVPN.app" "$input/FuzeVPN.app"
-          ditto build/notices/fuzeengine "$input/notices/fuzeengine"
-          ditto build/macos-native/notices "$input/notices/native"
-          COPYFILE_DISABLE=1 tar -c -z -f "$RUNNER_TEMP/unsigned.tar.gz" -C "$input" FuzeVPN.app notices
+          directory="dist/macos/$FUZE_VERSION"
+          /usr/bin/python3 -I tools/release-material.py "$directory"
+          ditto "$directory/FuzeVPN.app" "$input/FuzeVPN.app"
+          ditto "$directory/Licenses" "$input/Licenses"
+          cp "$directory/release-material.json" "$input/"
+          COPYFILE_DISABLE=1 tar -c -z -f "$RUNNER_TEMP/unsigned.tar.gz" -C "$input" FuzeVPN.app Licenses release-material.json
 
       # An unsigned build, like the one Source checks keep: it holds no secret
       # and cannot activate its network extension.
@@ -143,11 +145,13 @@ jobs:
         run: |
           set -euo pipefail
           input="$RUNNER_TEMP/unsigned"
-          mkdir -p "$input" "dist/macos/$FUZE_VERSION" build/notices build/macos-native
+          directory="dist/macos/$FUZE_VERSION"
+          mkdir -p "$input" "$directory"
           tar -x -z -f "$RUNNER_TEMP/received/unsigned.tar.gz" -C "$input"
-          ditto "$input/FuzeVPN.app" "dist/macos/$FUZE_VERSION/FuzeVPN.app"
-          ditto "$input/notices/fuzeengine" build/notices/fuzeengine
-          ditto "$input/notices/native" build/macos-native/notices
+          ditto "$input/FuzeVPN.app" "$directory/FuzeVPN.app"
+          ditto "$input/Licenses" "$directory/Licenses"
+          cp "$input/release-material.json" "$directory/"
+          /usr/bin/python3 -I tools/release-material.py "$directory"
 
       - name: Import the signing certificate
         env:
@@ -218,10 +222,9 @@ jobs:
         run: |
           set -euo pipefail
           directory="dist/macos/$FUZE_VERSION"
-          for dmg in "$directory"/*.dmg; do
-            xcrun stapler validate "$dmg"
-            spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
-          done
+          dmg="$directory/FuzeVPN-$FUZE_VERSION-macos-universal.dmg"
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
           (cd "$directory" && shasum -a 256 -c SHA256SUMS)
 
       # Only the notarization logs: anyone signed in to GitHub can download
@@ -248,7 +251,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
             --title "FuzeVPN for macOS $FUZE_VERSION" \
             --notes "Universal (Apple silicon and Intel), macOS 13 or later. Signed with Developer ID, notarized and stapled. Verify the download with SHA256SUMS." \
-            "$directory"/*.dmg "$directory/SHA256SUMS"
+            "$directory/FuzeVPN-$FUZE_VERSION-macos-universal.dmg" "$directory/SHA256SUMS"
 
       - name: Remove signing material
         if: always()

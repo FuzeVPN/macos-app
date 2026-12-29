@@ -14,6 +14,7 @@ import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/main.dart';
 
 import 'support/audit_fixtures.dart' as fixture;
+import 'support/material_fonts.dart';
 
 class _Store extends fixture.ProbeStore {
   @override
@@ -131,7 +132,7 @@ Future<void> _loadPreviewFonts(WidgetTester tester) async {
       'Segoe UI': 'C:/Windows/Fonts/segoeui.ttf',
       'Roboto': 'C:/Windows/Fonts/segoeui.ttf',
       'Tahoma': 'C:/Windows/Fonts/tahoma.ttf',
-      'MaterialIcons': '.toolchain/flutter/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
+      'MaterialIcons': materialIconsFont().path,
     }.entries) {
       final file = File(entry.value);
       if (!await file.exists()) continue;
@@ -502,6 +503,7 @@ void main() {
   });
 
   testWidgets('browser dialog visual previews', (tester) async {
+    expect(materialIconsFontUnavailable(), isNull);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
@@ -524,13 +526,16 @@ void main() {
                 as RenderRepaintBoundary;
         await tester.runAsync(() async {
           final image = await boundary.toImage();
-          final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-          final file = File(
-            '$_previewOutput/browser-sign-in-${mode.name}-$state.png',
-          );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(bytes!.buffer.asUint8List());
-          image.dispose();
+          try {
+            final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+            final file = File(
+              '$_previewOutput/browser-sign-in-${mode.name}-$state.png',
+            );
+            await file.parent.create(recursive: true);
+            await file.writeAsBytes(bytes!.buffer.asUint8List());
+          } finally {
+            image.dispose();
+          }
         });
       }
       await _tap(tester, _browserCancel);

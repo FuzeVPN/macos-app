@@ -99,7 +99,7 @@ class DiagnosticSupport {
         normalized.add(safe);
       }
     }
-    final metadata = _log(log, allowEvents: true);
+    final metadata = _log(log, allowEvents: true, nativeLog: true);
     return {
       ...metadata,
       'discarded_lines': ((metadata['discarded_lines'] as int) + discarded)
@@ -108,7 +108,27 @@ class DiagnosticSupport {
     };
   }
 
-  static Map<String, Object?> validate(Object? value) {
+  /// Never relax the persisted / server schema for a bad system clock.
+  /// A local-only document can still carry all the validated observations.
+  static Map<String, Object?> localCollection(
+    Map<String, Object?> fields,
+    DateTime collectedAt,
+  ) {
+    final stamp = collectedAt.toUtc().toIso8601String();
+    final reliable = _timestamp(stamp);
+    return _validate({
+      ...fields,
+      'collected_at': reliable ? stamp : null,
+    }, unreliableClock: !reliable);
+  }
+
+  static Map<String, Object?> validate(Object? value) =>
+      _validate(value, unreliableClock: false);
+
+  static Map<String, Object?> _validate(
+    Object? value, {
+    required bool unreliableClock,
+  }) {
     final raw = _map(value);
     _keys(raw, {
       'schema_version',
@@ -120,7 +140,8 @@ class DiagnosticSupport {
       if (PlatformFeatures.isMacOS) 'network_extension',
       'timeline',
     });
-    if (raw['schema_version'] != 1 || !_timestamp(raw['collected_at'])) {
+    if (raw['schema_version'] != 1 ||
+        (!unreliableClock && !_timestamp(raw['collected_at']))) {
       _invalid();
     }
     final collection = _map(raw['collection']);
@@ -128,6 +149,7 @@ class DiagnosticSupport {
     final result = <String, Object?>{
       'schema_version': 1,
       'collected_at': raw['collected_at'],
+      if (unreliableClock) 'clock_unreliable': true,
       'collection': {
         if (collection['report'] != null)
           'report': _enum(collection['report'], {
@@ -139,7 +161,7 @@ class DiagnosticSupport {
           }),
         'application_log': _log(collection['application_log']),
         'native': _log(collection['native']),
-        'native_log': _log(collection['native_log']),
+        'native_log': _log(collection['native_log'], nativeLog: true),
       },
       if (raw['environment'] != null)
         'environment': _environment(raw['environment']),
@@ -243,6 +265,11 @@ class DiagnosticSupport {
     for (final entry in raw.entries) {
       final MapEntry(:key, :value) = entry;
       if (const {'timestamp', 'area', 'event'}.contains(key)) continue;
+      // Old macOS mirrors span multiple desktops and predate the current
+      // session. Only the live, owner-checked snapshot can carry byte totals.
+      if (PlatformFeatures.isMacOS && (key == 'tx_bytes' || key == 'rx_bytes')) {
+        continue;
+      }
       if (key == 'code') {
         if (value is int && value >= 0 && value <= 0xffffffff ||
             _nativeCode(value)) {
@@ -574,8 +601,14 @@ class DiagnosticSupport {
     };
   }
 
-  static Map<String, Object?> _log(Object? value, {bool allowEvents = false}) {
+  static Map<String, Object?> _log(
+    Object? value, {
+    bool allowEvents = false,
+    bool nativeLog = false,
+  }) {
     final raw = _map(value);
+    const mirrorFields = {'refresh', 'origin', 'age_ms'};
+    final mirror = nativeLog && PlatformFeatures.isMacOS;
     // nativeObservation separately validates and extracts events.
     _keys(raw, {
       'status',
@@ -583,12 +616,39 @@ class DiagnosticSupport {
       'discarded_lines',
       'win32_error',
       if (allowEvents) 'events',
+      if (mirror) ...mirrorFields,
     });
     if (raw['truncated'] is! bool || raw['discarded_lines'] is! int) {
       _invalid();
     }
+    final provenance = <String, Object?>{};
+    if (mirror && raw.keys.any(mirrorFields.contains)) {
+      final refresh = _enum(raw['refresh'], {
+        'updated',
+        'no_session',
+        'timeout',
+        'request_failed',
+        'invalid_reply',
+        'write_failed',
+      });
+      final origin = _enum(raw['origin'], {'live', 'cache', 'none'});
+      final expected = raw['status'] != 'ok'
+          ? 'none'
+          : refresh == 'updated'
+          ? 'live'
+          : 'cache';
+      if (origin != expected || (origin == 'none' && raw['age_ms'] != null)) {
+        _invalid();
+      }
+      provenance['refresh'] = refresh;
+      provenance['origin'] = origin;
+      provenance.addAll(
+        _intFields(raw, {'age_ms'}, maximum: 9007199254740991),
+      );
+    }
     return {
       'status': _enum(raw['status'], _logStates),
+      ...provenance,
       ..._boolFields(raw, {'truncated'}),
       ..._intFields(raw, {'discarded_lines'}, maximum: 1000000),
       ..._intFields(raw, {'win32_error'}),

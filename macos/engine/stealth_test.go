@@ -193,8 +193,11 @@ func TestXrayLogsBecomeRateLimitedCodes(t *testing.T) {
 // The public path of a stamped build, without traffic: no datagram reaches
 // the relay, so nothing is dialled.
 func TestStampedRelayLifecycle(t *testing.T) {
+	if !xrayPatchApplied {
+		t.Skip("unpatched build: tools/build-engine.sh --test runs this")
+	}
 	if !stealthStamped() {
-		t.Skip("unstamped build: tools/build-engine.sh --test runs this")
+		t.Fatal("patched Xray requires a matching Stealth stamp")
 	}
 	useTestDevices(t, func(context.Context) bool { return false })
 	if !strings.Contains(engineInfo(), `"xray":"26.11.9"`) {

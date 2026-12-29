@@ -8,7 +8,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/api_client.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/native_tunnel_errors.dart';
 import 'package:fuzevpn_macos/core/platform_features.dart';
+import 'package:fuzevpn_macos/core/secure_store.dart';
 
 import 'automatic_protocol_test.dart' as automatic;
 import 'support/audit_fixtures.dart' as fixtures;
@@ -25,7 +27,15 @@ const _location = Location(
 class _Session {
   VpnProtocol? owner;
   VpnProtocol? engine;
+  bool foreign = false;
+  void Function()? afterRelease;
+  int presenceReads = 0;
   final log = <String>[];
+
+  bool hasProtection(VpnProtocol family) {
+    presenceReads++;
+    return owner == family;
+  }
 
   void prepare(VpnProtocol family) {
     log.add('${family.name}.prepare');
@@ -49,11 +59,19 @@ class _Session {
     log.add('released');
     owner = null;
     engine = null;
+    final callback = afterRelease;
+    afterRelease = null;
+    callback?.call();
   }
 
   NetworkProtectionStatus status(VpnProtocol family) => NetworkProtectionStatus(
     active: owner == family,
+    ownedByAnotherUser: owner == family && foreign,
     killSwitch: true,
+    killSwitchVerified: owner == family,
+    sessionGeneration: foreign ? 'replacement' : 'session',
+    appliedSplitMode: 'off',
+    hasRouteExceptions: false,
     phase: owner != family
         ? 'inactive'
         : engine == null
@@ -72,7 +90,8 @@ class _WireGuard extends automatic.AutomaticWireGuard {
   @override
   Future<VpnProtocol?> activeProtocol() async => session.engine;
   @override
-  Future<bool> isNetworkProtectionActive() async => session.owner == _family;
+  Future<bool> isNetworkProtectionActive() async =>
+      session.hasProtection(_family);
   @override
   Future<NetworkProtectionStatus> networkProtectionStatus() async =>
       session.status(_family);
@@ -91,6 +110,7 @@ class _OpenVpn extends automatic.AutomaticOpenVpn {
   _OpenVpn(this.session);
   final _Session session;
   bool importFails = false;
+  bool promotionFails = false;
   static const _family = VpnProtocol.openVpn;
 
   @override
@@ -98,7 +118,8 @@ class _OpenVpn extends automatic.AutomaticOpenVpn {
   @override
   Future<bool> isConnected() async => session.engine == _family;
   @override
-  Future<bool> isNetworkProtectionActive() async => session.owner == _family;
+  Future<bool> isNetworkProtectionActive() async =>
+      session.hasProtection(_family);
   @override
   Future<NetworkProtectionStatus> networkProtectionStatus() async =>
       session.status(_family);
@@ -117,6 +138,12 @@ class _OpenVpn extends automatic.AutomaticOpenVpn {
       throw PlatformException(code: 'openvpn_connection_timeout');
     }
     session.connect(_family);
+    if (promotionFails) {
+      session.suspend(_family);
+      // The runner retired the unprotected session after suspending Core.
+      session.owner = null;
+      throw PlatformException(code: 'openvpn_local_identity_failed');
+    }
   }
 
   @override
@@ -224,8 +251,265 @@ class _Api extends fixtures.ProbeApi {
   return (app: app, session: session, api: api, openVpn: openVpn);
 }
 
+class _NoReconnectStore extends fixtures.ProbeStore {
+  @override
+  Future<SecuritySettings> securitySettings() async => const SecuritySettings(
+    killSwitch: true,
+    dnsProtection: true,
+    webRtcProtection: true,
+    automaticReconnect: false,
+  );
+}
+
+class _SuspendingWireGuard extends _WireGuard {
+  _SuspendingWireGuard(super.session);
+
+  @override
+  Future<NetworkProtectionStatus> networkProtectionStatus() async {
+    if (session.engine == VpnProtocol.wireGuard) {
+      session.suspend(VpnProtocol.wireGuard);
+    }
+    return super.networkProtectionStatus();
+  }
+}
+
+class _RecoveringWireGuard extends _WireGuard {
+  _RecoveringWireGuard(super.session);
+  bool _fail = true;
+  bool _oldSnapshot = true;
+
+  @override
+  Future<bool> isConnected() async {
+    if (_fail) {
+      _fail = false;
+      throw PlatformException(code: 'runtime_status_unavailable');
+    }
+    return super.isConnected();
+  }
+
+  @override
+  Future<NetworkProtectionStatus> networkProtectionStatus() async {
+    if (!_oldSnapshot) return super.networkProtectionStatus();
+    _oldSnapshot = false;
+    // This parallel query sampled the session before OpenVPN took over.
+    return const NetworkProtectionStatus(
+      active: true,
+      phase: 'tunnel',
+      killSwitch: false,
+      sessionOwner: 'wireguard',
+      sessionGeneration: 'old-session',
+    );
+  }
+}
+
+class _ChangingOpenVpn extends _OpenVpn {
+  _ChangingOpenVpn(
+    super.session, {
+    this.afterCheck = false,
+    this.healthy = true,
+  });
+  final bool afterCheck;
+  final bool healthy;
+
+  @override
+  Future<bool> isConnected() async {
+    final before = session.engine == VpnProtocol.openVpn;
+    if (session.engine == VpnProtocol.wireGuard) {
+      session.connect(VpnProtocol.openVpn);
+    }
+    if (afterCheck) return before && healthy;
+    return super.isConnected();
+  }
+
+  @override
+  Future<NetworkProtectionStatus> networkProtectionStatus() async {
+    if (session.engine != VpnProtocol.openVpn) {
+      return super.networkProtectionStatus();
+    }
+    return const NetworkProtectionStatus(
+      active: true,
+      phase: 'tunnel',
+      ownedByAnotherUser: true,
+      killSwitch: false,
+      sessionOwner: 'openvpn',
+      sessionGeneration: 'other-session',
+      appliedSplitMode: 'off',
+      hasRouteExceptions: false,
+    );
+  }
+}
+
 void main() {
   setUp(() => withHostPlatform(HostPlatform.macos));
+
+  for (final first in [VpnProtocol.wireGuard, VpnProtocol.openVpn]) {
+    final next = first == VpnProtocol.wireGuard
+        ? VpnProtocol.openVpn
+        : VpnProtocol.wireGuard;
+    for (final result in [
+      'runtime_owned_by_another_user',
+      'runtime_status_unavailable',
+      'connection_cancelled',
+      'broker_response_timeout',
+      null,
+    ]) {
+      test(
+        'disconnect ${first.name} leaves a replacement alone ($result)',
+        () async {
+          final h = _running(first);
+          h.app.vpnStatus = VpnStatus.connected;
+          h.session.afterRelease = () {
+            h.session
+              ..foreign = true
+              ..connect(next);
+            if (result != null) throw PlatformException(code: result);
+          };
+          await h.app.disconnectVpn();
+          expect(h.session.log, [
+            '${first.name}.disconnect',
+            'released',
+            '${next.name}.connect',
+          ]);
+          expect(h.session.engine, next);
+          // Only a lost reply needs recovery from the single-family bit.
+          expect(
+            h.session.presenceReads,
+            result == 'broker_response_timeout' ? 1 : 0,
+          );
+          expect(h.app.activeProtocol, next);
+          expect(h.app.usesAnotherAccountsVpn, isTrue);
+          expect(h.app.vpnStatus, VpnStatus.connected);
+          // A new explicit action can target the other desktop's session.
+          await h.app.disconnectVpn();
+          expect(h.session.log.skip(3), [
+            '${next.name}.disconnect',
+            'released',
+          ]);
+          expect(h.session.engine, isNull);
+          expect(h.app.vpnStatus, VpnStatus.disconnected);
+        },
+      );
+    }
+  }
+
+  test(
+    'failed identity promotion preserves the OpenVPN error after retirement',
+    () async {
+      final h = _running(VpnProtocol.openVpn);
+      h.app
+        ..killSwitchEnabled = false
+        ..protocolPreference = VpnProtocolPreference.openVpn
+        ..vpnStatus = VpnStatus.connected;
+      h.openVpn.promotionFails = true;
+      await h.app.renewOpenVpnProfile();
+      expect(h.session.log, [
+        'openVpn.disconnect',
+        'released',
+        'openVpn.connect',
+        'openVpn.suspend',
+      ]);
+      expect(h.app.vpnStatus, VpnStatus.error);
+      expect(h.app.canDisconnectVpn, isFalse);
+      expect(
+        h.app.errorMessage,
+        openVpnPlatformErrorMessage('openvpn_local_identity_failed'),
+      );
+    },
+  );
+
+  test('audit shared - a protocol change between reads must never trigger '
+      'Disconnect', () async {
+    final session = _Session()..connect(VpnProtocol.wireGuard);
+    final app = AppController(
+      api: _Api(),
+      store: fixtures.ProbeStore(),
+      window: fixtures.ProbeWindow(),
+      wireguard: _WireGuard(session),
+      openVpn: _ChangingOpenVpn(session),
+    );
+    addTearDown(app.dispose);
+    await app.initialize();
+    expect(session.log, ['wireGuard.connect', 'openVpn.connect']);
+    expect(session.engine, VpnProtocol.openVpn);
+    expect(app.usesAnotherAccountsVpn, isTrue);
+    expect(app.vpnStatus, VpnStatus.connected);
+    expect(app.activeProtocol, VpnProtocol.openVpn);
+  });
+
+  test('startup recovery resolves conflicting snapshots', () async {
+    final session = _Session()..connect(VpnProtocol.wireGuard);
+    final app = AppController(
+      api: _Api(),
+      store: fixtures.ProbeStore(),
+      window: fixtures.ProbeWindow(),
+      wireguard: _RecoveringWireGuard(session),
+      openVpn: _ChangingOpenVpn(session),
+    );
+    addTearDown(app.dispose);
+    await app.initialize();
+    expect(session.log, ['wireGuard.connect', 'openVpn.connect']);
+    expect(app.usesAnotherAccountsVpn, isTrue);
+    expect(app.vpnStatus, VpnStatus.connected);
+    expect(app.activeProtocol, VpnProtocol.openVpn);
+  });
+
+  test('an engine suspended after its health check is not connected', () async {
+    final session = _Session()..connect(VpnProtocol.wireGuard);
+    final app = AppController(
+      api: _Api(),
+      store: _NoReconnectStore(),
+      window: fixtures.ProbeWindow(),
+      wireguard: _SuspendingWireGuard(session),
+      openVpn: _OpenVpn(session),
+    );
+    addTearDown(app.dispose);
+    final statuses = <VpnStatus>[];
+    app.addListener(() => statuses.add(app.vpnStatus));
+    await app.initialize();
+    expect(statuses, isNot(contains(VpnStatus.connected)));
+    expect(app.vpnStatus, VpnStatus.blocked);
+    expect(app.activeProtocol, isNull);
+    expect(session.log, isNot(contains('released')));
+  });
+
+  for (final healthy in [true, false]) {
+    test('owner changes after health reads (healthy: $healthy)', () async {
+      final session = _Session()..connect(VpnProtocol.wireGuard);
+      final app = AppController(
+        api: _Api(),
+        store: fixtures.ProbeStore(),
+        window: fixtures.ProbeWindow(),
+        wireguard: _WireGuard(session),
+        openVpn: _ChangingOpenVpn(session, afterCheck: true, healthy: healthy),
+      );
+      addTearDown(app.dispose);
+      await app.initialize();
+      expect(session.log, ['wireGuard.connect', 'openVpn.connect']);
+      expect(app.usesAnotherAccountsVpn, isTrue);
+      expect(app.vpnStatus, healthy ? VpnStatus.connected : VpnStatus.error);
+      expect(app.activeProtocol, healthy ? VpnProtocol.openVpn : null);
+    });
+  }
+
+  test('a cancelled removal resolves a newly switched session', () async {
+    final session = _Session();
+    final app = AppController(
+      api: _Api(),
+      store: fixtures.ProbeStore(),
+      window: fixtures.ProbeWindow(),
+      wireguard: _WireGuard(session),
+      openVpn: _ChangingOpenVpn(session, afterCheck: true),
+    );
+    addTearDown(app.dispose);
+    await app.initialize();
+    expect(app.canUninstallNetworkExtension, isTrue);
+    session.connect(VpnProtocol.wireGuard);
+    await app.uninstallNetworkExtension();
+    expect(session.log, ['wireGuard.connect', 'openVpn.connect']);
+    expect(app.usesAnotherAccountsVpn, isTrue);
+    expect(app.vpnStatus, VpnStatus.connected);
+    expect(app.activeProtocol, VpnProtocol.openVpn);
+  });
 
   test(
     'an OpenVPN renewal over a WireGuard tunnel keeps the session',

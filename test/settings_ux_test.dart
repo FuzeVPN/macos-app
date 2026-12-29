@@ -30,6 +30,9 @@ class _SettingsController extends AppController {
   @override
   Future<void> initialize() async {}
 
+  @override
+  bool vpnConfigurationRequested = false;
+
   void rebuild() => notifyListeners();
 }
 
@@ -317,6 +320,31 @@ void main() {
     },
   );
 
+  testWidgets('P07: macOS pending consent and extension outage', (
+    tester,
+  ) async {
+    withHostPlatform(HostPlatform.macos);
+    final app = _SettingsController();
+    await mount(tester, app);
+    await _select(tester, 'privacy');
+    final prompt = find.textContaining('macOS vous demande d’autoriser');
+    expect(prompt, findsNothing);
+    for (final waiting in [true, false]) {
+      app
+        ..vpnConfigurationRequested = waiting
+        ..vpnStatus = waiting ? VpnStatus.preparing : VpnStatus.error
+        ..rebuild();
+      await tester.pumpAndSettle();
+      expect(prompt, waiting ? findsOne : findsNothing);
+      expect(find.textContaining('Avant son activation'), findsOneWidget);
+      expect(find.textContaining('extension réseau s’arrête'), findsOneWidget);
+      expect(find.textContaining('Protection garantie'), findsNothing);
+      expect(find.textContaining('toujours dans le tunnel'), findsNothing);
+      expect(find.textContaining('Protections appliquées'), findsNothing);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('macOS: the system panel, the menu bar and the extension', (
     tester,
   ) async {
@@ -360,15 +388,30 @@ void main() {
     expect(find.byIcon(Icons.laptop_mac_outlined), findsOneWidget);
 
     // The menu bar extra preference is saved for the next launch.
-    await tester.tap(
-      find.widgetWithText(
-        SwitchListTile,
-        'Afficher l’icône dans la barre des menus',
-      ),
+    final menuBarSwitch = find.widgetWithText(
+      SwitchListTile,
+      'Afficher l’icône dans la barre des menus',
     );
+    final menuBarLaunch = find.text(
+      'FuzeVPN démarre dans la barre des menus lorsque vous ouvrez votre session.',
+    );
+    await tester.tap(menuBarSwitch);
     await tester.pumpAndSettle();
     expect(app.menuBarIconVisible, isFalse);
     expect(writes, ['write menu_bar_icon=false']);
+    expect(menuBarLaunch, findsNothing);
+    final login = find.widgetWithText(
+      SwitchListTile,
+      'Lancer FuzeVPN à l’ouverture de session',
+    );
+    await tester.tap(login);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(login).value, isTrue);
+    expect(tester.widget<SwitchListTile>(menuBarSwitch).value, isFalse);
+    expect(menuBarLaunch, findsNothing);
+    await tester.tap(menuBarSwitch);
+    await tester.pumpAndSettle();
+    expect(menuBarLaunch, findsOneWidget);
 
     // Disconnected: the extension can be removed, once confirmed.
     final uninstall = find.byKey(
@@ -425,12 +468,14 @@ void main() {
       ..rebuild();
     await tester.pumpAndSettle();
 
-    // DNS and WebRTC protection are guaranteed with the kill switch only.
+    // macOS uses the routes of the extension in place of separate controls.
     await _select(tester, 'privacy');
-    expect(
-      find.text('Protection garantie avec le kill switch sur macOS.'),
-      findsOneWidget,
-    );
+    expect(find.byKey(const ValueKey('settings-vm-routing')), findsOneWidget);
+    expect(find.textContaining('règles de routage'), findsOneWidget);
+    expect(find.textContaining('Protection garantie'), findsNothing);
+    for (final name in ['Protection DNS', 'Protection WebRTC']) {
+      expect(find.widgetWithText(SwitchListTile, name), findsNothing);
+    }
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -440,10 +485,12 @@ void main() {
     expect(find.text('Afficher l’icône dans la barre des menus'), findsNothing);
     expect(find.text('Désinstaller l’extension réseau'), findsNothing);
     await _select(tester, 'privacy');
-    expect(
-      find.text('Protection garantie avec le kill switch sur macOS.'),
-      findsNothing,
-    );
+    expect(find.byKey(const ValueKey('settings-vm-routing')), findsNothing);
+    expect(find.textContaining('règles de routage'), findsNothing);
+    for (final name in ['Protection DNS', 'Protection WebRTC']) {
+      final tile = find.widgetWithText(SwitchListTile, name);
+      expect(tester.widget<SwitchListTile>(tile).onChanged, isNotNull);
+    }
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

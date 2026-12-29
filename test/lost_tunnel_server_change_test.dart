@@ -70,8 +70,10 @@ void main() {
       ]) {
         testWidgets('$retry that meets the end of the account session leaves '
             'the native attempts', (tester) async {
-          // Stealth needs the account.
-          if (preference == VpnProtocolPreference.stealth) return;
+          if (preference == VpnProtocolPreference.stealth) {
+            markTestSkipped('Stealth needs a signed-in account to retry.');
+            return;
+          }
           final lab = await _refusedAtRetry(
             tester,
             preference,
@@ -332,15 +334,14 @@ Future<void> _choose(WidgetTester tester, AppController app) async {
     await app.prepareLocationChange(serverB),
     LocationChangePreparation.selectedLocally,
   );
-  if (app.canRetryWhileBlocked) await _run(tester, app.retryConnection());
+  await _run(tester, app.retrySelectedLocationWhileBlocked(serverB));
 }
 
 /// Confirms the change to [serverB], as the window does.
 Future<void> _confirm(AppController app) async {
   final outcome = await app.confirmLocationChange(serverB);
-  if (outcome == LocationChangePreparation.selectedLocally &&
-      app.canRetryWhileBlocked) {
-    await app.retryConnection();
+  if (outcome == LocationChangePreparation.selectedLocally) {
+    await app.retrySelectedLocationWhileBlocked(serverB);
   }
 }
 
@@ -493,6 +494,10 @@ class _Session {
       : NetworkProtectionStatus(
           active: true,
           killSwitch: killSwitch,
+          killSwitchVerified: killSwitch,
+          sessionGeneration: 'session',
+          appliedSplitMode: 'off',
+          hasRouteExceptions: false,
           phase: engine == null ? 'prepared' : 'tunnel',
         );
 }

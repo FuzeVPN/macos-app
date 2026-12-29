@@ -48,6 +48,12 @@ class NetworkProtectionStatus {
     this.onDemandArmed = false,
     this.configurationRequestOpen = false,
     this.splitTunnelRangesUnrouted = false,
+    this.sessionOwner,
+    this.sessionGeneration,
+    this.appliedSplitMode,
+    this.appliedIpv4Only,
+    this.hasRouteExceptions,
+    this.killSwitchVerified = false,
   });
 
   final bool active;
@@ -82,7 +88,65 @@ class NetworkProtectionStatus {
   /// tunnel, which does not carry their address family, and stay blocked.
   /// Set only while a tunnel runs; Windows never sends it.
   final bool splitTunnelRangesUnrouted;
-  bool get blocksTraffic => active && killSwitch;
+
+  /// macOS reports the observed engine and an opaque identifier for this
+  /// application of its settings. Neither identifies a user or a destination.
+  final String? sessionOwner;
+  final String? sessionGeneration;
+
+  /// Absent for an older extension, a pending or failed application of the
+  /// settings, or a mismatch with the session's current phase or routing flags.
+  final String? appliedSplitMode;
+  final bool? appliedIpv4Only;
+  final bool? hasRouteExceptions;
+  final bool killSwitchVerified;
+
+  bool get planConfirmed =>
+      active &&
+      sessionGeneration != null &&
+      appliedSplitMode != null &&
+      hasRouteExceptions != null;
+
+  bool get confirmedKillSwitch =>
+      active &&
+      killSwitch &&
+      (!PlatformFeatures.isMacOS || (planConfirmed && killSwitchVerified));
+
+  /// Full routing coverage if the engine is unavailable. A silent tunnel
+  /// keeps its applied routes until the extension installs its standby plan.
+  bool get blocksTraffic =>
+      confirmedKillSwitch &&
+      (!PlatformFeatures.isMacOS ||
+          (hasRouteExceptions == false &&
+              (phase == 'prepared' ||
+                  (phase == 'tunnel' && appliedSplitMode != 'include'))));
+
+  /// An unanswered observation cannot release a session or change its owner,
+  /// but it cannot keep endorsing an earlier generation of network settings.
+  NetworkProtectionStatus withoutConfirmation() => NetworkProtectionStatus(
+    active: active,
+    killSwitch: killSwitch,
+    phase: phase,
+    ownedByAnotherUser: ownedByAnotherUser,
+    sessionOwner: sessionOwner,
+  );
+
+  /// Two observations of the same phase can describe different sessions,
+  /// protections or accounts. Keep the comparison independent of preferences.
+  bool sameProtectionAs(NetworkProtectionStatus? other) =>
+      other != null &&
+      active == other.active &&
+      phase == other.phase &&
+      killSwitch == other.killSwitch &&
+      ownedByAnotherUser == other.ownedByAnotherUser &&
+      runtimeAbsent == other.runtimeAbsent &&
+      splitTunnelRangesUnrouted == other.splitTunnelRangesUnrouted &&
+      sessionOwner == other.sessionOwner &&
+      sessionGeneration == other.sessionGeneration &&
+      appliedSplitMode == other.appliedSplitMode &&
+      appliedIpv4Only == other.appliedIpv4Only &&
+      hasRouteExceptions == other.hasRouteExceptions &&
+      killSwitchVerified == other.killSwitchVerified;
 
   factory NetworkProtectionStatus.fromMap(Map<Object?, Object?> value) {
     final active = value['active'];
@@ -95,6 +159,12 @@ class NetworkProtectionStatus {
     final configurationRequestOpen = value['configurationRequestOpen'] ?? false;
     final splitTunnelRangesUnrouted =
         value['splitTunnelRangesUnrouted'] ?? false;
+    final sessionOwner = value['sessionOwner'];
+    final sessionGeneration = value['sessionGeneration'];
+    final appliedSplitMode = value['appliedSplitMode'];
+    final appliedIpv4Only = value['appliedIpv4Only'];
+    final hasRouteExceptions = value['hasRouteExceptions'];
+    final killSwitchVerified = value['killSwitchVerified'] ?? false;
     if (active is! bool ||
         killSwitch is! bool ||
         phase is! String ||
@@ -104,6 +174,28 @@ class NetworkProtectionStatus {
         onDemandArmed is! bool ||
         configurationRequestOpen is! bool ||
         splitTunnelRangesUnrouted is! bool ||
+        sessionOwner is! String? ||
+        (sessionOwner != null &&
+            !{
+              'none',
+              'wireguard',
+              'amneziawg',
+              'openvpn',
+              'stealth',
+            }.contains(sessionOwner)) ||
+        sessionGeneration is! String? ||
+        (sessionGeneration != null &&
+            (sessionGeneration.isEmpty || sessionGeneration.length > 64)) ||
+        appliedSplitMode is! String? ||
+        appliedIpv4Only is! bool? ||
+        (appliedSplitMode != null &&
+            !{'off', 'include', 'exclude'}.contains(appliedSplitMode)) ||
+        hasRouteExceptions is! bool? ||
+        killSwitchVerified is! bool ||
+        (killSwitchVerified && (!active || !killSwitch)) ||
+        (appliedSplitMode == 'include' &&
+            phase == 'tunnel' &&
+            hasRouteExceptions == false) ||
         !{'inactive', 'prepared', 'tunnel'}.contains(phase) ||
         active != (phase != 'inactive') ||
         (stoppedOutsideApp && active) ||
@@ -121,6 +213,12 @@ class NetworkProtectionStatus {
       onDemandArmed: onDemandArmed,
       configurationRequestOpen: configurationRequestOpen,
       splitTunnelRangesUnrouted: splitTunnelRangesUnrouted,
+      sessionOwner: sessionOwner,
+      sessionGeneration: sessionGeneration,
+      appliedSplitMode: appliedSplitMode,
+      appliedIpv4Only: appliedIpv4Only,
+      hasRouteExceptions: hasRouteExceptions,
+      killSwitchVerified: killSwitchVerified,
     );
   }
 }
@@ -223,6 +321,10 @@ LocationMigrationStatus? locationMigrationStatusFromApi(String value) =>
       _ => null,
     };
 
+// Bound oversized delays before converting to microseconds for timers.
+// The shorter lifetime of pending diagnostics does not apply to a VPN.
+const maxServerRetrySeconds = 0x7fffffff;
+
 /// Public, non-secret state of an asynchronous device location change.
 class LocationMigration {
   const LocationMigration({
@@ -232,6 +334,7 @@ class LocationMigration {
     required this.targetLocationId,
     required this.status,
     required this.retryAfterSeconds,
+    this.hasRetryAfterHeader = false,
   });
 
   final String migrationId;
@@ -240,6 +343,7 @@ class LocationMigration {
   final String targetLocationId;
   final LocationMigrationStatus status;
   final int retryAfterSeconds;
+  final bool hasRetryAfterHeader;
 
   factory LocationMigration.fromJson(
     Map<String, dynamic> json, {
@@ -270,7 +374,10 @@ class LocationMigration {
               bodyRetryAfter == bodyRetryAfter.roundToDouble()
         ? bodyRetryAfter.toInt()
         : null;
-    final seconds = retryAfterSeconds ?? bodySeconds ?? 2;
+    // The body suggests a polling cadence (bounded to two minutes).
+    // An explicit HTTP Retry-After takes precedence and may be much longer.
+    final pollSeconds = bodySeconds ?? 2;
+    final seconds = retryAfterSeconds ?? (pollSeconds > 120 ? 120 : pollSeconds);
     if (seconds < 0) {
       throw const FormatException('Migration d’emplacement invalide.');
     }
@@ -280,9 +387,9 @@ class LocationMigration {
       sourceLocationId: requiredIdentifier('source_location_id'),
       targetLocationId: requiredIdentifier('target_location_id'),
       status: status,
-      // A long wait is no reason to lose an accepted migration: it is
-      // followed again after two minutes at most.
-      retryAfterSeconds: seconds > 120 ? 120 : seconds,
+      // Apply the same bound as the transport's Retry-After decoder.
+      retryAfterSeconds: seconds.clamp(0, maxServerRetrySeconds),
+      hasRetryAfterHeader: retryAfterSeconds != null,
     );
   }
 }
@@ -399,6 +506,7 @@ bool _isIpv4Cidr(String value) {
   final prefix = parts.length == 2 ? int.tryParse(parts[1]) : null;
   return parts.length == 2 &&
       prefix != null &&
+      parts[1] == prefix.toString() &&
       prefix >= 0 &&
       prefix <= 32 &&
       InternetAddress.tryParse(parts[0])?.type == InternetAddressType.IPv4;
@@ -816,7 +924,10 @@ class OpenVpnActivation {
       throw const FormatException('Profil OpenVPN invalide.');
     }
     final rawCiphers = json['ciphers'];
-    if (rawCiphers is! List || rawCiphers.isEmpty) {
+    final maximum = PlatformFeatures.openVpnMaximumCiphers;
+    if (rawCiphers is! List ||
+        rawCiphers.isEmpty ||
+        (maximum != null && rawCiphers.length > maximum)) {
       throw const FormatException('Profil OpenVPN invalide.');
     }
     final ciphers = rawCiphers
@@ -846,15 +957,7 @@ class OpenVpnActivation {
         .toList(growable: false);
 
     final address = requiredValue('address');
-    final cidr = address.split('/');
-    final prefix = cidr.length == 2 ? int.tryParse(cidr[1]) : null;
-    if (cidr.length != 2 ||
-        prefix == null ||
-        prefix < 0 ||
-        prefix > 32 ||
-        InternetAddress.tryParse(cidr.first)?.type !=
-            InternetAddressType.IPv4 ||
-        json['remote_cert_tls_server'] != true) {
+    if (json['remote_cert_tls_server'] != true) {
       throw const FormatException('Profil OpenVPN invalide.');
     }
     final historicalAllowedIps = json.containsKey('allowed_ips')
@@ -865,10 +968,8 @@ class OpenVpnActivation {
       address: address,
       historicalAllowedIps: historicalAllowedIps,
     );
-    final notAfterRaw = requiredValue('not_after');
-    final notAfter = DateTime.tryParse(notAfterRaw);
-    if (!RegExp(r'^\d{4}-\d{2}-\d{2}T').hasMatch(notAfterRaw) ||
-        notAfter == null) {
+    final notAfter = parseApiInstant(requiredValue('not_after'));
+    if (notAfter == null) {
       throw const FormatException('Profil OpenVPN invalide.');
     }
 
@@ -933,14 +1034,16 @@ class AuthSession {
 
   final String accessToken;
 
-  factory AuthSession.fromJson(Map<String, dynamic> json) {
-    final accessToken = json['access_token'];
-    if (accessToken is! String ||
-        RegExp(r'^[\x21-\x7e]{1,8192}$').stringMatch(accessToken) !=
-            accessToken) {
+  factory AuthSession.fromJson(Map<String, dynamic> json) =>
+      AuthSession(accessToken: requireAccessToken(json['access_token']));
+
+  /// Older classic tokens have several shapes. All must be safe to send
+  /// as a bearer, including after a read from protected storage.
+  static String requireAccessToken(Object? value) {
+    if (!_isSessionToken(value)) {
       throw const FormatException('Réponse d’authentification invalide.');
     }
-    return AuthSession(accessToken: accessToken);
+    return value as String;
   }
 }
 
@@ -948,11 +1051,25 @@ bool _isSessionToken(Object? value) =>
     value is String &&
     RegExp(r'^[\x21-\x7e]{1,8192}$').stringMatch(value) == value;
 
-DateTime? _sessionDate(Object? value) {
+final _apiInstant = RegExp(
+  r'^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d'
+  r'(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$',
+);
+
+/// Validate the calendar day before applying the zone. DateTime.tryParse
+/// alone normalizes impossible dates and assumes local time without a zone.
+DateTime? parseApiInstant(Object? value) {
   if (value is! String || value.length > 64) return null;
-  final date = DateTime.tryParse(value);
-  // Only a date with its zone is an API UTC instant.
-  return date != null && date.isUtc ? date : null;
+  final match = _apiInstant.firstMatch(value);
+  if (match == null) return null;
+  final year = int.parse(match[1]!);
+  final month = int.parse(match[2]!);
+  final day = int.parse(match[3]!);
+  final date = DateTime.utc(year, month, day);
+  if (date.year != year || date.month != month || date.day != day) {
+    return null;
+  }
+  return DateTime.tryParse(value);
 }
 
 /// The token pair of a renewable session and the API's UTC expiries, as the
@@ -973,8 +1090,8 @@ class SessionTokens {
   factory SessionTokens.fromJson(Map<String, dynamic> json) {
     final accessToken = json['access_token'];
     final refreshToken = json['refresh_token'];
-    final expiresAt = _sessionDate(json['expires_at']);
-    final refreshExpiresAt = _sessionDate(json['refresh_expires_at']);
+    final expiresAt = parseApiInstant(json['expires_at']);
+    final refreshExpiresAt = parseApiInstant(json['refresh_expires_at']);
     if (!_isSessionToken(accessToken) ||
         !_isSessionToken(refreshToken) ||
         expiresAt == null ||

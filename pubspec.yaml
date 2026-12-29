@@ -29,6 +29,9 @@ dev_dependencies:
   flutter_lints: 5.0.0
 
 flutter:
+  config:
+    # A developer's global Flutter settings must not drop the Intel slice.
+    enable-macos-arm64-only: false
   uses-material-design: true
   assets:
     - assets/branding/fuzevpn-emblem-512.png

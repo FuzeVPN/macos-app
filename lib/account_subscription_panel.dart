@@ -129,11 +129,12 @@ class _SubscriptionDetails extends StatelessWidget {
   Widget build(BuildContext context) {
     final renews =
         subscription.renewsAutomatically && !subscription.cancelAtPeriodEnd;
-    // A renewing period ends on its next charge: show that date once, unless
-    // that charge date is missing or the payment is overdue.
+    // A renewing period may end before or after its next charge.
+    final nextCharge = subscription.nextChargeAt;
     final expiryIsNextCharge =
         renews &&
-        subscription.nextChargeAt != null &&
+        nextCharge != null &&
+        (subscription.expiresAt?.isAtSameMomentAs(nextCharge) ?? false) &&
         subscription.status != SubscriptionStatus.pastDue;
     final facts = [
       _SubscriptionFact(

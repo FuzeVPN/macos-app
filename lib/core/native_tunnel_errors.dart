@@ -52,10 +52,10 @@ String get runtimeOwnedByAnotherUserMessage =>
 const localIdentityUnavailableMessage =
     'L’identité VPN enregistrée sur ce PC est illisible. Créez-en une nouvelle pour cet appareil uniquement.';
 
-/// Included IPv6 ranges on a location without IPv6: the service blocks
-/// them outside the tunnel instead of letting them out in clear (M9).
+/// Included IPv6 ranges the connection cannot carry (M9), including when
+/// the user selected IPv4 only.
 const splitTunnelRangesUnroutedMessage =
-    'Ce serveur ne transporte pas l’IPv6 : les plages IPv6 de la liste restent bloquées tant que le VPN est connecté.';
+    'Les plages IPv6 de la liste restent bloquées tant que le VPN est connecté.';
 
 const _installationRequiredMessage =
     'Installez FuzeVPN dans un dossier protégé pour activer le VPN.';

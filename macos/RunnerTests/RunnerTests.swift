@@ -11,6 +11,7 @@
 import AppKit
 import Foundation
 import NetworkExtension
+import ServiceManagement
 import SystemExtensions
 import XCTest
 
@@ -592,6 +593,22 @@ final class RunnerTests: XCTestCase {
         XCTAssertNil(amneziaWg["splitTunnelRoutes"])
     }
 
+    func testStealthRelayAddressCorpus() throws {
+        struct Corpus: Decodable {
+            let profile: [String: JSONValue]
+            let addresses: [String: Bool]
+        }
+        let url = try XCTUnwrap(Bundle(for: type(of: self)).url(
+            forResource: "stealth_relay_addresses", withExtension: "json"))
+        let corpus = try JSONDecoder().decode(Corpus.self, from: Data(contentsOf: url))
+        XCTAssertFalse(corpus.addresses.isEmpty)
+        for (address, accepted) in corpus.addresses {
+            var profile = corpus.profile
+            profile["address"] = .string(address)
+            XCTAssertEqual(StealthProfile.isValid(profile), accepted, address)
+        }
+    }
+
     func testARenewedStealthAccessReplacesTheEntryOfItsOwnRecord() throws {
         func entry(_ address: String, _ type: String, _ shortId: String) -> JSONValue {
             .object([
@@ -678,10 +695,99 @@ final class RunnerTests: XCTestCase {
         XCTAssertEqual(RestorePolicy.amneziaWgRecord(from: reconnect, protection: [:])?.epoch, "epoch-1")
     }
 
-    func testOnlyAReleaseOrARemovedIdentityRenewsTheEpoch() throws {
+    func testNewManagersDoNotShareTheRestoreRecordOfAnEarlierConfiguration() throws {
+        let protection = try XCTUnwrap(ProtectionOptions.decode(["killSwitch": .bool(true)]))
+        let plan = SessionPlan(owner: .wireguard, protection: protection)
+        let first = plan.providerConfiguration(over: nil)
+        let epoch = try XCTUnwrap(SavedEpoch.of(first))
+        XCTAssertNotNil(SavedEpoch.of(plan.providerConfiguration(over: [:])))
+        let old = TunnelRequest(method: "wireguard.connect", epoch: epoch)
+        XCTAssertEqual(SavedEpoch.of(plan.providerConfiguration(over: first)), epoch)
+        XCTAssertFalse(RestorePolicy.isCurrent(old, epoch: SavedEpoch.of(SavedEpoch.released(first))))
+
+        // The manager was removed, but the provider's directory survived.
+        let next = try XCTUnwrap(SavedEpoch.of(plan.providerConfiguration(over: nil)))
+        XCTAssertNotEqual(epoch, next)
+        XCTAssertFalse(RestorePolicy.isCurrent(old, epoch: next))
+        XCTAssertFalse(RestorePolicy.isCurrent(TunnelRequest(method: "wireguard.connect"), epoch: next))
+        XCTAssertEqual(RestorePolicy.recoveryStep(
+            killSwitch: true, hasRecord: RestorePolicy.isCurrent(old, epoch: next),
+            replayPending: false, requestWaiting: false, applicationSilentForMs: 180_000), .wait)
+    }
+
+    func testTakingOverAnotherUsersManagerAlwaysChangesTheRestoreEpoch() throws {
+        let protection = try XCTUnwrap(ProtectionOptions.decode(["killSwitch": .bool(true)]))
+        let plan = SessionPlan(owner: .wireguard, protection: protection)
+        for var previous in [plan.providerConfiguration, plan.providerConfiguration(over: nil)] {
+            previous[TunnelIPC.configurationUserKey] = "other-uid"
+            let old = TunnelRequest(method: "wireguard.connect", epoch: SavedEpoch.of(previous))
+            let next = plan.providerConfiguration(over: previous)
+            XCTAssertEqual(next[TunnelIPC.configurationUserKey] as? String, AutomaticResume.currentUser)
+            XCTAssertFalse(RestorePolicy.isCurrent(old, epoch: try XCTUnwrap(SavedEpoch.of(next))))
+            previous[TunnelIPC.configurationUserKey] = nil
+            XCTAssertNotNil(SavedEpoch.of(plan.providerConfiguration(over: previous)))
+        }
+    }
+
+    func testFailedInvalidationIsReportedAndRetriedBeforeAnotherConnection() throws {
+        let suite = "RestoreInvalidation-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = NETunnelProviderManager()
+        let configuration = NETunnelProviderProtocol()
+        configuration.providerBundleIdentifier = TunnelController.providerBundleIdentifier
+        configuration.providerConfiguration = [
+            TunnelIPC.configurationEpochKey: "earlier",
+            TunnelIPC.configurationOwnerKey: TunnelOwner.openvpn.rawValue,
+            TunnelIPC.configurationUserKey: AutomaticResume.currentUser,
+        ]
+        manager.protocolConfiguration = configuration
+        manager.isEnabled = true
+        manager.isOnDemandEnabled = true
+        let old = TunnelRequest(method: "openvpn.importAndConnect", epoch: "earlier")
+        var loads = 0
+        var saves = 0
+        let refused = NSError(domain: "SyntheticFailure", code: 1)
+        var environment = TunnelEnvironment()
+        environment.defaults = defaults
+        environment.isRemoved = { false }
+        environment.status = { _ in .disconnected }
+        environment.loadAll = { complete in
+            loads += 1
+            if loads == 1 { complete(nil, refused) } else { complete([manager], nil) }
+        }
+        environment.save = { _, complete in
+            saves += 1
+            complete(saves == 1 ? refused : nil)
+        }
+        environment.reload = { _, complete in complete(nil) }
+        let finished = expectation(description: "invalidation prior to admission")
+        let original = TunnelController(environment: environment)
+        let relaunched = TunnelController(environment: environment)
+        original.forgetRestoreRecord { readError in
+            XCTAssertNotNil(readError)
+            XCTAssertEqual(saves, 0)
+            relaunched.admitRequest(automaticResume: false) { writeError in
+                XCTAssertNotNil(writeError)
+                XCTAssertEqual(saves, 1)
+                relaunched.admitRequest(automaticResume: false) { finalError in
+                    XCTAssertNil(finalError)
+                    XCTAssertEqual(saves, 2)
+                    let saved = (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+                    XCTAssertNotNil(SavedEpoch.of(saved))
+                    XCTAssertFalse(RestorePolicy.isCurrent(old, epoch: SavedEpoch.of(saved)))
+                    XCTAssertTrue(manager.isOnDemandEnabled)
+                    finished.fulfill()
+                }
+            }
+        }
+        wait(for: [finished], timeout: 5)
+    }
+
+    func testOnlyAReleaseOrARemovedIdentityRenewsAnExistingEpoch() throws {
         let protection = try XCTUnwrap(ProtectionOptions.decode(["killSwitch": JSONValue.bool(true)]))
         let plan = SessionPlan(owner: .wireguard, protection: protection)
-        XCTAssertNil(SavedEpoch.of(plan.providerConfiguration(over: nil)))
+        // A legacy manager keeps its matching pre-epoch record.
         XCTAssertNil(SavedEpoch.of(plan.providerConfiguration(over: plan.providerConfiguration)))
 
         let renewed = SavedEpoch.renewed(plan.providerConfiguration)
@@ -698,7 +804,7 @@ final class RunnerTests: XCTestCase {
         let next = plan.providerConfiguration(over: released)
         XCTAssertEqual(SavedEpoch.of(next), afterRelease)
         XCTAssertNil(next[TunnelIPC.configurationReleasedKey])
-        XCTAssertTrue(NSDictionary(dictionary: next).isEqual(to: plan.providerConfiguration(over: next)))
+        XCTAssertEqual(NSDictionary(dictionary: next), NSDictionary(dictionary: plan.providerConfiguration(over: next)))
     }
 
     func testStopReasonsAndWhatAStopRecords() {
@@ -892,6 +998,7 @@ final class RunnerTests: XCTestCase {
         // The configuration was removed, or another VPN enabled.
         XCTAssertEqual(decide(saved: false, enabled: false), .stopped)
         XCTAssertEqual(decide(enabled: false), .stopped)
+        XCTAssertEqual(decide(running: true, enabled: false), .stopped)
         XCTAssertEqual(decide(resumes: false, enabled: false), .stopped)
 
         // A connection at launch, or a first one, resumes nothing.
@@ -1002,6 +1109,21 @@ final class RunnerTests: XCTestCase {
             ExtensionAnswer.deactivation(extensionError(refused)),
             .failure(TunnelError.stage(
                 "extension_uninstall_failed", "system_extension_deactivation", osError: refused)))
+    }
+
+    func testProviderCancellationTargetsOneRequestEvenAcrossPreparationAndConnect() {
+        let attempt = ConnectAttempt(family: .wireguard)
+        XCTAssertNil(attempt.providerRequestID)
+        let preparation = attempt.beginProviderRequest()
+        XCTAssertNotNil(UUID(uuidString: preparation))
+        XCTAssertEqual(attempt.providerRequestID, preparation)
+        attempt.endProviderRequest()
+        XCTAssertNil(attempt.providerRequestID)
+        let connect = attempt.beginProviderRequest()
+        XCTAssertNotEqual(connect, preparation)
+        XCTAssertEqual(attempt.providerRequestID, connect)
+        attempt.endProviderRequest()
+        XCTAssertNil(attempt.providerRequestID)
     }
 
     func testACancelledAttemptLeavesTheWaitForTheExtension() {
@@ -1661,6 +1783,47 @@ final class RunnerTests: XCTestCase {
         Array("2026-12-23T09:00:00.000Z \(body)".utf8)
     }
 
+    func testLocalDiagnosticRequiresTheCurrentBootAndSessionForLiveAndCachedLines() throws {
+        let start = DispatchTime.now().uptimeNanoseconds - 20
+        let user = String(getuid())
+        let otherUser = user == "501" ? "502" : "501"
+        let old = try XCTUnwrap(NativeTraceClock.stamp(start, user: user))
+        let other = try XCTUnwrap(NativeTraceClock.stamp(start + 1, user: otherUser))
+        let fresh = try XCTUnwrap(NativeTraceClock.stamp(start + 2, user: user))
+        let future = try XCTUnwrap(NativeTraceClock.stamp(UInt64.max, user: user))
+        let text = [
+            "2099-12-31T23:59:59.999Z \(old) area=broker event=restore_started",
+            "2026-12-23T09:00:00.000Z \(other) area=broker event=restore_started",
+            "2026-12-23T09:00:00.000Z area=broker event=broker_ready",
+            "2026-12-23T09:00:00.000Z tick=\(start + 1).invalid area=broker event=broker_ready",
+            "2026-12-23T09:00:00.000Z \(future) area=broker event=broker_ready",
+            "2026-12-23T08:00:00.000Z \(fresh) area=wireguard event=native_error code=tunnel_handshake_timeout",
+        ].joined(separator: "\r\n") + "\r\n"
+        let mirror = NativeTrace.mirrorContent(text, truncated: false)
+        let log = NativeTrace.sanitizeTail(mirror, startsMidline: false, after: start)
+        for source in [NativeTrace.Refresh.updated, .noSession, .timeout] {
+            let result = NativeTrace.observation(log, after: source)
+            let events = try XCTUnwrap(result["events"] as? [[String: Any]])
+            XCTAssertEqual(events.count, 1)
+            XCTAssertEqual(events.first?["code"] as? String, "tunnel_handshake_timeout")
+            XCTAssertNil(events.first?["tick"])
+            XCTAssertNil(events.first?["user"])
+            XCTAssertEqual((result["discarded_lines"] as? NSNumber)?.intValue, 5)
+        }
+    }
+
+    func testOldAttemptCountersAreRemovedBeforeWritingAndReadingAMirror() throws {
+        let body = "area=wireguard event=connection_attempt_snapshot success=1"
+        let line = traceLine("\(body) tx_bytes=12345 stats_reads=7 rx_bytes=54321")
+        let text = String(decoding: line, as: UTF8.self) + "\r\n"
+        let mirrored = NativeTrace.mirrorContent(text, truncated: false)
+        XCTAssertEqual(mirrored, traceLine("\(body) stats_reads=7\r\n"))
+        let historical = try XCTUnwrap(NativeTrace.parseLine(line[...]))
+        XCTAssertEqual(historical["stats_reads"] as? Int, 7)
+        XCTAssertNil(historical["tx_bytes"])
+        XCTAssertNil(historical["rx_bytes"])
+    }
+
     func testTheReaderKeepsEveryWordOfTheNativeTrace() throws {
         for event in NativeTraceVocabulary.brokerEvents {
             let parsed = NativeTrace.parseLine(traceLine("area=broker event=\(event)")[...])
@@ -1694,6 +1857,10 @@ final class RunnerTests: XCTestCase {
 
     func testAMirrorSaysThatOlderEventsAreMissing() {
         let line = String(decoding: traceLine("area=broker event=restore_started"), as: UTF8.self) + "\r\n"
+        let incomplete = NativeTrace.sanitizeTail(Array(line.utf8.dropLast()), startsMidline: false)
+        XCTAssertEqual(incomplete["truncated"] as? Bool, true)
+        XCTAssertEqual(incomplete["discarded_lines"] as? Int, 1)
+        XCTAssertEqual((incomplete["events"] as? [[String: Any]])?.count, 0)
         for truncated in [false, true] {
             let read = NativeTrace.sanitizeTail(
                 NativeTrace.mirrorContent(line, truncated: truncated), startsMidline: false)
@@ -1710,15 +1877,163 @@ final class RunnerTests: XCTestCase {
         XCTAssertEqual(NativeTrace.sanitizeTail(content, startsMidline: false)["truncated"] as? Bool, true)
     }
 
+    func testNativeLogKeepsCachedEventsAndExplainsAFailedRefresh() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent(NativeTrace.fileName)
+        let event = traceLine("area=broker event=restore_started") + [13, 10]
+        try Data(event).write(to: file)
+        let saved = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: saved], ofItemAtPath: file.path)
+        let mirror = NativeTrace.readMirror(in: directory, now: saved.addingTimeInterval(60))
+        let failure = NativeTrace.storeReply(.success(.string("new"))) { _ in false }
+        let timeout = NativeTrace.storeReply(.failure(TunnelError("broker_response_timeout"))) { _ in
+            XCTFail("No response was received")
+            return true
+        }
+        XCTAssertEqual(failure, .writeFailed)
+        XCTAssertEqual(timeout, .timeout)
+        for result in [failure, timeout, .noSession, .requestFailed, .invalidReply] {
+            let log = NativeTrace.observation(mirror, after: result)
+            XCTAssertEqual(log["refresh"] as? String, result.rawValue)
+            XCTAssertEqual(log["origin"] as? String, "cache")
+            XCTAssertEqual(log["age_ms"] as? Int, 60_000)
+            XCTAssertEqual((log["events"] as? [[String: Any]])?.first?["event"] as? String, "restore_started")
+        }
+        let success = NativeTrace.storeReply(.success(.string("new"))) { $0 == Array("new".utf8) }
+        XCTAssertEqual(NativeTrace.observation(mirror, after: success)["origin"] as? String, "live")
+        let missing = NativeTrace.readMirror(in: nil)
+        XCTAssertEqual(NativeTrace.observation(missing, after: timeout)["origin"] as? String, "none")
+    }
+
+    func testPreparedConfigurationCannotClaimAnotherDesktopsEngine() throws {
+        let rows: [(saved: Bool?, live: Bool?, reported: Bool?)] = [
+            (false, true, true), (true, false, nil), (false, false, false),
+            (nil, false, nil), (false, nil, nil), (true, nil, nil),
+        ]
+        for row in rows {
+            var reply: [String: JSONValue] = [
+                "runtime": .object(["protocol": .string("wireguard"), "owned_by_another_user": .bool(false)]),
+                "snapshot": .object(["bytes_sent": .int(23), "bytes_received": .int(54)]),
+            ]
+            if let live = row.live { reply["otherDesktop"] = .bool(live) }
+            let result = DiagnosticsChannel.encodeObservedSession(.success(.object(reply)), ruleArmed: true,
+                                                                  savedOther: row.saved)
+            let runtime = try XCTUnwrap(result["runtime"] as? [String: Any])
+            let snapshot = try XCTUnwrap(result["snapshot"] as? [String: Any])
+            XCTAssertEqual(runtime["owned_by_another_user"] as? Bool, row.reported)
+            XCTAssertEqual(snapshot["owned_by_another_user"] as? Bool, row.reported)
+            XCTAssertEqual(snapshot["bytes_sent"] as? Int, row.reported == false ? 23 : nil)
+            XCTAssertEqual(snapshot["bytes_received"] as? Int, row.reported == false ? 54 : nil)
+            XCTAssertNil(result["otherDesktop"])
+        }
+    }
+
+    func testSessionOwnerComesFromTheRequestingDesktop() throws {
+        // Even an older extension that claims ownership cannot override it.
+        let reply: JSONValue = .object([
+            "runtime": .object(["protocol": .string("openvpn"), "owned_by_another_user": .bool(false)]),
+            "snapshot": .object([
+                "owned_by_another_user": .bool(false),
+                "kill_switch_requested": .bool(false),
+                "bytes_sent": .int(23), "bytes_received": .int(54),
+            ]),
+        ])
+        let users: [String?] = [AutomaticResume.currentUser, "another", nil]
+        for user in users {
+            let session = TunnelController.DiagnosticSession(manager: ObjectIdentifier(self), epoch: nil, user: user)
+            let other = user.map { $0 != AutomaticResume.currentUser }
+            let result = DiagnosticsChannel.encodeSession(.success(reply), ruleArmed: false,
+                                                          ownedByAnotherUser: session.ownedByAnotherUser)
+            let runtime = try XCTUnwrap(result["runtime"] as? [String: Any])
+            let snapshot = try XCTUnwrap(result["snapshot"] as? [String: Any])
+            XCTAssertEqual(runtime["protocol"] as? String, "openvpn")
+            XCTAssertEqual(runtime["owned_by_another_user"] as? Bool, other)
+            XCTAssertEqual(snapshot["owned_by_another_user"] as? Bool, other)
+            XCTAssertEqual(snapshot["kill_switch_requested"] as? Bool, false)
+            XCTAssertEqual(snapshot["bytes_sent"] as? Int, other == false ? 23 : nil)
+            XCTAssertEqual(snapshot["bytes_received"] as? Int, other == false ? 54 : nil)
+        }
+    }
+
     // MARK: Kill switch check
+
+    func testSessionProtectionRequiresAnAcknowledgedPlanEvenWithAV1Provider() throws {
+        let rows: [(proof: JSONValue?, accepted: Bool)] = [
+            (nil, false), (.bool(false), false), (.string("true"), false), (.bool(true), true),
+        ]
+        for row in rows {
+            // An older extension can still run after an upgrade. It used to
+            // report these successes from its settings alone, even on refusal.
+            var reply: [String: JSONValue] = [
+                "runtime": .object(["protocol": .string("wireguard")]),
+                "snapshot": .object([
+                    "kill_switch_requested": .bool(true),
+                    "kill_switch_verified": .bool(true),
+                    "traffic_blocked": .bool(true),
+                ]),
+                "checks": .array([
+                    .object(["id": .string("kill_switch"), "result": .string("passed")]),
+                    .object(["id": .string("tunnel_connection"), "result": .string("skipped")]),
+                ]),
+            ]
+            reply["planAcknowledged"] = row.proof
+            let result = DiagnosticsChannel.encodeObservedSession(.success(.object(reply)), ruleArmed: true,
+                                                                  savedOther: nil)
+            let snapshot = try XCTUnwrap(result["snapshot"] as? [String: Any])
+            XCTAssertEqual(snapshot["kill_switch_requested"] as? Bool, true)
+            XCTAssertEqual(snapshot["kill_switch_verified"] as? Bool, row.accepted)
+            XCTAssertEqual(snapshot["traffic_blocked"] as? Bool, row.accepted ? true : nil)
+            let checks = try XCTUnwrap(result["checks"] as? [[String: Any]])
+            XCTAssertEqual(checks.first { $0["id"] as? String == "kill_switch" }?["result"] as? String,
+                           row.accepted ? "passed" : "unknown")
+            XCTAssertEqual(checks.first { $0["id"] as? String == "tunnel_connection" }?["result"] as? String,
+                           "skipped")
+            XCTAssertNil(snapshot["planAcknowledged"])
+            XCTAssertNil(result["planAcknowledged"])
+        }
+    }
+
+    func testSessionConfigurationDoesNotTrustALegacySummaryOverMissingDNS() throws {
+        for acknowledged in [false, true] {
+            var reply: [String: JSONValue] = [
+                "runtime": .object(["protocol": .string("openvpn")]),
+                "snapshot": .object([
+                    "kill_switch_requested": .bool(true),
+                    "kill_switch_verified": .bool(false),
+                ]),
+                "checks": .array([
+                    .object(["id": .string("kill_switch"), "result": .string("failed")]),
+                    .object(["id": .string("tunnel_connection"), "result": .string("passed")]),
+                    .object(["id": .string("tunnel_configuration"), "result": .string("passed")]),
+                    .object(["id": .string("dns"), "result": .string(acknowledged ? "passed" : "unknown")]),
+                ]),
+            ]
+            if acknowledged { reply["planAcknowledged"] = .bool(true) }
+            let result = DiagnosticsChannel.encodeObservedSession(.success(.object(reply)), ruleArmed: true,
+                                                                  savedOther: false)
+            let checks = try XCTUnwrap(result["checks"] as? [[String: Any]])
+            for id in ["tunnel_configuration", "dns"] {
+                XCTAssertEqual(checks.first { $0["id"] as? String == id }?["result"] as? String,
+                               acknowledged ? "passed" : "unknown")
+            }
+            XCTAssertEqual(checks.first { $0["id"] as? String == "kill_switch" }?["result"] as? String,
+                           "failed")
+            XCTAssertEqual(checks.first { $0["id"] as? String == "tunnel_connection" }?["result"] as? String,
+                           "passed")
+        }
+    }
 
     func testTheKillSwitchCheckNeedsTheOnDemandRule() throws {
         func encoded(requested: Bool, ruleArmed: Bool) throws -> (check: String?, verified: Bool?) {
             let reply: JSONValue = .object([
+                "planAcknowledged": .bool(true),
                 "runtime": .object(["protocol": .string("wireguard")]),
                 "snapshot": .object([
                     "kill_switch_requested": .bool(requested),
                     "kill_switch_verified": .bool(requested),
+                    "traffic_blocked": .bool(requested),
                 ]),
                 "checks": .array([
                     .object(["id": .string("kill_switch"), "result": .string(requested ? "passed" : "skipped")]),
@@ -1727,6 +2042,8 @@ final class RunnerTests: XCTestCase {
             ])
             let value = DiagnosticsChannel.encodeSession(.success(reply), ruleArmed: ruleArmed)
             let checks = try XCTUnwrap(value["checks"] as? [[String: Any]])
+            let snapshot = try XCTUnwrap(value["snapshot"] as? [String: Any])
+            XCTAssertEqual(snapshot["traffic_blocked"] as? Bool, requested && !ruleArmed ? nil : requested)
             XCTAssertEqual(checks.first { $0["id"] as? String == "tunnel_connection" }?["result"] as? String,
                            "passed")
             return (checks.first { $0["id"] as? String == "kill_switch" }?["result"] as? String,
@@ -1772,6 +2089,400 @@ final class RunnerTests: XCTestCase {
             IdentityStore.openVpnActiveItem: openVpn("active"),
             IdentityStore.openVpnPendingItem: openVpn("pending"),
         ]
+    }
+
+    func testForgetRetriesTheDeletionOfTheLastAccountsCopyFirst() throws {
+        let a = try identityRecords(of: "account-a")
+        let b = try identityRecords(of: "account-b")
+        for (item, first) in a {
+            let kept = IdentityStore.keptItem(item, of: "account-a")
+            let second = try XCTUnwrap(b[item])
+            var stored = [item: second, kept: first]
+            var refuse = true
+            let items = IdentityItems(
+                read: { key in
+                    guard let data = stored[key] else { return .missing }
+                    return .found(data)
+                },
+                write: { key, data in
+                    stored[key] = data
+                    return errSecSuccess
+                },
+                delete: { key in
+                    if key == kept && refuse { return errSecInteractionNotAllowed }
+                    stored.removeValue(forKey: key)
+                    return errSecSuccess
+                }
+            )
+            func forget() -> Bool {
+                switch item {
+                case IdentityStore.wireGuardItem:
+                    return IdentityStore.deleteWireGuard(items: items) == nil
+                case IdentityStore.amneziaWgIdentityItem:
+                    return IdentityStore.resetAmneziaWg(account: nil, items: items)
+                default:
+                    return IdentityStore.deleteOpenVpn(pending: item == IdentityStore.openVpnPendingItem, items: items)
+                }
+            }
+
+            XCTAssertNotNil(IdentityStore.switchItem(item, to: "account-a", items: items))
+            XCTAssertEqual(stored[item], first)
+            XCTAssertEqual(stored[kept], first)
+            XCTAssertFalse(forget(), item)
+            XCTAssertEqual(stored[item], first)
+            refuse = false
+            XCTAssertTrue(forget(), item)
+            XCTAssertNil(IdentityStore.switchItem(item, to: "account-a", items: items))
+            XCTAssertNil(stored[kept])
+            XCTAssertNil(stored[item])
+            XCTAssertNil(IdentityStore.switchItem(item, to: "account-b", items: items))
+            XCTAssertEqual(stored[item], second)
+        }
+    }
+
+    func testOpenVpnCsrAfterAnInterruptedPromotion() throws {
+        let active = IdentityStore.openVpnActiveItem
+        let pending = IdentityStore.openVpnPendingItem
+        var stored = try identityRecords(of: "account-a")
+        let renewed = try XCTUnwrap(stored[pending].flatMap(OpenVpnIdentity.decode))
+        var next = renewed
+        next.csrPem += "next"
+        next.keyPem += "next"
+        var refuse = true
+        let items = IdentityItems(
+            read: { key in
+                guard let data = stored[key] else { return .missing }
+                return .found(data)
+            },
+            write: { key, data in
+                stored[key] = data
+                return errSecSuccess
+            },
+            delete: { key in
+                if key == pending && refuse { return errSecInteractionNotAllowed }
+                stored.removeValue(forKey: key)
+                return errSecSuccess
+            }
+        )
+        XCTAssertFalse(IdentityStore.promoteOpenVpn(renewed, items: items))
+        XCTAssertEqual(stored[active], stored[pending])
+        XCTAssertThrowsError(try IdentityStore.openVpnForCsr(renew: true, items: items).get())
+        XCTAssertEqual(try IdentityStore.openVpnForCsr(renew: false, items: items).get(), renewed)
+        refuse = false
+        XCTAssertNil(try IdentityStore.openVpnForCsr(renew: true, items: items).get())
+        XCTAssertNil(stored[pending])
+        XCTAssertTrue(IdentityStore.promoteOpenVpn(renewed, items: items))
+        XCTAssertTrue(IdentityStore.saveOpenVpn(next, pending: true, items: items))
+        // A late completion of the previous promotion keeps the new CSR.
+        XCTAssertTrue(IdentityStore.promoteOpenVpn(renewed, items: items))
+        XCTAssertEqual(try IdentityStore.openVpnForCsr(renew: true, items: items).get(), next)
+        XCTAssertTrue(IdentityStore.promoteOpenVpn(next, items: items))
+        XCTAssertEqual(try IdentityStore.openVpnForCsr(renew: false, items: items).get(), next)
+        XCTAssertNil(try IdentityStore.openVpnForCsr(renew: true, items: items).get())
+    }
+
+    func testOwnerChangeBeforeProfileDeletionDoesNotReachTheEngine() throws {
+        let manager = NETunnelProviderManager()
+        let configuration = NETunnelProviderProtocol()
+        configuration.providerBundleIdentifier = TunnelController.providerBundleIdentifier
+        configuration.providerConfiguration = [
+            TunnelIPC.configurationOwnerKey: TunnelOwner.openvpn.rawValue,
+            TunnelIPC.configurationUserKey: AutomaticResume.currentUser,
+            TunnelIPC.configurationEpochKey: "epoch",
+        ]
+        manager.protocolConfiguration = configuration
+        manager.isEnabled = true
+        manager.isOnDemandEnabled = true
+        let status = TunnelSessionStatus(
+            owner: .openvpn, phase: .tunnel, killSwitch: true, ipv4Only: false,
+            engineRunning: true, peerHealthy: nil, connectInFlight: false,
+            relayPort: nil, splitTunnelRangesUnrouted: nil, mutationGeneration: "one"
+        )
+        let reply = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(status))
+        var sent: [String] = []
+        var environment = TunnelEnvironment()
+        environment.isRemoved = { false }
+        environment.status = { _ in .connected }
+        environment.loadAll = { $0([manager], nil) }
+        environment.stop = { _ in XCTFail("stopped the new session") }
+        environment.save = { _, done in XCTFail("changed the new session"); done(nil) }
+        environment.send = { method, done in
+            sent.append(method)
+            // The original request started on this desktop. A new owner
+            // connected while the extension was answering session.status.
+            configuration.providerConfiguration = [TunnelIPC.configurationUserKey: "other"]
+            manager.protocolConfiguration = configuration
+            done(.success(reply))
+        }
+        let controller = TunnelController(environment: environment)
+        let finished = expectation(description: "foreign maintenance refused")
+        controller.send(method: "openvpn.deleteProfile", args: nil, secret: nil, timeout: 1) { result in
+            guard case .failure(let error) = result else {
+                XCTFail("the previous user deleted the new profile")
+                finished.fulfill()
+                return
+            }
+            XCTAssertEqual(error.code, "runtime_owned_by_another_user")
+            controller.suspendForMigration(family: .wireguard) { refused in
+                XCTAssertEqual(refused?.code, "runtime_owned_by_another_user")
+                controller.engineRunning(where: { $0.engineRunning }) { running in
+                    XCTAssertEqual(running, false)
+                    XCTAssertEqual(sent, [TunnelMethod.sessionStatus])
+                    finished.fulfill()
+                }
+            }
+        }
+        wait(for: [finished], timeout: 5)
+    }
+
+    func testOnlyTheCurrentUsersSessionAcceptsMaintenanceCommands() throws {
+        let a = SessionMutation(user: "501", generation: "one")
+        let b = SessionMutation(user: "502", generation: "two")
+        let saved = [TunnelIPC.configurationUserKey: a.user, TunnelIPC.configurationEpochKey: "epoch"]
+        for method in [
+            "wireguard.suspendForMigration", "openvpn.suspendForMigration",
+            "wireguard.resetIdentity", "wireguard.recreateIdentityForAccount",
+            "wireguard.resetAmneziaWgIdentity", "openvpn.deleteProfile",
+            "wireguard.prepareConnection", "wireguard.prepareAmneziaWgConnection", "openvpn.prepareConnection",
+            "wireguard.connect", "wireguard.connectStealth", "wireguard.connectAmneziaWg",
+            "openvpn.importAndConnect", "wireguard.reconnect", "openvpn.reconnect", "session.renewStealth",
+        ] {
+            var request = TunnelRequest(method: method, epoch: "epoch")
+            XCTAssertNotNil(SessionMutation.refusal(request, live: a, saved: saved))
+            request.mutation = a
+            let message = try TunnelRequest.decode(try request.encoded())
+            XCTAssertNil(SessionMutation.refusal(message, live: a, saved: saved))
+            // B took over while the message was queued. Even an old NE
+            // configuration naming A must not admit that command.
+            XCTAssertEqual(SessionMutation.refusal(message, live: b, saved: saved)?.code,
+                           "runtime_owned_by_another_user")
+            let restarted = SessionMutation(user: a.user, generation: b.generation)
+            XCTAssertEqual(SessionMutation.refusal(message, live: restarted, saved: saved)?.code,
+                           "connection_cancelled")
+            XCTAssertNotNil(SessionMutation.refusal(message, live: a, saved: SavedEpoch.renewed(saved)))
+            XCTAssertNotNil(SessionMutation.refusal(message, live: a, saved: nil))
+            // A stale sender cannot use the latest generation of B.
+            request.mutation = restarted
+            XCTAssertNotNil(SessionMutation.refusal(request, live: b, saved: [TunnelIPC.configurationUserKey: b.user]))
+        }
+        for method in ["wireguard.disconnect", "openvpn.disconnect"] {
+            XCTAssertNil(SessionMutation.refusal(TunnelRequest(method: method), live: b, saved: saved))
+        }
+        var restart = TunnelRequest(method: TunnelMethod.sessionRestarting, epoch: "epoch")
+        XCTAssertFalse(SessionMutation.protects(restart.method))
+        XCTAssertTrue(SessionMutation.protects(restart.method, automaticRestart: true))
+        restart.mutation = a
+        XCTAssertNil(SessionMutation.refusal(restart, live: a, saved: saved))
+        XCTAssertNotNil(SessionMutation.refusal(restart, live: b, saved: saved))
+    }
+
+    func testAutomaticStartMatchesTheSavedDesktopBeforeAnyGenerationExists() {
+        let request = TunnelRequest(method: "wireguard.prepareConnection", epoch: "live")
+        var saved: [String: Any] = [
+            TunnelIPC.configurationUserKey: "501", TunnelIPC.configurationEpochKey: "live",
+        ]
+        XCTAssertTrue(SessionMutation.matchesStart(request, user: "501", saved: saved))
+        XCTAssertFalse(SessionMutation.matchesStart(request, user: "502", saved: saved))
+        XCTAssertFalse(SessionMutation.matchesStart(request, user: nil, saved: saved))
+        XCTAssertFalse(SessionMutation.matchesStart(request, user: "501", saved: SavedEpoch.renewed(saved)))
+        saved[TunnelIPC.configurationReleasedKey] = true
+        XCTAssertFalse(SessionMutation.matchesStart(request, user: "501", saved: saved))
+    }
+
+    func testReconnectNeverRetiresAGenerationItDidNotAddress() throws {
+        for family in [TunnelFamily.wireguard, .openvpn] {
+            for change in ["user", "epoch", "generation", "cancel", "none"] {
+                let manager = NETunnelProviderManager()
+                let configuration = NETunnelProviderProtocol()
+                configuration.providerBundleIdentifier = TunnelController.providerBundleIdentifier
+                let owner: TunnelOwner = family == .openvpn ? .openvpn : .wireguard
+                let protection = try XCTUnwrap(ProtectionOptions.decode(["killSwitch": .bool(false)]))
+                var saved = SessionPlan(owner: owner, protection: protection).providerConfiguration(over: nil)
+                configuration.providerConfiguration = saved
+                manager.protocolConfiguration = configuration
+                manager.isEnabled = true
+                var generation = "original"
+                var commands = 0
+                var stops = 0
+                var status = NEVPNStatus.connected
+                var environment = TunnelEnvironment()
+                environment.isRemoved = { false }
+                environment.status = { _ in status }
+                environment.connectedAt = { _ in Date(timeIntervalSinceReferenceDate: 100) }
+                environment.loadAll = { $0([manager], nil) }
+                environment.stop = { _ in stops += 1; status = .disconnected }
+                environment.trace = { _, done in done() }
+                environment.save = { _, done in XCTFail("changed the configuration"); done(nil) }
+                let attempt = ConnectAttempt(family: family)
+                environment.send = { method, done in
+                    if method == TunnelMethod.sessionStatus {
+                        if change == "user" { saved[TunnelIPC.configurationUserKey] = "other" }
+                        if change == "epoch" { saved[TunnelIPC.configurationEpochKey] = "another" }
+                        if change == "cancel" {
+                            XCTAssertNil(attempt.providerRequestID)
+                            attempt.cancel()
+                        }
+                        configuration.providerConfiguration = saved
+                        manager.protocolConfiguration = configuration
+                        done(.success(.object([
+                            "owner": .string(owner.rawValue), "phase": .string("standby"),
+                            "killSwitch": .bool(false), "ipv4Only": .bool(false),
+                            "engineRunning": .bool(false), "connectInFlight": .bool(false),
+                            "mutationGeneration": .string(generation),
+                        ])))
+                    } else {
+                        XCTAssertEqual(method, family.method("reconnect"))
+                        XCTAssertNotNil(attempt.providerRequestID)
+                        commands += 1
+                        if change == "generation" { generation = "successor" }
+                        done(.failure(TunnelError("connection_cancelled")))
+                    }
+                }
+                let controller = TunnelController(environment: environment)
+                let finished = expectation(description: "reconnect \(change)")
+                controller.reconnect(
+                    family: family, arguments: .object([:]), secret: nil,
+                    requiresConnectedStatus: family == .wireguard, attempt: attempt
+                ) { result in
+                    defer { finished.fulfill() }
+                    guard case .failure(let error) = result else { XCTFail("unexpected success"); return }
+                    XCTAssertEqual(error.code, change == "user" ? "runtime_owned_by_another_user" : "connection_cancelled")
+                    XCTAssertNil(attempt.providerRequestID)
+                }
+                wait(for: [finished], timeout: 5)
+                XCTAssertEqual(commands, ["none", "generation"].contains(change) ? 1 : 0, change)
+                XCTAssertEqual(stops, ["none", "cancel"].contains(change) ? 1 : 0, change)
+            }
+        }
+    }
+
+    func testLocalCommitFailureSuspendsOnlyTheActivationInTheReceipt() throws {
+        for owner in [TunnelOwner.openvpn, .amneziawg] {
+            for killSwitch in [false, true] {
+                for change in ["none", "user", "date", "epoch", "generation", "during", "after",
+                               "missing", "old", "late", "lost", "running", "engine"] {
+                    if change == "late" && owner == .openvpn { continue }
+                    try exerciseFailedCommit(owner: owner, killSwitch: killSwitch, change: change)
+                }
+            }
+        }
+    }
+
+    private func exerciseFailedCommit(owner: TunnelOwner, killSwitch: Bool, change: String) throws {
+        let family = TunnelFamily.of(owner)
+        let method = owner == .openvpn ? "openvpn.importAndConnect" : "wireguard.connectAmneziaWg"
+        let plan = SessionPlan(owner: owner, protection: try XCTUnwrap(
+            ProtectionOptions.decode(["killSwitch": .bool(killSwitch)])))
+        let manager = NETunnelProviderManager()
+        let configuration = NETunnelProviderProtocol()
+        configuration.providerBundleIdentifier = TunnelController.providerBundleIdentifier
+        configuration.providerConfiguration = plan.providerConfiguration(over: nil)
+        configuration.includeAllNetworks = plan.includeAllNetworks
+        configuration.enforceRoutes = plan.enforceRoutes
+        configuration.excludeLocalNetworks = plan.excludeLocalNetworks
+        manager.protocolConfiguration = configuration
+        manager.isEnabled = true
+        manager.isOnDemandEnabled = killSwitch
+        manager.onDemandRules = [NEOnDemandRuleConnect()]
+        var date = Date(timeIntervalSinceReferenceDate: 100)
+        var status = NEVPNStatus.connected
+        var generation = "before"
+        var running = false
+        var suspensions = 0
+        var stops = 0
+        var sentID: String?
+        var confirmedID: String?
+        var environment = TunnelEnvironment()
+        environment.isRemoved = { false }
+        environment.activate = { $0(nil) }
+        environment.trace = { _, done in done() }
+        environment.loadAll = { $0([manager], nil) }
+        environment.status = { _ in status }
+        environment.connectedAt = { _ in date }
+        environment.stop = { _ in stops += 1; status = .disconnected }
+        environment.save = { _, done in XCTFail("changed a running configuration"); done(nil) }
+        if change == "late" { environment.connectionTimeout = { _ in 0 } }
+        // Use the real encoded envelopes, including the timeout confirmation.
+        environment.sendProviderMessage = { _, bytes, done in
+            let request = try TunnelRequest.decode(bytes)
+            let reply: TunnelReply
+            switch request.method {
+            case TunnelMethod.sessionStatus:
+                reply = .success(request.id, .object([
+                    "owner": .string(owner.rawValue), "phase": .string(running ? "tunnel" : "standby"),
+                    "killSwitch": .bool(killSwitch), "ipv4Only": .bool(false),
+                    "engineRunning": .bool(running), "connectInFlight": .bool(false),
+                    "mutationGeneration": .string(generation),
+                ]))
+            case method:
+                sentID = request.id
+                XCTAssertEqual(request.mutation?.generation, "before")
+                if change == "engine" {
+                    done(TunnelReply.failure(request.id, TunnelError("tunnel_failure")).encoded())
+                    return
+                }
+                generation = "accepted"
+                running = true
+                if change == "late" { return }
+                let receipt = change == "old" ? "before" : generation
+                reply = .success(request.id, mutationGeneration: change == "missing" ? nil : receipt)
+            case TunnelMethod.sessionWireGuardResult:
+                confirmedID = request.args?.stringValue
+                reply = .success(request.id, mutationGeneration: "accepted")
+            case family.method("suspendForMigration"):
+                XCTAssertEqual(request.mutation?.generation, "accepted")
+                if change == "during" { generation = "successor" }
+                let live = SessionMutation(user: AutomaticResume.currentUser, generation: generation)
+                if let error = SessionMutation.refusal(request, live: live, saved: configuration.providerConfiguration) {
+                    reply = .failure(request.id, error)
+                } else {
+                    suspensions += 1
+                    running = change == "running"
+                    if change == "after" { generation = "successor" }
+                    if change == "lost" { done(nil); return }
+                    reply = running ? .failure(request.id, TunnelError("tunnel_failure")) : .success(request.id)
+                }
+            default:
+                XCTFail("unexpected method \(request.method)")
+                reply = .failure(request.id, TunnelError("invalid_request"))
+            }
+            done(reply.encoded())
+        }
+        let controller = TunnelController(environment: environment)
+        let label = "\(method) kill switch \(killSwitch) \(change)"
+        let finished = expectation(description: label)
+        let request = ConnectRequest(
+            plan: plan, prepare: TunnelRequest(method: family.method("prepareConnection")),
+            method: method, arguments: .object([:]), secret: nil)
+        let local = owner == .openvpn ? TunnelError("openvpn_local_identity_failed") :
+            TunnelError.stage("storage_failure", "amneziawg_profile")
+        XCTAssertTrue(controller.enqueue { done in
+            let attempt = controller.beginAttempt(family)
+            let end: (Result<JSONValue, TunnelError>) -> Void = { result in
+                XCTAssertEqual(result, .failure(change == "engine" ? TunnelError("tunnel_failure") : local), label)
+                controller.endAttempt(attempt)
+                done()
+                finished.fulfill()
+            }
+            controller.connect(request, automaticResume: false, attempt: attempt) { result in
+                guard case .success = result else { end(result); return }
+                if change == "user" || change == "epoch" {
+                    var saved = configuration.providerConfiguration ?? [:]
+                    saved[change == "user" ? TunnelIPC.configurationUserKey : TunnelIPC.configurationEpochKey] = "other"
+                    configuration.providerConfiguration = saved
+                    manager.protocolConfiguration = configuration
+                }
+                if change == "date" { date.addTimeInterval(1) }
+                if change == "generation" { generation = "successor" }
+                controller.endFailedLocalCommit(local, retainsProtection: killSwitch, attempt: attempt, completion: end)
+            }
+        })
+        wait(for: [finished], timeout: 5)
+        XCTAssertNotNil(sentID, label)
+        XCTAssertEqual(confirmedID, change == "late" ? sentID : nil, label)
+        XCTAssertEqual(suspensions, ["none", "late", "lost", "after", "running"].contains(change) ? 1 : 0, label)
+        let shouldStop = !killSwitch && ["none", "late", "lost", "engine"].contains(change)
+        XCTAssertEqual(stops, shouldStop ? 1 : 0, label)
     }
 
     func testEachAccountFindsItsOwnKeysAgain() throws {
@@ -1983,5 +2694,1449 @@ final class RunnerTests: XCTestCase {
         )
         XCTAssertNil(IdentityStore.switchAccount(to: "account-b", items: items))
         XCTAssertEqual(stored, [IdentityStore.openVpnActiveItem: damaged])
+    }
+}
+
+// MARK: Desktop lifecycle
+
+extension RunnerTests {
+    func testClearCancelsAPendingNotificationPermission() throws {
+        var permission: StatusNotificationQueue.Completion?
+        var results: [Bool] = []
+        var removals = 0
+        let queue = StatusNotificationQueue { removals += 1 }
+        queue.show(authorize: { permission = $0 }, post: { _ in
+            XCTFail("a disconnected VPN must not be announced as connected")
+        }, completion: { results.append($0) })
+        queue.clear()
+        let grant = try XCTUnwrap(permission)
+        grant(true)
+        XCTAssertEqual(removals, 1)
+        XCTAssertEqual(results, [false])
+    }
+
+    func testNotificationPermissionsAnsweredInReverseOrder() {
+        var permissions: [StatusNotificationQueue.Completion] = []
+        var posted: [String] = []
+        var results: [Bool] = []
+        let queue = StatusNotificationQueue { XCTFail("the latest status should remain") }
+        for status in ["connected", "blocked"] {
+            queue.show(authorize: { permissions.append($0) }, post: { done in
+                posted.append(status)
+                done(true)
+            }, completion: { results.append($0) })
+        }
+        for grant in permissions.reversed() { grant(true) }
+        XCTAssertEqual(posted, ["blocked"])
+        XCTAssertEqual(results, [true, false])
+    }
+
+    func testClearWhilePostingRemovesTheLateDeliveryBeforePostingAgain() throws {
+        var finish: StatusNotificationQueue.Completion?
+        var operations: [String] = []
+        var results: [Bool] = []
+        let queue = StatusNotificationQueue { operations.append("remove") }
+        queue.show(authorize: { $0(true) }, post: { done in
+            operations.append("connected")
+            finish = done
+        }, completion: { results.append($0) })
+        let first = queue.generation
+        queue.clear()
+        XCTAssertNotEqual(queue.generation, first)
+        for status in ["error", "blocked"] {
+            queue.show(authorize: { $0(true) }, post: { done in
+                operations.append(status)
+                done(true)
+            }, completion: { results.append($0) })
+        }
+        XCTAssertEqual(operations, ["connected", "remove"])
+        let delivered = try XCTUnwrap(finish)
+        delivered(true)
+        XCTAssertEqual(operations, ["connected", "remove", "remove", "blocked"])
+        XCTAssertEqual(results, [false, false, true])
+    }
+
+    func testQuitAfterCancelledLogoutAsksDartAgain() {
+        var confirmations = 0
+        func quit(_ now: TimeInterval, system: Bool = false, confirmed: Bool = false)
+            -> NSApplication.TerminateReply {
+            SessionEndWindow.shouldTerminate(
+                since: 100, now: now, confirmed: confirmed, systemQuit: system, canAsk: true
+            ) {
+                confirmations += 1
+            }
+        }
+        XCTAssertEqual(quit(101), .terminateNow)
+        // Another application stopped the logout. The next Cmd+Q waits
+        // for Dart to finish its Disconnect and call quit.
+        XCTAssertEqual(quit(221), .terminateCancel)
+        XCTAssertEqual(quit(222, confirmed: true), .terminateNow)
+        XCTAssertEqual(quit(223, system: true), .terminateNow)
+        XCTAssertEqual(confirmations, 1)
+    }
+
+    func testUnregisterEvenWhenALoginItemIsAwaitingApproval() {
+        var status = SMAppService.Status.requiresApproval
+        var removals = 0
+        func remove() -> LaunchAtLogin.Outcome {
+            LaunchAtLogin.remove(status: { status }, unregister: {
+                removals += 1
+                status = .notRegistered
+            })
+        }
+        XCTAssertEqual(remove(), .applied)
+        XCTAssertEqual(status, .notRegistered)
+        XCTAssertEqual(remove(), .applied)
+        XCTAssertEqual(removals, 1)
+        XCTAssertEqual(LaunchAtLogin.remove(status: { .requiresApproval }, unregister: {}), .failed)
+        XCTAssertEqual(LaunchAtLogin.remove(status: { .enabled }, unregister: {
+            throw NSError(domain: "test", code: 1)
+        }), .failed)
+    }
+}
+
+/// Real controller and operation queue, with only system calls replaced.
+private final class RunnerSessionFixture {
+    let suite: String
+    let defaults: UserDefaults
+    let plan: SessionPlan
+    let manager = NETunnelProviderManager()
+    var status = NEVPNStatus.connected
+    var date = Date(timeIntervalSinceReferenceDate: 100)
+    var generation = "original"
+    var sessionGeneration = "displayed"
+    var liveOwner = TunnelOwner.wireguard
+    var installed = true
+    var extra: NETunnelProviderManager?
+    var reverseOrder = false
+    var extensionRemoved = false
+    var refuseExtraRemoval = false
+    var refuseExtraSave = false
+    var unreadable = false
+    var saves = 0
+    var submittedUsers: [String?] = []
+    var confirmStop = true
+    var starts = 0
+    var stops = 0
+    var removals = 0
+    var deactivations = 0
+    var requests: [String] = []
+    var stale = false
+    var refuseRemoval = false
+    var reloadFails = false
+    var onReload: ((RunnerSessionFixture) -> Void)?
+    var onTrace: ((RunnerSessionFixture) -> Void)?
+    var onStatus: ((RunnerSessionFixture) -> Void)?
+    var onStartFailure: ((RunnerSessionFixture) -> Void)?
+    var afterRead: ((Bool) -> Void)?
+    var command = Result<JSONValue, TunnelError>.failure(TunnelError("tunnel_failure"))
+    var reads = 0
+    var beforeRead: ((RunnerSessionFixture) -> Void)?
+    var deferFirst = false
+    var answerFirst: (() -> Void)?
+
+    init(killSwitch: Bool = false) throws {
+        let name = "RunnerSessionFixture." + UUID().uuidString
+        suite = name
+        defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        plan = SessionPlan(owner: .wireguard, protection: try XCTUnwrap(
+            ProtectionOptions.decode(["killSwitch": .bool(killSwitch)])))
+        let configuration = NETunnelProviderProtocol()
+        configuration.providerBundleIdentifier = TunnelController.providerBundleIdentifier
+        configuration.providerConfiguration = plan.providerConfiguration(over: nil)
+        configuration.includeAllNetworks = plan.includeAllNetworks
+        configuration.enforceRoutes = plan.enforceRoutes
+        configuration.excludeLocalNetworks = plan.excludeLocalNetworks
+        manager.protocolConfiguration = configuration
+        manager.isEnabled = true
+        manager.onDemandRules = [NEOnDemandRuleConnect()]
+        manager.isOnDemandEnabled = killSwitch
+    }
+
+    deinit { defaults.removePersistentDomain(forName: suite) }
+
+    func change(_ key: String, to value: Any?) {
+        let configuration = manager.protocolConfiguration as! NETunnelProviderProtocol
+        var saved = configuration.providerConfiguration!
+        saved[key] = value
+        configuration.providerConfiguration = saved
+        manager.protocolConfiguration = configuration
+    }
+
+    var epoch: String? {
+        SavedEpoch.of((manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration)
+    }
+
+    func controller(configure: (inout TunnelEnvironment) -> Void = { _ in }) -> TunnelController {
+        var environment = TunnelEnvironment()
+        let refused = NSError(domain: "NEVPNErrorDomain", code: 5)
+        environment.defaults = defaults
+        environment.isRemoved = { self.extensionRemoved }
+        environment.activate = { $0(nil) }
+        environment.activateAgain = { $0(nil) }
+        environment.deactivate = { done in self.deactivations += 1; done(.success(.done)) }
+        environment.status = { _ in self.status }
+        environment.connectedAt = { _ in self.status == .connected ? self.date : nil }
+        environment.start = { _, _ in
+            self.starts += 1
+            self.status = self.starts == 1 && self.onStartFailure != nil ? .disconnected : .connected
+        }
+        environment.startFailure = { _, done in
+            self.onStartFailure?(self)
+            done(TunnelError(RestorePolicy.startRequiresApp).nsError)
+        }
+        environment.sessionStopTimeout = 0
+        environment.stop = { _ in
+            self.stops += 1
+            if self.confirmStop { self.status = .disconnected }
+        }
+        environment.loadAll = { done in
+            self.reads += 1
+            if self.deferFirst && self.reads == 1 {
+                self.answerFirst = { done([], nil) }
+                return
+            }
+            self.beforeRead?(self)
+            let managers = [self.extra, self.installed ? self.manager : nil].compactMap { $0 }
+            if self.unreadable { done(nil, refused) }
+            else { done(self.reverseOrder ? Array(managers.reversed()) : managers, nil) }
+            if let afterRead = self.afterRead {
+                let present = self.installed
+                DispatchQueue.main.async { afterRead(present) }
+            }
+        }
+        environment.save = { manager, done in
+            self.saves += 1
+            let settings = manager.protocolConfiguration as? NETunnelProviderProtocol
+            self.submittedUsers.append(settings?.providerConfiguration?[TunnelIPC.configurationUserKey] as? String)
+            if self.refuseRemoval || (self.refuseExtraSave && manager === self.extra) { done(refused) }
+            else if self.stale && self.saves == 1 { done(NSError(domain: "NEVPNErrorDomain", code: 4)) }
+            else { done(nil) }
+        }
+        environment.reload = { _, done in
+            if self.reloadFails { done(refused); return }
+            self.onReload?(self)
+            done(nil)
+        }
+        environment.remove = { manager, done in
+            self.removals += 1
+            if manager === self.extra && self.refuseExtraRemoval { done(refused) }
+            else if manager === self.extra { self.extra = nil; done(nil) }
+            else if self.refuseRemoval { done(refused) }
+            else { self.installed = false; done(nil) }
+        }
+        environment.trace = { _, done in self.onTrace?(self); done() }
+        environment.send = { method, done in
+            if method == TunnelMethod.sessionStatus {
+                self.onStatus?(self)
+                done(.success(.object([
+                    "owner": .string(self.liveOwner.rawValue), "phase": .string("standby"),
+                    "killSwitch": .bool(false), "ipv4Only": .bool(false),
+                    "engineRunning": .bool(false), "connectInFlight": .bool(false),
+                    "mutationGeneration": .string(self.generation),
+                    "sessionGeneration": .string(self.sessionGeneration),
+                ])))
+            } else {
+                self.requests.append(method)
+                done(self.command)
+            }
+        }
+        configure(&environment)
+        return TunnelController(environment: environment)
+    }
+}
+
+extension RunnerTests {
+    private func automaticConnection(_ fixture: RunnerSessionFixture) -> String? {
+        let controller = fixture.controller()
+        let completed = expectation(description: "automatic connection")
+        let request = ConnectRequest(
+            plan: fixture.plan, prepare: TunnelRequest(method: "wireguard.prepareConnection", args: .object([:])),
+            method: "wireguard.connect", arguments: .object([:]), secret: nil)
+        var failure: String?
+        XCTAssertTrue(controller.enqueue { done in
+            let attempt = controller.beginAttempt(.wireguard)
+            controller.connect(request, automaticResume: true, attempt: attempt) { result in
+                if case .failure(let error) = result { failure = error.code }
+                controller.endAttempt(attempt)
+                done()
+                completed.fulfill()
+            }
+        })
+        wait(for: [completed], timeout: fixture.onStartFailure == nil ? 3 : 8)
+        return failure
+    }
+
+    func testRefusedAutomaticConnectionDoesNotTouchTheOtherSession() throws {
+        let fixture = try RunnerSessionFixture()
+        fixture.change(TunnelIPC.configurationUserKey, to: "other")
+        XCTAssertEqual(automaticConnection(fixture), "runtime_owned_by_another_user")
+        XCTAssertEqual(fixture.requests, [])
+        XCTAssertEqual(fixture.starts + fixture.stops + fixture.saves + fixture.removals, 0)
+        XCTAssertEqual(fixture.status, .connected)
+    }
+
+    func testAutomaticConnectionNeverReenablesADisabledLiveProfile() throws {
+        for status in [NEVPNStatus.connected, .reasserting] {
+            let fixture = try RunnerSessionFixture()
+            fixture.command = .success(.null)
+            fixture.status = status
+            fixture.manager.isEnabled = false
+            XCTAssertEqual(automaticConnection(fixture), "connection_cancelled")
+            XCTAssertFalse(fixture.manager.isEnabled)
+            XCTAssertEqual(fixture.saves + fixture.stops + fixture.starts + fixture.requests.count, 0)
+        }
+    }
+
+    func testAutomaticConnectionRechecksEnablementAfterAProviderProbe() throws {
+        for restart in [false, true] {
+            let fixture = try RunnerSessionFixture()
+            if restart {
+                let config = try XCTUnwrap(fixture.manager.protocolConfiguration as? NETunnelProviderProtocol)
+                config.enforceRoutes = !fixture.plan.enforceRoutes
+                fixture.manager.protocolConfiguration = config
+            }
+            fixture.command = .success(.null)
+            fixture.onStatus = { $0.manager.isEnabled = false }
+            XCTAssertEqual(automaticConnection(fixture), "connection_cancelled")
+            XCTAssertFalse(fixture.manager.isEnabled)
+            XCTAssertEqual(fixture.saves + fixture.stops + fixture.starts + fixture.requests.count, 0)
+        }
+    }
+
+    func testRestartRejectsAProfileReplacedDuringTheOwnerProbe() throws {
+        for automatic in [false, true] {
+            let fixture = try RunnerSessionFixture()
+            let config = try XCTUnwrap(fixture.manager.protocolConfiguration as? NETunnelProviderProtocol)
+            config.enforceRoutes = !fixture.plan.enforceRoutes
+            fixture.manager.protocolConfiguration = config
+            fixture.command = .success(.null)
+            fixture.onStatus = {
+                $0.change(TunnelIPC.configurationUserKey, to: "other")
+                $0.change(TunnelIPC.configurationEpochKey, to: "replacement")
+            }
+            let result = automatic ? automaticConnection(fixture) :
+                explicitPrepare(fixture.controller(), plan: fixture.plan)?.code
+            XCTAssertEqual(result, "runtime_owned_by_another_user")
+            XCTAssertEqual(fixture.epoch, "replacement")
+            XCTAssertEqual(fixture.saves + fixture.stops + fixture.starts + fixture.requests.count, 0)
+        }
+    }
+
+    func testAutomaticConnectionRechecksOwnerAfterAStatusTransition() throws {
+        let fixture = try RunnerSessionFixture()
+        fixture.status = .connecting
+        fixture.afterRead = { [weak fixture] _ in fixture?.status = .connected }
+        fixture.beforeRead = {
+            if $0.reads == 2 { $0.change(TunnelIPC.configurationUserKey, to: "other") }
+        }
+        XCTAssertEqual(automaticConnection(fixture), "runtime_owned_by_another_user")
+        XCTAssertGreaterThanOrEqual(fixture.reads, 2)
+        XCTAssertEqual(fixture.requests, [])
+        XCTAssertEqual(fixture.starts + fixture.stops + fixture.saves, 0)
+    }
+
+    private func explicitPrepare(_ controller: TunnelController, plan: SessionPlan) -> TunnelError? {
+        let prepared = expectation(description: "explicit prepare settled")
+        var failure: TunnelError?
+        XCTAssertTrue(controller.enqueue { done in
+            let attempt = controller.beginAttempt(.wireguard)
+            controller.admitRequest(automaticResume: false) { refusal in
+                XCTAssertNil(refusal)
+                controller.prepare(
+                    plan: plan, request: TunnelRequest(
+                        method: "wireguard.prepareConnection", args: .object([:])), attempt: attempt
+                ) { result in
+                    if case .failure(let error) = result { failure = error }
+                    controller.endAttempt(attempt)
+                    done()
+                    prepared.fulfill()
+                }
+            }
+        })
+        wait(for: [prepared], timeout: 5)
+        return failure
+    }
+
+    func testExplicitPrepareReplacesTheForeignEngineEvenWithMatchingRoutes() throws {
+        let fixture = try RunnerSessionFixture()
+        fixture.change(TunnelIPC.configurationUserKey, to: "other")
+        fixture.command = .success(.null)
+        let controller = fixture.controller()
+        XCTAssertNil(explicitPrepare(controller, plan: fixture.plan))
+        XCTAssertEqual(fixture.stops, 1)
+        XCTAssertEqual(fixture.starts, 1)
+        XCTAssertEqual(fixture.requests, [])
+        XCTAssertEqual(fixture.submittedUsers, ["other", AutomaticResume.currentUser])
+        XCTAssertFalse(controller.sessionOfAnotherUser)
+    }
+
+    func testFailedTakeoverKeepsForeignUserUntilStopIsConfirmed() throws {
+        for killSwitch in [false, true] {
+            for failure in ["reload", "verification", "timeout"] {
+                let fixture = try RunnerSessionFixture(killSwitch: killSwitch)
+                fixture.change(TunnelIPC.configurationUserKey, to: "other")
+                fixture.command = .success(.null)
+                fixture.reloadFails = failure == "reload"
+                if failure == "verification" { fixture.onReload = { $0.reloadFails = true } }
+                fixture.confirmStop = false
+                let controller = fixture.controller()
+                XCTAssertNotNil(explicitPrepare(controller, plan: fixture.plan))
+                fixture.reloadFails = false
+                let checked = expectation(description: "foreign engine still owned by the original user")
+                controller.networkProtectionStatus(family: .wireguard) { state in
+                    XCTAssertEqual((try? state.get())?["ownedByAnotherUser"]?.boolValue, true)
+                    controller.disconnect(
+                        family: .wireguard, stopTimeoutCode: "tunnel_failure", onlyCurrentUser: true
+                    ) { error in
+                        XCTAssertEqual(error?.code, "runtime_owned_by_another_user")
+                        checked.fulfill()
+                    }
+                }
+                wait(for: [checked], timeout: 5)
+                XCTAssertEqual(fixture.submittedUsers, ["other"])
+                XCTAssertEqual(fixture.stops, failure == "timeout" ? 1 : 0)
+                XCTAssertEqual(fixture.starts, 0)
+                XCTAssertEqual(fixture.status, .connected)
+                XCTAssertTrue(fixture.requests.allSatisfy { $0 == TunnelMethod.sessionRestarting })
+            }
+        }
+    }
+
+    func testFailureStopsOnlyTheSameIdleSessionAfterTheTrace() throws {
+        let changes: [(RunnerSessionFixture) -> Void] = [
+            { $0.change(TunnelIPC.configurationUserKey, to: "other") },
+            { $0.change(TunnelIPC.configurationEpochKey, to: "another-configuration") },
+            { $0.date = Date(timeIntervalSinceReferenceDate: 101) },
+            { $0.generation = "later" },
+            { $0.unreadable = true },
+        ]
+        for change in changes {
+            let fixture = try RunnerSessionFixture()
+            fixture.onTrace = change
+            XCTAssertEqual(automaticConnection(fixture), "tunnel_failure")
+            XCTAssertEqual(fixture.requests, ["wireguard.connect"])
+            XCTAssertEqual(fixture.stops + fixture.saves, 0)
+            XCTAssertEqual(fixture.status, .connected)
+        }
+        let unchanged = try RunnerSessionFixture()
+        XCTAssertEqual(automaticConnection(unchanged), "tunnel_failure")
+        XCTAssertEqual(unchanged.stops, 1)
+        XCTAssertEqual(unchanged.status, .disconnected)
+    }
+
+    func testStaleAutomaticWriteRequiresUnchangedAdmissionAndSuccessfulReload() throws {
+        let changes: [(RunnerSessionFixture) -> Void] = [
+            { $0.manager.isEnabled = false },
+            { $0.change(TunnelIPC.configurationUserKey, to: "other") },
+            { $0.change(TunnelIPC.configurationEpochKey, to: "new") },
+            { $0.change(TunnelIPC.configurationReleasedKey, to: true) },
+            { $0.status = .connected },
+        ]
+        for change in changes {
+            let fixture = try RunnerSessionFixture()
+            fixture.status = .disconnected
+            fixture.stale = true
+            fixture.onReload = change
+            XCTAssertNotNil(automaticConnection(fixture))
+            XCTAssertEqual(fixture.saves, 1)
+            XCTAssertEqual(fixture.starts + fixture.stops + fixture.requests.count, 0)
+        }
+        for fails in [false, true] {
+            let fixture = try RunnerSessionFixture()
+            fixture.status = .disconnected
+            fixture.stale = true
+            fixture.reloadFails = fails
+            fixture.command = .success(.null)
+            XCTAssertEqual(automaticConnection(fixture) == nil, !fails)
+            XCTAssertEqual(fixture.saves, fails ? 1 : 2)
+            XCTAssertEqual(fixture.starts, fails ? 0 : 1)
+        }
+    }
+
+    func testUnreadablePreferencesNeverConfirmAnAbsentVPNOrAuthorizeReconnect() throws {
+        let fixture = try RunnerSessionFixture()
+        fixture.unreadable = true
+        let controller = fixture.controller()
+        let failed = expectation(description: "all observations unavailable")
+        failed.expectedFulfillmentCount = 5
+        for family in [TunnelFamily.wireguard, .openvpn] {
+            controller.isConnected(family: family) { result in
+                guard case .failure(let error) = result else { XCTFail("reported offline"); return }
+                XCTAssertEqual(error.code, "runtime_status_unavailable")
+                failed.fulfill()
+            }
+            controller.networkProtectionStatus(family: family) { result in
+                guard case .failure(let error) = result else { XCTFail("reported disconnected"); return }
+                XCTAssertEqual(error.code, "runtime_status_unavailable")
+                failed.fulfill()
+            }
+        }
+        let attempt = controller.beginAttempt(.wireguard)
+        controller.reconnect(
+            family: .wireguard, arguments: .object([:]), secret: nil,
+            requiresConnectedStatus: false, attempt: attempt
+        ) { result in
+            guard case .failure(let error) = result else { XCTFail("unexpected reconnect"); return }
+            XCTAssertEqual(error.code, "runtime_status_unavailable")
+            controller.endAttempt(attempt)
+            failed.fulfill()
+        }
+        wait(for: [failed], timeout: 3)
+        fixture.unreadable = false
+        let recovered = expectation(description: "a fresh read sees the session")
+        controller.networkProtectionStatus(family: .wireguard) { result in
+            let state = try? result.get()
+            XCTAssertEqual(state?["active"]?.boolValue, true)
+            recovered.fulfill()
+        }
+        wait(for: [recovered], timeout: 3)
+        // A later failure must not turn a previously verified manager into
+        // permission to reconnect on whatever session is now running.
+        fixture.unreadable = true
+        let refused = expectation(description: "cached session is not authority")
+        let retry = controller.beginAttempt(.wireguard)
+        controller.reconnect(
+            family: .wireguard, arguments: .object([:]), secret: nil,
+            requiresConnectedStatus: false, attempt: retry
+        ) { result in
+            guard case .failure(let error) = result else { XCTFail("reconnected using cache"); return }
+            XCTAssertEqual(error.code, "runtime_status_unavailable")
+            controller.endAttempt(retry)
+            refused.fulfill()
+        }
+        wait(for: [refused], timeout: 3)
+        XCTAssertEqual(fixture.saves + fixture.stops + fixture.starts + fixture.requests.count, 0)
+    }
+
+    func testAutomaticWriteCannotUseAnotherConfigurationOnSuccessfulReload() throws {
+        let fixture = try RunnerSessionFixture()
+        fixture.status = .disconnected
+        fixture.onReload = { $0.change(TunnelIPC.configurationUserKey, to: "other") }
+        XCTAssertEqual(automaticConnection(fixture), "connection_cancelled")
+        XCTAssertEqual(fixture.saves, 1)
+        XCTAssertEqual(fixture.starts + fixture.stops + fixture.requests.count, 0)
+    }
+
+    func testRetryAfterProviderRefusalRequiresFreshPreferencesForTheSameProfile() throws {
+        for scenario in ["same", "other", "unreadable"] {
+            let fixture = try RunnerSessionFixture()
+            fixture.status = .disconnected
+            fixture.command = .success(.null)
+            fixture.onStartFailure = {
+                if scenario == "other" {
+                    $0.change(TunnelIPC.configurationUserKey, to: "other")
+                    $0.change(TunnelIPC.configurationEpochKey, to: "replacement")
+                }
+                if scenario == "unreadable" { $0.reloadFails = true }
+            }
+            let result = automaticConnection(fixture)
+            if scenario == "same" { XCTAssertNil(result) }
+            else { XCTAssertNotNil(result, scenario) }
+            XCTAssertEqual(fixture.starts, scenario == "same" ? 2 : 1, scenario)
+            XCTAssertEqual(fixture.saves, 1, scenario)
+            XCTAssertEqual(fixture.requests, scenario == "same" ? ["wireguard.connect"] : [], scenario)
+            XCTAssertEqual(fixture.stops, 0)
+        }
+    }
+
+    func testSessionReplacedDuringStartReceivesNoCommandOrRelease() throws {
+        let fixture = try RunnerSessionFixture()
+        fixture.status = .disconnected
+        fixture.onReload = {
+            if $0.starts == 1 { $0.change(TunnelIPC.configurationUserKey, to: "other") }
+        }
+        XCTAssertEqual(automaticConnection(fixture), "runtime_owned_by_another_user")
+        XCTAssertEqual(fixture.starts, 1)
+        XCTAssertEqual(fixture.saves, 1)
+        XCTAssertEqual(fixture.stops + fixture.requests.count, 0)
+    }
+
+    func testPartialRemovalRemainsVisibleAndIsReconciledAtLaunch() throws {
+        for (replaced, duplicate) in [(false, false), (true, false), (false, true)] {
+            let fixture = try RunnerSessionFixture(killSwitch: true)
+            if duplicate { fixture.extra = try RunnerSessionFixture().manager }
+            fixture.status = .disconnected
+            fixture.refuseRemoval = true
+            let controller = fixture.controller()
+            let failed = expectation(description: "unfinished uninstall")
+            controller.uninstall { result in
+                if case .success = result { XCTFail("reported success") }
+                controller.networkProtectionStatus(family: .wireguard) { state in
+                    let reply = try? state.get()
+                    XCTAssertEqual(reply?["onDemandArmed"]?.boolValue, true)
+                    failed.fulfill()
+                }
+            }
+            wait(for: [failed], timeout: 3)
+            XCTAssertEqual(fixture.saves, 1)
+            XCTAssertEqual(fixture.removals, duplicate ? 2 : 1)
+            XCTAssertEqual(fixture.deactivations, 0)
+            fixture.refuseRemoval = false
+            if replaced { fixture.change(TunnelIPC.configurationUserKey, to: "other") }
+            let reopened = fixture.controller()
+            let read = expectation(description: "reconciled without notifications")
+            fixture.afterRead = { present in
+                if replaced || !present { read.fulfill() }
+            }
+            reopened.start()
+            wait(for: [read], timeout: 3)
+            XCTAssertEqual(fixture.removals, (replaced ? 1 : 2) + (duplicate ? 1 : 0))
+            XCTAssertEqual(reopened.hasArmedRule, replaced)
+            XCTAssertEqual(fixture.deactivations, 0)
+        }
+    }
+
+    func testAnOfflineRuleOfAnotherUserIsNotReplacedByALaunchConnection() throws {
+        let fixture = try RunnerSessionFixture()
+        fixture.status = .disconnected
+        fixture.manager.isOnDemandEnabled = true
+        fixture.change(TunnelIPC.configurationUserKey, to: "other")
+        XCTAssertEqual(automaticConnection(fixture), "runtime_owned_by_another_user")
+        XCTAssertTrue(fixture.manager.isOnDemandEnabled)
+        XCTAssertEqual(fixture.saves + fixture.starts + fixture.stops + fixture.requests.count, 0)
+    }
+
+    func testDeferredOfflineReleaseOnlyAppliesToItsOriginalProfile() throws {
+        for timing in ["same", "otherUser", "otherEpoch", "queued"] {
+            let fixture = try RunnerSessionFixture(killSwitch: true)
+            fixture.extensionRemoved = true
+            fixture.status = .disconnected
+            let controller = fixture.controller()
+            let drained = expectation(description: "deferred release settled")
+            var resume: (() -> Void)?
+            if timing == "queued" { XCTAssertTrue(controller.enqueue { resume = $0 }) }
+            fixture.beforeRead = {
+                if $0.reads == 2 && timing == "otherUser" { $0.change(TunnelIPC.configurationUserKey, to: "other") }
+                if $0.reads == 2 && timing == "otherEpoch" { $0.change(TunnelIPC.configurationEpochKey, to: "other") }
+            }
+            var queued = false
+            fixture.afterRead = { [weak controller, weak fixture] _ in
+                guard !queued, let controller = controller else { return }
+                queued = true
+                if timing == "queued" {
+                    fixture?.change(TunnelIPC.configurationUserKey, to: "other")
+                    fixture?.change(TunnelIPC.configurationEpochKey, to: "queued")
+                    resume?()
+                }
+                XCTAssertTrue(controller.enqueue { done in done(); drained.fulfill() })
+            }
+            controller.start()
+            wait(for: [drained], timeout: 5)
+            XCTAssertEqual(fixture.saves, timing == "same" ? 1 : 0, timing)
+            XCTAssertEqual(fixture.manager.isOnDemandEnabled, timing != "same", timing)
+            XCTAssertEqual(fixture.stops + fixture.requests.count, 0)
+            XCTAssertEqual(controller.stoppedOutsideApp, timing == "same", timing)
+        }
+    }
+
+    func testExplicitDisconnectStillReleasesTheForeignOfflineRule() throws {
+        let fixture = try RunnerSessionFixture(killSwitch: true)
+        fixture.status = .disconnected
+        fixture.change(TunnelIPC.configurationUserKey, to: "other")
+        let controller = fixture.controller()
+        let released = expectation(description: "explicit release")
+        controller.disconnect(family: .wireguard, stopTimeoutCode: "tunnel_failure") { error in
+            XCTAssertNil(error)
+            released.fulfill()
+        }
+        wait(for: [released], timeout: 5)
+        XCTAssertEqual(fixture.saves, 1)
+        XCTAssertFalse(fixture.manager.isOnDemandEnabled)
+    }
+
+    func testTwoRefusedRemovalsKeepTheArmedRuleVisibleAndItsRecordInvalidatable() throws {
+        for (reverse, reloadFails) in [(false, false), (true, false), (false, true)] {
+            let fixture = try RunnerSessionFixture(killSwitch: true)
+            let released = try RunnerSessionFixture()
+            released.change(TunnelIPC.configurationReleasedKey, to: true)
+            let old = try XCTUnwrap(fixture.epoch)
+            let ignored = try XCTUnwrap(released.epoch)
+            fixture.extra = released.manager
+            fixture.reverseOrder = reverse
+            fixture.refuseRemoval = true
+            fixture.refuseExtraRemoval = true
+            fixture.status = .disconnected
+            let controller = fixture.controller()
+            let checked = expectation(description: "armed profile still visible")
+            controller.uninstall { result in
+                if case .success = result { XCTFail("uninstalled") }
+                controller.networkProtectionStatus(family: .wireguard) { state in
+                    XCTAssertEqual((try? state.get())?["onDemandArmed"]?.boolValue, true)
+                    fixture.refuseRemoval = false
+                    fixture.reloadFails = reloadFails
+                    controller.forgetRestoreRecord { error in
+                        XCTAssertEqual(error != nil, reloadFails)
+                        fixture.reloadFails = false
+                        checked.fulfill()
+                    }
+                }
+            }
+            wait(for: [checked], timeout: 5)
+            XCTAssertEqual(fixture.removals, 2)
+            XCTAssertEqual(fixture.deactivations, 0)
+            XCTAssertEqual(fixture.saves, 2)
+            XCTAssertNotEqual(fixture.epoch, old)
+            XCTAssertEqual(released.epoch, ignored)
+            XCTAssertTrue(fixture.manager.isOnDemandEnabled)
+            fixture.refuseExtraRemoval = false
+            let reopened = fixture.controller()
+            let removed = expectation(description: "both pending identities still match")
+            fixture.afterRead = { present in if !present { removed.fulfill() } }
+            reopened.start()
+            wait(for: [removed], timeout: 5)
+            XCTAssertEqual(fixture.removals, 4)
+            XCTAssertNil(fixture.extra)
+            XCTAssertFalse(fixture.installed)
+        }
+    }
+
+    func testInvalidationIgnoresAForeignDuplicateAndVerifiesNewlyDiscoveredProfiles() throws {
+        for foreign in [false, true] {
+            let fixture = try RunnerSessionFixture(killSwitch: true)
+            let other = try RunnerSessionFixture(killSwitch: true)
+            if foreign { other.change(TunnelIPC.configurationUserKey, to: "other") }
+            let old = try XCTUnwrap(fixture.epoch)
+            let second = try XCTUnwrap(other.epoch)
+            fixture.status = .disconnected
+            if foreign { fixture.extra = other.manager }
+            fixture.beforeRead = { if $0.reads == 2 { $0.extra = other.manager } }
+            let controller = fixture.controller()
+            let checked = expectation(description: "new profile cannot escape verification")
+            controller.forgetRestoreRecord { error in
+                XCTAssertEqual(error == nil, foreign)
+                XCTAssertNotEqual(fixture.epoch, old)
+                XCTAssertEqual(other.epoch, second)
+                let renewed = fixture.epoch
+                controller.admitRequest(automaticResume: false) { failure in
+                    XCTAssertNil(failure)
+                    XCTAssertEqual(fixture.epoch, renewed)
+                    XCTAssertEqual(other.epoch == second, foreign)
+                    checked.fulfill()
+                }
+            }
+            wait(for: [checked], timeout: 5)
+            XCTAssertEqual(fixture.saves, foreign ? 1 : 2)
+        }
+    }
+
+    func testInvalidationCoversAllEligibleProfilesAndRetriesOnlyUnconfirmedWrites() throws {
+        for reverse in [false, true] {
+            let fixture = try RunnerSessionFixture(killSwitch: true)
+            let extra = try RunnerSessionFixture(killSwitch: true)
+            let old = try XCTUnwrap(fixture.epoch)
+            let second = try XCTUnwrap(extra.epoch)
+            fixture.extra = extra.manager
+            fixture.reverseOrder = reverse
+            fixture.status = .disconnected
+            fixture.refuseExtraSave = true
+            let controller = fixture.controller()
+            let checked = expectation(description: "all profiles reconciled")
+            controller.networkProtectionStatus(family: .wireguard) { state in
+                if case .success = state { XCTFail("arbitrarily selected one of two armed rules") }
+                controller.forgetRestoreRecord { error in
+                    XCTAssertNotNil(error)
+                    XCTAssertNotEqual(fixture.epoch, old)
+                    XCTAssertEqual(extra.epoch, second)
+                    let renewed = fixture.epoch
+                    fixture.refuseExtraSave = false
+                    fixture.reverseOrder.toggle()
+                    let reopened = fixture.controller()
+                    reopened.admitRequest(automaticResume: false) { failure in
+                        XCTAssertNil(failure)
+                        XCTAssertEqual(fixture.epoch, renewed)
+                        XCTAssertNotEqual(extra.epoch, second)
+                        XCTAssertNotEqual(extra.epoch, renewed)
+                        checked.fulfill()
+                    }
+                }
+            }
+            wait(for: [checked], timeout: 5)
+            XCTAssertEqual(fixture.saves, 3)
+            XCTAssertEqual(fixture.removals + fixture.stops, 0)
+        }
+    }
+
+    func testAnOlderLaunchReadCannotEraseTheSessionSeenByAProbe() throws {
+        let fixture = try RunnerSessionFixture()
+        fixture.deferFirst = true
+        let controller = fixture.controller()
+        controller.start()
+        let verified = expectation(description: "late launch read ignored")
+        controller.networkProtectionStatus(family: .wireguard) { result in
+            XCTAssertEqual((try? result.get())?["active"]?.boolValue, true)
+            XCTAssertNotNil(fixture.answerFirst)
+            fixture.answerFirst?()
+            fixture.answerFirst = nil
+            DispatchQueue.main.async {
+                controller.networkProtectionStatus(family: .wireguard) { state in
+                    XCTAssertEqual((try? state.get())?["active"]?.boolValue, true)
+                    XCTAssertFalse(controller.stoppedOutsideApp)
+                    verified.fulfill()
+                }
+            }
+        }
+        wait(for: [verified], timeout: 5)
+        XCTAssertEqual(fixture.reads, 2)
+    }
+
+    func testReleasedDuplicateProfilesReportInactiveWithoutAuthorizingAStart() throws {
+        for outcome in ["idle", "unreadable", "returned"] {
+            let fixture = try RunnerSessionFixture()
+            let duplicate = try RunnerSessionFixture()
+            for entry in [fixture, duplicate] { entry.change(TunnelIPC.configurationReleasedKey, to: true) }
+            fixture.extra = duplicate.manager
+            fixture.status = .disconnected
+            let controller = fixture.controller()
+            let statuses = expectation(description: "both channels agree on inactivity")
+            statuses.expectedFulfillmentCount = 4
+            for family in [TunnelFamily.wireguard, .openvpn] {
+                controller.networkProtectionStatus(family: family) { result in
+                    let state = try? result.get()
+                    XCTAssertEqual(state?["active"]?.boolValue, false)
+                    XCTAssertEqual(state?["onDemandArmed"]?.boolValue, false)
+                    statuses.fulfill()
+                }
+                controller.isConnected(family: family) { result in
+                    XCTAssertEqual(try? result.get(), false)
+                    statuses.fulfill()
+                }
+            }
+            wait(for: [statuses], timeout: 5)
+            XCTAssertEqual(automaticConnection(fixture), "runtime_status_unavailable")
+            XCTAssertEqual(fixture.saves + fixture.stops + fixture.starts + fixture.requests.count, 0)
+            if outcome == "unreadable" { fixture.unreadable = true }
+            if outcome == "returned" { fixture.status = .connected }
+            let checked = expectation(description: "fresh uninstall decision")
+            controller.uninstall { result in
+                if case .failure = result { XCTAssertNotEqual(outcome, "idle") }
+                else { XCTAssertEqual(outcome, "idle") }
+                checked.fulfill()
+            }
+            wait(for: [checked], timeout: 5)
+            XCTAssertEqual(fixture.removals, outcome == "idle" ? 2 : 0)
+            XCTAssertEqual(fixture.deactivations, outcome == "idle" ? 1 : 0)
+            XCTAssertEqual(fixture.saves + fixture.stops, 0)
+        }
+    }
+
+    func testUninstallNeverStopsASessionThatReturnedAfterTheWindowChecked() throws {
+        let fixture = try RunnerSessionFixture(killSwitch: true)
+        fixture.change(TunnelIPC.configurationUserKey, to: "other")
+        let controller = fixture.controller()
+        let refused = expectation(description: "disconnect required")
+        controller.uninstall { result in
+            guard case .failure(let error) = result else { XCTFail("uninstalled"); return }
+            XCTAssertEqual(error.code, "tunnel_active")
+            refused.fulfill()
+        }
+        wait(for: [refused], timeout: 5)
+        XCTAssertEqual(fixture.saves + fixture.stops + fixture.removals + fixture.deactivations, 0)
+        XCTAssertTrue(fixture.requests.isEmpty)
+    }
+
+    func testExplicitDisconnectFindsTheLiveFamilyFromEitherChannel() throws {
+        for channel in [TunnelFamily.wireguard, .openvpn] {
+            for implicit in [false, true] {
+                let fixture = try RunnerSessionFixture()
+                fixture.command = .success(.null)
+                fixture.liveOwner = channel == .wireguard ? .openvpn : .wireguard
+                if !implicit { fixture.change(TunnelIPC.configurationUserKey, to: "other") }
+                let controller = fixture.controller()
+                let checked = expectation(description: "single family decision")
+                controller.disconnect(
+                    family: channel, stopTimeoutCode: "tunnel_failure", onlyCurrentUser: implicit
+                ) { error in
+                    XCTAssertNil(error)
+                    checked.fulfill()
+                }
+                wait(for: [checked], timeout: 5)
+                let expected = TunnelFamily.of(fixture.liveOwner).method("disconnect")
+                XCTAssertEqual(fixture.requests, implicit ? [] : [expected])
+                XCTAssertEqual(fixture.saves, implicit ? 0 : 1)
+                XCTAssertEqual(fixture.stops, implicit ? 0 : 1)
+            }
+        }
+    }
+
+    func testExplicitDisconnectNeverFollowsAFamilyChangeDuringTrace() throws {
+        let fixture = try RunnerSessionFixture()
+        fixture.command = .success(.null)
+        fixture.onTrace = {
+            $0.liveOwner = .openvpn
+            $0.change(TunnelIPC.configurationUserKey, to: "other")
+            $0.change(TunnelIPC.configurationEpochKey, to: "replacement")
+            $0.change(TunnelIPC.configurationOwnerKey, to: TunnelOwner.openvpn.rawValue)
+            $0.change(TunnelIPC.configurationReleasedKey, to: false)
+        }
+        let controller = fixture.controller()
+        let checked = expectation(description: "new session left in place")
+        controller.disconnect(family: .wireguard, stopTimeoutCode: "tunnel_failure") { error in
+            XCTAssertEqual(error?.code, "runtime_owned_by_another_user")
+            checked.fulfill()
+        }
+        wait(for: [checked], timeout: 5)
+        XCTAssertEqual(fixture.requests, ["wireguard.disconnect"])
+        XCTAssertEqual(fixture.stops, 0)
+        XCTAssertEqual(fixture.saves, 1)
+        XCTAssertEqual(fixture.epoch, "replacement")
+        XCTAssertEqual(fixture.status, .connected)
+    }
+
+    func testDisconnectScopeNeverDowngradesInvalidRestrictions() throws {
+        let legacy = try XCTUnwrap(DisconnectScope(.null))
+        XCTAssertFalse(legacy.onlyCurrentUser)
+        XCTAssertFalse(legacy.sharedSession)
+        XCTAssertNil(legacy.expectedSessionGeneration)
+        let scoped = try XCTUnwrap(DisconnectScope(.object([
+            "onlyCurrentUser": .bool(true), "sharedSession": .bool(true),
+            "expectedSessionGeneration": .string("displayed"),
+        ])))
+        XCTAssertTrue(scoped.onlyCurrentUser)
+        XCTAssertTrue(scoped.sharedSession)
+        XCTAssertEqual(scoped.expectedSessionGeneration, "displayed")
+        for value in [JSONValue.null, .int(1), .string("true")] {
+            XCTAssertNil(DisconnectScope(.object(["onlyCurrentUser": value])))
+            XCTAssertNil(DisconnectScope(.object(["sharedSession": value])))
+        }
+        for value in [JSONValue.null, .bool(true), .string(""), .string(String(repeating: "x", count: 65))] {
+            XCTAssertNil(DisconnectScope(.object(["expectedSessionGeneration": value])))
+        }
+    }
+
+    func testSharedAccountStopResolvesTheActualFamilyEvenOffline() throws {
+        for offline in [false, true] {
+            for foreign in [false, true] {
+                let fixture = try RunnerSessionFixture(killSwitch: true)
+                fixture.command = .success(.null)
+                if offline {
+                    fixture.status = .disconnected
+                    fixture.change(TunnelIPC.configurationOwnerKey, to: TunnelOwner.openvpn.rawValue)
+                }
+                fixture.liveOwner = .openvpn
+                if foreign { fixture.change(TunnelIPC.configurationUserKey, to: "other") }
+                let controller = fixture.controller()
+                let checked = expectation(description: "cancel the connection of this desktop only")
+                controller.disconnect(
+                    family: .wireguard, stopTimeoutCode: "tunnel_failure", onlyCurrentUser: true, sharedSession: true
+                ) { error in
+                    XCTAssertEqual(error?.code, foreign ? "runtime_owned_by_another_user" : nil)
+                    checked.fulfill()
+                }
+                wait(for: [checked], timeout: 5)
+                XCTAssertEqual(fixture.saves, foreign ? 0 : 1)
+                XCTAssertEqual(fixture.manager.isOnDemandEnabled, foreign)
+                XCTAssertEqual(fixture.requests, offline || foreign ? [] : ["openvpn.disconnect"])
+                XCTAssertEqual(fixture.stops, offline || foreign ? 0 : 1)
+            }
+        }
+    }
+
+    func testForgetAppliesOnlyToTheSessionTheWindowDisplayed() throws {
+        for foreign in [false, true] {
+            for change in ["none", "before", "offline", "save", "queue", "trace", "ownStop"] {
+                let fixture = try RunnerSessionFixture(killSwitch: true)
+                fixture.command = .success(.null)
+                if foreign { fixture.change(TunnelIPC.configurationUserKey, to: "other") }
+                switch change {
+                case "before": fixture.sessionGeneration = "replacement"
+                case "offline": fixture.status = .disconnected
+                case "save": fixture.onReload = { $0.sessionGeneration = "replacement" }
+                case "queue": fixture.onReload = { $0.generation = "replacement" }
+                case "trace": fixture.onTrace = { $0.generation = "replacement" }
+                case "ownStop": fixture.onTrace = { $0.sessionGeneration = "standby" }
+                default: break
+                }
+                let controller = fixture.controller()
+                let checked = expectation(description: change)
+                let allowed = ["none", "ownStop"].contains(change)
+                controller.disconnect(
+                    family: .wireguard, stopTimeoutCode: "tunnel_failure",
+                    onlyCurrentUser: !foreign, sharedSession: true, expectedSessionGeneration: "displayed"
+                ) { error in
+                    XCTAssertEqual(error?.code, allowed ? nil : "connection_cancelled", change)
+                    checked.fulfill()
+                }
+                wait(for: [checked], timeout: 5)
+                XCTAssertEqual(fixture.saves, ["before", "offline"].contains(change) ? 0 : 1, change)
+                XCTAssertEqual(fixture.requests, allowed || change == "trace" ? ["wireguard.disconnect"] : [], change)
+                XCTAssertEqual(fixture.stops, allowed ? 1 : 0, change)
+            }
+        }
+    }
+
+    func testStopWithoutAPriorObservationBindsTheActivationAtAdmission() throws {
+        for cancel in [false, true] {
+            for trace in [false, true] {
+                let fixture = try RunnerSessionFixture(killSwitch: true)
+                fixture.command = .success(.null)
+                if trace { fixture.onTrace = { $0.generation = "successor" } }
+                else { fixture.onReload = { $0.generation = "successor" } }
+                let controller = fixture.controller()
+                let checked = expectation(description: "an activation changed on the same desktop")
+                controller.disconnect(
+                    family: .openvpn, stopTimeoutCode: "openvpn_stop_timeout",
+                    onlyCurrentUser: cancel, sharedSession: cancel
+                ) { error in
+                    XCTAssertEqual(error?.code, "connection_cancelled")
+                    checked.fulfill()
+                }
+                wait(for: [checked], timeout: 5)
+                XCTAssertEqual(fixture.requests, trace ? ["wireguard.disconnect"] : [])
+                XCTAssertEqual(fixture.stops, 0)
+                XCTAssertEqual(fixture.status, .connected)
+            }
+        }
+    }
+
+    func testDisconnectAuthorizationSurvivesOnlyItsOwnReleaseSave() throws {
+        for scenario in ["same", "other", "noReply", "queued", "settings", "epoch", "stale", "foreign", "resumed"] {
+            try exerciseScopedDisconnect(scenario)
+        }
+    }
+
+    private func exerciseScopedDisconnect(_ scenario: String) throws {
+        let fixture = try RunnerSessionFixture(killSwitch: true)
+        let user = scenario == "foreign" ? "other" : AutomaticResume.currentUser
+        fixture.change(TunnelIPC.configurationUserKey, to: user)
+        let saved = try XCTUnwrap((fixture.manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration)
+        let plan = UUID()
+        let activation = SessionMutation(user: user, generation: UUID().uuidString)
+        let replacement = SessionMutation(user: user, generation: UUID().uuidString)
+        let displayed = SessionMutation.displayedGeneration(plan: plan, live: activation)
+        if scenario == "resumed" {
+            fixture.manager.isOnDemandEnabled = false
+            fixture.change(TunnelIPC.configurationReleasedKey, to: true)
+            fixture.change(TunnelIPC.configurationReleasedGenerationKey, to: activation.generation)
+            fixture.change(TunnelIPC.configurationReleasedEpochKey, to: fixture.epoch)
+            fixture.change(TunnelIPC.configurationEpochKey, to: "release")
+        }
+        XCTAssertEqual(displayed.utf8.count, 64)
+        XCTAssertNotEqual(displayed, SessionMutation.displayedGeneration(plan: plan, live: replacement))
+        XCTAssertNotEqual(displayed, SessionMutation.displayedGeneration(plan: UUID(), live: activation))
+        var live = scenario == "other" ? SessionMutation(user: "other", generation: UUID().uuidString) : activation
+        if scenario == "stale" {
+            fixture.stale = true
+            fixture.onReload = { _ in live = replacement }
+        }
+        var messages = 0
+        let controller = fixture.controller { environment in
+            environment.send = nil
+            environment.sendProviderMessage = { _, data, respond in
+                let request = try TunnelRequest.decode(data)
+                if request.method == TunnelMethod.sessionStatus {
+                    XCTAssertEqual(request.args?["mutationProbe"], .bool(true))
+                    let expected = request.secret?["expectedUser"]?.stringValue
+                    XCTAssertEqual(expected, user)
+                    if scenario == "noReply" { respond(nil); return }
+                    if let refusal = SessionMutation.probeRefusal(expectedUser: expected, live: live) {
+                        respond(TunnelReply.failure(request.id, refusal).encoded())
+                        return
+                    }
+                    respond(TunnelReply.success(request.id, .object([
+                        "owner": .string("openvpn"), "phase": .string("tunnel"),
+                        "killSwitch": .bool(true), "ipv4Only": .bool(false),
+                        "engineRunning": .bool(true), "connectInFlight": .bool(false),
+                        "mutationGeneration": .string(live.generation),
+                        "sessionGeneration": .string(SessionMutation.displayedGeneration(plan: plan, live: live)),
+                    ])).encoded())
+                    return
+                }
+                messages += 1
+                XCTAssertEqual(request.method, "openvpn.disconnect")
+                XCTAssertEqual(request.mutation, activation)
+                XCTAssertTrue(SessionMutation.protects(request))
+                XCTAssertEqual(request.args?["expectedSessionGeneration"], scenario == "resumed" ? nil : .string(displayed))
+                XCTAssertEqual(request.epoch, fixture.epoch)
+                XCTAssertNotEqual(request.epoch, SavedEpoch.of(saved))
+                XCTAssertNil(SessionMutation.refusal(request, live: live, saved: saved, plan: plan))
+                let config = fixture.manager.protocolConfiguration as? NETunnelProviderProtocol
+                let current = try XCTUnwrap(config?.providerConfiguration)
+                XCTAssertEqual(current[TunnelIPC.configurationReleasedGenerationKey] as? String, activation.generation)
+                XCTAssertEqual(current[TunnelIPC.configurationReleasedEpochKey] as? String, SavedEpoch.of(saved))
+                XCTAssertNil(SessionMutation.refusal(request, live: live, saved: current, plan: plan))
+                if scenario == "queued" { live = replacement }
+                let error = SessionMutation.refusal(
+                    request, live: live, saved: scenario == "epoch" ? SavedEpoch.renewed(current) : current,
+                    plan: scenario == "settings" ? UUID() : plan)
+                if let error = error { respond(TunnelReply.failure(request.id, error).encoded()) }
+                else { respond(TunnelReply.success(request.id).encoded()) }
+            }
+        }
+        let complete = expectation(description: scenario)
+        let allowed = ["same", "foreign", "resumed"].contains(scenario)
+        if scenario == "resumed" {
+            // Launch completes its recorded release before any channel call.
+            var queued = false
+            fixture.afterRead = { [weak controller] _ in
+                guard !queued, let controller = controller else { return }
+                queued = true
+                XCTAssertTrue(controller.enqueue { done in done(); complete.fulfill() })
+            }
+            controller.start()
+        } else {
+            XCTAssertTrue(controller.enqueue { done in
+                controller.disconnect(
+                    family: .wireguard, stopTimeoutCode: "tunnel_failure", onlyCurrentUser: scenario != "foreign",
+                    sharedSession: true, expectedSessionGeneration: displayed
+                ) { error in
+                    if scenario == "other" { XCTAssertEqual(error?.code, "runtime_owned_by_another_user") }
+                    else if scenario == "noReply" { XCTAssertEqual(error?.code, "runtime_status_unavailable") }
+                    else { XCTAssertEqual(error?.code, allowed ? nil : "connection_cancelled", scenario) }
+                    done()
+                    complete.fulfill()
+                }
+            })
+        }
+        wait(for: [complete], timeout: 5)
+        XCTAssertEqual(fixture.saves, ["other", "noReply", "resumed"].contains(scenario) ? 0 : 1, scenario)
+        XCTAssertEqual(messages, ["other", "noReply", "stale"].contains(scenario) ? 0 : 1, scenario)
+        XCTAssertEqual(fixture.stops, allowed ? 1 : 0, scenario)
+    }
+
+    func testReleaseRefusalSurvivesOnlyAnUnresolvedRuleOnItsOriginalProfile() throws {
+        for scenario in [
+            "offline", "beforeSend", "beforeStop", "afterStop", "timeout", "bothRefused",
+            "alreadyOff", "firstRead", "newOwner", "newProfile", "retry", "saved", "reloadOnly",
+            "providerUnavailable", "providerOwner", "timeoutRetry", "refusedThenReloadFailed",
+        ] {
+            try exerciseUnresolvedRule(scenario)
+        }
+    }
+
+    private func exerciseUnresolvedRule(_ scenario: String) throws {
+        let fixture = try RunnerSessionFixture(killSwitch: scenario != "alreadyOff")
+        let original = fixture.epoch
+        let running = [
+            "beforeSend", "beforeStop", "afterStop", "timeout", "saved",
+            "providerUnavailable", "providerOwner", "timeoutRetry",
+        ].contains(scenario)
+        if !running { fixture.status = .disconnected }
+        fixture.command = .success(.null)
+        if scenario == "providerUnavailable" { fixture.command = .failure(TunnelError("runtime_status_unavailable")) }
+        if scenario == "providerOwner" { fixture.command = .failure(TunnelError("runtime_owned_by_another_user")) }
+        fixture.refuseRemoval = !["saved", "reloadOnly"].contains(scenario)
+        fixture.reloadFails = ["reloadOnly", "refusedThenReloadFailed"].contains(scenario)
+        fixture.confirmStop = !["timeout", "timeoutRetry"].contains(scenario)
+        let denied = [
+            "firstRead": 1, "offline": 2, "alreadyOff": 2, "beforeSend": 2, "beforeStop": 3,
+            "afterStop": 4, "saved": 2, "reloadOnly": 2,
+            "refusedThenReloadFailed": 2,
+        ][scenario]
+        fixture.beforeRead = {
+            $0.unreadable = $0.reads == denied
+            if $0.reads == 4 && scenario == "timeoutRetry" { $0.refuseRemoval = false }
+            if $0.reads == 2 {
+                if scenario == "newOwner" { $0.change(TunnelIPC.configurationUserKey, to: "other") }
+                if scenario == "newProfile" { $0.change(TunnelIPC.configurationEpochKey, to: "successor") }
+                if scenario == "retry" { $0.refuseRemoval = false }
+            }
+        }
+        let controller = fixture.controller()
+        let checked = expectation(description: scenario)
+        XCTAssertTrue(controller.enqueue { done in
+            controller.disconnect(
+                family: .openvpn, stopTimeoutCode: "openvpn_stop_timeout",
+                onlyCurrentUser: true, sharedSession: true
+            ) { error in
+                let expected = [
+                    "newOwner": "runtime_owned_by_another_user", "newProfile": "connection_cancelled",
+                    "timeout": "openvpn_stop_timeout", "bothRefused": "network_protection_failed",
+                    "providerOwner": "runtime_owned_by_another_user", "timeoutRetry": "openvpn_stop_timeout",
+                ][scenario] ?? "runtime_status_unavailable"
+                XCTAssertEqual(error?.code, scenario == "retry" ? nil : expected, scenario)
+                let warning = [
+                    "offline", "beforeSend", "beforeStop", "afterStop", "timeout", "bothRefused",
+                    "providerUnavailable", "refusedThenReloadFailed",
+                ].contains(scenario)
+                XCTAssertEqual(error?.details?["stage"], warning ? .string("on_demand_disable") : nil, scenario)
+                XCTAssertEqual(error?.details?["os_error"], warning ? .int(5) : nil, scenario)
+                done()
+                checked.fulfill()
+            }
+        })
+        wait(for: [checked], timeout: 5)
+        let retry = ["retry", "timeout", "bothRefused", "timeoutRetry"].contains(scenario)
+        XCTAssertEqual(fixture.saves, retry ? 2 : scenario == "firstRead" ? 0 : 1, scenario)
+        XCTAssertEqual(fixture.stops, ["afterStop", "timeout", "timeoutRetry"].contains(scenario) ? 1 : 0, scenario)
+        if scenario == "offline" {
+            let recovered = expectation(description: "read the same rule again")
+            controller.networkProtectionStatus(family: .wireguard) { result in
+                XCTAssertEqual((try? result.get())?["active"], .bool(false))
+                recovered.fulfill()
+            }
+            wait(for: [recovered], timeout: 5)
+            XCTAssertEqual(fixture.reads, 3)
+            XCTAssertEqual(fixture.epoch, original)
+            XCTAssertTrue(fixture.manager.isOnDemandEnabled)
+            XCTAssertEqual(fixture.saves, 1)
+            XCTAssertTrue(fixture.requests.isEmpty)
+        }
+    }
+
+    func testEncodedDisconnectRequiresAVerifiedTargetAtEveryTransition() throws {
+        // The second read is just before sending, the third just before
+        // stopping, and the fourth precedes retrying a refused release.
+        for scenario in [
+            "first", "owner", "send", "refused", "stop", "lost", "retry",
+            "beforeSend", "beforeStop", "beforeRetry", "initialForeign", "signOut", "same",
+        ] {
+            try exerciseEncodedDisconnect(scenario)
+        }
+    }
+
+    private func exerciseEncodedDisconnect(_ scenario: String) throws {
+        let a = try RunnerSessionFixture(killSwitch: true)
+        let b = try RunnerSessionFixture(killSwitch: true)
+        b.change(TunnelIPC.configurationUserKey, to: "other")
+        b.date = Date(timeIntervalSinceReferenceDate: 200)
+        let denied = ["first": 2, "send": 2, "refused": 2, "stop": 3, "lost": 3, "retry": 4][scenario]
+        let replaced = [
+            "owner": 2, "beforeSend": 2, "beforeStop": 3, "beforeRetry": 4,
+            "initialForeign": 1, "signOut": 1,
+        ][scenario]
+        let refused = NSError(domain: "NEVPNErrorDomain", code: 5)
+        var reads = 0
+        var writes: [String] = []
+        var releases: [String] = []
+        var stops: [String] = []
+        var environment = TunnelEnvironment()
+        environment.defaults = a.defaults
+        environment.isRemoved = { false }
+        environment.activate = { $0(nil) }
+        environment.sessionStopTimeout = 0
+        environment.status = { $0 === a.manager ? a.status : b.status }
+        environment.connectedAt = { $0 === a.manager ? a.date : b.date }
+        environment.trace = { _, done in done() }
+        environment.loadAll = { done in
+            reads += 1
+            if reads == denied { done(nil, refused); return }
+            let successor = denied.map { reads > $0 } ?? replaced.map { reads >= $0 } ?? false
+            done([successor ? b.manager : a.manager], nil)
+        }
+        environment.save = { manager, done in
+            writes.append(manager === a.manager ? "A" : "B")
+            done(["refused", "retry", "beforeRetry"].contains(scenario) ? refused : nil)
+        }
+        environment.reload = { _, done in done(nil) }
+        environment.stop = { manager in
+            stops.append(manager === a.manager ? "A" : "B")
+            if manager === a.manager { a.status = .disconnected } else { b.status = .disconnected }
+        }
+        weak var observer: TunnelController?
+        // Do not shortcut with environment.send. Exercise withManager,
+        // request serialization and the actual session chosen for delivery.
+        environment.sendProviderMessage = { session, data, reply in
+            let request = try TunnelRequest.decode(data)
+            let first = session === a.manager.connection
+            XCTAssertTrue(first || session === b.manager.connection, scenario)
+            XCTAssertEqual(request.epoch, first ? a.epoch : b.epoch, scenario)
+            switch request.method {
+            case TunnelMethod.sessionStatus:
+                if scenario == "owner" && first { observer?.start() }
+                reply(TunnelReply.success(request.id, .object([
+                    "owner": .string("wireguard"), "phase": .string("tunnel"),
+                    "killSwitch": .bool(true), "ipv4Only": .bool(false),
+                    "engineRunning": .bool(true), "connectInFlight": .bool(false),
+                    "mutationGeneration": .string(first ? "A" : "B"),
+                ])).encoded())
+            case "wireguard.disconnect":
+                releases.append(first ? "A" : "B")
+                reply(scenario == "lost" ? nil : TunnelReply.success(request.id).encoded())
+            default:
+                XCTFail(request.method)
+                reply(nil)
+            }
+        }
+        let controller = TunnelController(environment: environment)
+        observer = controller
+        if scenario == "first" {
+            let cached = expectation(description: "cached A")
+            controller.currentStatus { _ in cached.fulfill() }
+            wait(for: [cached], timeout: 5)
+        }
+        let completed = expectation(description: scenario)
+        XCTAssertTrue(controller.enqueue { done in
+            controller.disconnect(
+                family: .wireguard, stopTimeoutCode: "tunnel_failure", onlyCurrentUser: scenario == "signOut"
+            ) { error in
+                if denied != nil { XCTAssertEqual(error?.code, "runtime_status_unavailable", scenario) }
+                else if ["same", "initialForeign"].contains(scenario) { XCTAssertNil(error, scenario) }
+                else { XCTAssertEqual(error?.code, "runtime_owned_by_another_user", scenario) }
+                done()
+                completed.fulfill()
+            }
+        })
+        wait(for: [completed], timeout: 5)
+        if scenario == "initialForeign" {
+            XCTAssertEqual(writes, ["B"])
+            XCTAssertEqual(releases, ["B"])
+            XCTAssertEqual(stops, ["B"])
+            return
+        }
+        let writesA = !["first", "owner", "signOut"].contains(scenario)
+        let sendsA = ["stop", "lost", "retry", "beforeStop", "beforeRetry", "same"].contains(scenario)
+        let stopsA = ["retry", "beforeRetry", "same"].contains(scenario)
+        XCTAssertEqual(writes, writesA ? ["A"] : [], scenario)
+        XCTAssertEqual(releases, sendsA ? ["A"] : [], scenario)
+        XCTAssertEqual(stops, stopsA ? ["A"] : [], scenario)
+        XCTAssertEqual(b.status, .connected, scenario)
+        XCTAssertTrue(b.manager.isOnDemandEnabled, scenario)
+    }
+
+    func testQueuedInterruptedStopDoesNotAdoptAnotherReleaseMarker() throws {
+        let fixture = try RunnerSessionFixture()
+        fixture.change(TunnelIPC.configurationReleasedKey, to: true)
+        let controller = fixture.controller()
+        let finished = expectation(description: "queued stop left the second marker alone")
+        var resume: (() -> Void)?
+        XCTAssertTrue(controller.enqueue { resume = $0 })
+        fixture.afterRead = { [weak controller, weak fixture] _ in
+            guard let fixture = fixture, let controller = controller, let done = resume else { return }
+            resume = nil
+            fixture.change(TunnelIPC.configurationUserKey, to: "other")
+            fixture.change(TunnelIPC.configurationEpochKey, to: "replacement")
+            done()
+            XCTAssertTrue(controller.enqueue { end in end(); finished.fulfill() })
+        }
+        controller.start()
+        wait(for: [finished], timeout: 5)
+        XCTAssertEqual(fixture.saves + fixture.stops + fixture.requests.count, 0)
+        XCTAssertEqual(fixture.status, .connected)
+        XCTAssertEqual(fixture.epoch, "replacement")
+    }
+
+    func testInterruptedDisconnectDoesNotTransferToAReplacement() throws {
+        for timing in ["reread", "trace", "unchanged", "newActivation", "sameActivation"] {
+            let fixture = try RunnerSessionFixture()
+            fixture.command = .success(.null)
+            fixture.change(TunnelIPC.configurationReleasedKey, to: true)
+            if timing.hasSuffix("Activation") {
+                fixture.change(TunnelIPC.configurationReleasedGenerationKey, to: fixture.generation)
+                if timing == "newActivation" { fixture.generation = "successor" }
+            }
+            let replace: (RunnerSessionFixture) -> Void = { state in
+                state.change(TunnelIPC.configurationUserKey, to: "other")
+                state.change(TunnelIPC.configurationReleasedKey, to: false)
+                state.change(TunnelIPC.configurationEpochKey, to: "new")
+            }
+            if timing == "reread" { fixture.beforeRead = { if $0.reads == 2 { replace($0) } } }
+            if timing == "trace" { fixture.onTrace = replace }
+            let controller = fixture.controller()
+            let complete = expectation(description: "interrupted stop settled")
+            var queued = false
+            fixture.afterRead = { [weak controller] _ in
+                guard !queued, let controller = controller else { return }
+                queued = true
+                XCTAssertTrue(controller.enqueue { done in done(); complete.fulfill() })
+            }
+            controller.start()
+            wait(for: [complete], timeout: 5)
+            XCTAssertEqual(fixture.saves, 0)
+            let stopped = ["unchanged", "sameActivation"].contains(timing)
+            XCTAssertEqual(fixture.requests, ["reread", "newActivation"].contains(timing) ? [] : ["wireguard.disconnect"])
+            XCTAssertEqual(fixture.stops, stopped ? 1 : 0)
+            XCTAssertEqual(fixture.status, stopped ? .disconnected : .connected)
+        }
+    }
+
+    func testSignOutRefusesAnAlreadyForeignSessionAndAStaleRelease() throws {
+        for stale in [false, true] {
+            let fixture = try RunnerSessionFixture()
+            fixture.stale = stale
+            if stale { fixture.onReload = { $0.change(TunnelIPC.configurationUserKey, to: "other") } }
+            else { fixture.change(TunnelIPC.configurationUserKey, to: "other") }
+            let controller = fixture.controller()
+            let refused = expectation(description: "another user connected")
+            controller.disconnect(family: .wireguard, stopTimeoutCode: "tunnel_failure", onlyCurrentUser: true) { error in
+                XCTAssertEqual(error?.code, "runtime_owned_by_another_user")
+                refused.fulfill()
+            }
+            wait(for: [refused], timeout: 5)
+            XCTAssertEqual(fixture.saves, stale ? 1 : 0)
+            XCTAssertEqual(fixture.stops + fixture.requests.count, 0)
+        }
+    }
+
+    func testSignOutCannotClaimALegacySessionWithoutAnOwner() throws {
+        let fixture = try RunnerSessionFixture()
+        fixture.change(TunnelIPC.configurationUserKey, to: nil)
+        let controller = fixture.controller()
+        let refused = expectation(description: "unverified owner")
+        controller.disconnect(family: .wireguard, stopTimeoutCode: "tunnel_failure", onlyCurrentUser: true) { error in
+            XCTAssertEqual(error?.code, "runtime_status_unavailable")
+            refused.fulfill()
+        }
+        wait(for: [refused], timeout: 5)
+        XCTAssertEqual(fixture.stops + fixture.requests.count + fixture.saves, 0)
+    }
+
+    func testDisconnectRecognizesItsOwnReleaseAfterAFailedReload() throws {
+        let fixture = try RunnerSessionFixture(killSwitch: true)
+        fixture.reloadFails = true
+        fixture.command = .success(.null)
+        let controller = fixture.controller()
+        let disconnected = expectation(description: "release verified independently")
+        controller.disconnect(family: .wireguard, stopTimeoutCode: "tunnel_failure") { error in
+            XCTAssertNil(error)
+            disconnected.fulfill()
+        }
+        wait(for: [disconnected], timeout: 5)
+        XCTAssertEqual(fixture.saves, 1)
+        XCTAssertEqual(fixture.requests, ["wireguard.disconnect"])
+        XCTAssertEqual(fixture.stops, 1)
+        XCTAssertFalse(fixture.manager.isOnDemandEnabled)
+    }
+
+    func testCompletedAndCancelledAttemptsReleaseEveryCallback() throws {
+        let controller = try RunnerSessionFixture().controller()
+        for _ in 0..<100 {
+            for mode in ["success", "failure", "cancel"] {
+                weak var observedAttempt: ConnectAttempt?
+                weak var observedObject: NSObject?
+                var delayed: ((TunnelError?) -> Void)?
+                var calls = 0
+                do {
+                    let attempt = controller.beginAttempt(.wireguard)
+                    let witness = NSObject()
+                    observedAttempt = attempt
+                    observedObject = witness
+                    attempt.onCancel { _ = witness }
+                    CancellableStep.run(attempt, { done in
+                        delayed = done
+                        if mode != "cancel" { done(mode == "failure" ? TunnelError("failed") : nil) }
+                    }) { [attempt, witness] _ in
+                        _ = (attempt, witness)
+                        calls += 1
+                    }
+                    if mode == "cancel" { attempt.cancel() }
+                    controller.endAttempt(attempt)
+                }
+                XCTAssertNil(observedAttempt)
+                XCTAssertNil(observedObject)
+                delayed?(nil)
+                XCTAssertEqual(calls, 1)
+            }
+        }
+    }
+}
+
+extension RunnerTests {
+    func testTrafficStatisticsAskTheLiveProviderDespiteAStaleSavedOwner() throws {
+        for (saved, family) in [(TunnelOwner.openvpn, TunnelFamily.wireguard),
+                                (TunnelOwner.wireguard, TunnelFamily.openvpn)] {
+            let fixture = try RunnerSessionFixture()
+            fixture.change(TunnelIPC.configurationOwnerKey, to: saved.rawValue)
+            let counters: JSONValue = .object(["received": .int(42), "sent": .int(27)])
+            fixture.command = .success(counters)
+            let controller = fixture.controller()
+            let completed = expectation(description: "running engine counters")
+            controller.trafficStatistics(family: family, allowsReasserting: false) { value in
+                XCTAssertEqual(value, counters)
+                completed.fulfill()
+            }
+            wait(for: [completed], timeout: 2)
+            XCTAssertEqual(fixture.requests, [family.method("trafficStatistics")])
+        }
     }
 }

@@ -71,6 +71,9 @@ final class DiagnosticsChannel {
     private let channel: FlutterMethodChannel
     private let local: PassiveCollector<Timed>
     private let snapshot: PassiveCollector<Timed>
+    private var snapshotSession: TunnelController.DiagnosticSession?
+    // Accessed only from the main thread. Capture before dispatching work.
+    private static var traceStart: UInt64 = 0
 
     static func register(with messenger: FlutterBinaryMessenger) {
         instance = DiagnosticsChannel(messenger: messenger)
@@ -79,6 +82,7 @@ final class DiagnosticsChannel {
     private static var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     private init(messenger: FlutterBinaryMessenger) {
+        Self.traceStart = DispatchTime.now().uptimeNanoseconds
         local = PassiveCollector { _, done in
             let started = DiagnosticsChannel.uptime
             DiagnosticsChannel.collectLocal { value in done(Timed(started: started, value: value)) }
@@ -97,6 +101,12 @@ final class DiagnosticsChannel {
 
     private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
+        case "beginDiagnosticSession":
+            Self.traceStart = DispatchTime.now().uptimeNanoseconds
+            local.invalidate()
+            snapshot.invalidate()
+            snapshotSession = nil
+            result(true)
         case "collectLocalDiagnostics":
             guard let id = StandardValue.integer(call.arguments), id > 0, id <= Int64(Int32.max) else {
                 result(FlutterError(code: "invalid_argument",
@@ -145,8 +155,12 @@ final class DiagnosticsChannel {
     ]
 
     private func collectSnapshot(result: @escaping FlutterResult) {
-        guard TunnelController.shared.isSessionRunning else {
+        let session = TunnelController.shared.diagnosticSession
+        if snapshotSession != session {
             snapshot.invalidate()
+            snapshotSession = session
+        }
+        guard session != nil else {
             Self.encodeWithoutSession(result: result)
             return
         }
@@ -210,7 +224,7 @@ final class DiagnosticsChannel {
     /// other key would reject the whole fragment.
     private static let snapshotKeys: Set<String> = [
         "phase", "ip_families", "kill_switch_requested", "kill_switch_verified",
-        "traffic_blocked", "owned_by_another_user", "handshake_age_ms",
+        "traffic_blocked", "handshake_age_ms",
         "connection_duration_ms", "freshness_ms", "bytes_sent", "bytes_received",
         "reconnect_count", "recovery_state", "certificate_state", "cleanup_state",
     ]
@@ -225,10 +239,30 @@ final class DiagnosticsChannel {
     /// `session.snapshot` through the running session (6 s, inside Dart's
     /// 8 s budget).
     private static func collectSession(_ done: @escaping ([String: Any]) -> Void) {
-        TunnelController.shared.send(method: TunnelMethod.sessionSnapshot, args: nil, secret: nil,
+        let session = TunnelController.shared.diagnosticSession
+        let requester = JSONValue.object(["diagnosticUser": .string(AutomaticResume.currentUser)])
+        TunnelController.shared.send(method: TunnelMethod.sessionSnapshot, args: nil, secret: requester,
                                      timeout: 6) { reply in
-            done(Self.encodeSession(reply, ruleArmed: TunnelController.shared.hasArmedRule))
+            guard session == TunnelController.shared.diagnosticSession else {
+                done(Self.encodeSession(.failure(TunnelError("broker_unavailable")), ruleArmed: false))
+                return
+            }
+            done(Self.encodeObservedSession(reply, ruleArmed: TunnelController.shared.hasArmedRule,
+                                            savedOther: session?.ownedByAnotherUser))
         }
+    }
+
+    /// A prepare can save a new configuration without replacing the engine.
+    /// Only the current provider knows whose engine produced these counters.
+    /// Older providers lack this comparison and cannot establish ownership.
+    static func encodeObservedSession(_ reply: Result<JSONValue, TunnelError>, ruleArmed: Bool,
+                                      savedOther: Bool?) -> [String: Any] {
+        var other: Bool?
+        if case .success(let value) = reply, let live = value["otherDesktop"]?.boolValue,
+           live || savedOther == false {
+            other = live
+        }
+        return encodeSession(reply, ruleArmed: ruleArmed, ownedByAnotherUser: other)
     }
 
     /// `EncodeSnapshot` of a present runtime from the extension's reply. The
@@ -238,13 +272,19 @@ final class DiagnosticsChannel {
     /// dropped here; Dart validates the values that remain. The extension
     /// sees the routing of the kill switch only: without the on-demand rule
     /// (`ruleArmed`), nothing blocks nor restarts a session that ends.
-    static func encodeSession(_ reply: Result<JSONValue, TunnelError>, ruleArmed: Bool) -> [String: Any] {
+    static func encodeSession(_ reply: Result<JSONValue, TunnelError>, ruleArmed: Bool,
+                              ownedByAnotherUser: Bool? = nil) -> [String: Any] {
         var runtime: [String: Any] = ["presence": "present", "cleanup_eligible": false,
                                       "protocol": "unknown", "collection_pending": false]
+        var snapshot: [String: Any] = [:]
+        if let other = ownedByAnotherUser {
+            runtime["owned_by_another_user"] = other
+            snapshot["owned_by_another_user"] = other
+        }
         guard case .success(let value) = reply, let object = value.objectValue else {
             return [
                 "runtime": runtime,
-                "snapshot": [String: Any](),
+                "snapshot": snapshot,
                 "checks": [
                     check("service_availability", "unknown"),
                     check("tunnel_connection", "unknown"),
@@ -256,17 +296,30 @@ final class DiagnosticsChannel {
         if let text = runtimeSource["protocol"]?.stringValue, protocols.contains(text) {
             runtime["protocol"] = text
         }
-        for key in ["cleanup_eligible", "owned_by_another_user"] {
-            if let flag = runtimeSource[key]?.boolValue { runtime[key] = flag }
+        if ownedByAnotherUser == false, let eligible = runtimeSource["cleanup_eligible"]?.boolValue {
+            runtime["cleanup_eligible"] = eligible
         }
 
         let snapshotSource = object["snapshot"]?.objectValue ?? object
-        var snapshot: [String: Any] = [:]
         for (key, item) in snapshotSource where snapshotKeys.contains(key) {
+            // Report the shared tunnel's status, but include traffic totals
+            // only when the session is known to belong to this desktop.
+            if ownedByAnotherUser != false && (key == "bytes_sent" || key == "bytes_received") { continue }
             snapshot[key] = item.anyValue
         }
-        let ruleMissing = snapshotSource["kill_switch_requested"]?.boolValue == true && !ruleArmed
-        if ruleMissing { snapshot["kill_switch_verified"] = false }
+        // A v1 provider may still be running after an update. Its booleans
+        // alone cannot establish that macOS accepted the current plan.
+        let acknowledged = object["planAcknowledged"]?.boolValue == true
+        let requested = snapshotSource["kill_switch_requested"]?.boolValue == true
+        let ruleMissing = requested && !ruleArmed
+        let verified = acknowledged && requested && ruleArmed &&
+            snapshotSource["kill_switch_verified"]?.boolValue == true
+        if requested || snapshotSource["kill_switch_verified"] != nil {
+            snapshot["kill_switch_verified"] = verified
+        }
+        if !acknowledged || (!verified && snapshotSource["traffic_blocked"]?.boolValue == true) {
+            snapshot.removeValue(forKey: "traffic_blocked")
+        }
 
         var checks: [[String: Any]] = []
         var seen = Set<String>()
@@ -277,7 +330,12 @@ final class DiagnosticsChannel {
             seen.insert(id)
             var kept: [String: Any] = [:]
             for (key, field) in entry where checkKeys.contains(key) { kept[key] = field.anyValue }
-            if ruleMissing && id == "kill_switch" { kept["result"] = "failed" }
+            if ruleMissing && id == "kill_switch" {
+                kept["result"] = "failed"
+            } else if entry["result"]?.stringValue == "passed" &&
+                ((id == "kill_switch" && !verified) || (id == "tunnel_configuration" && !acknowledged)) {
+                kept["result"] = "unknown"
+            }
             checks.append(kept)
         }
         // The extension answered: the runtime is available. Checks it did
@@ -303,13 +361,18 @@ final class DiagnosticsChannel {
 
     /// Main thread.
     private static func collectLocal(_ done: @escaping ([String: Any]) -> Void) {
+        let start = traceStart
         let networkExtension = TunnelController.shared.diagnosticReport()
         let group = DispatchGroup()
         var observation: TunnelManagerProbe.Observation?
+        var refresh = NativeTrace.Refresh.noSession
         group.enter()
         // The extension's trace is pulled only from a session that already
         // runs; both reads are bounded so the result fits the 4 s window.
-        NativeTrace.refreshMirror(timeout: 1.5) { group.leave() }
+        NativeTrace.refreshForDiagnostic(timeout: 1.5) { result in
+            refresh = result
+            group.leave()
+        }
         group.enter()
         TunnelManagerProbe.observe(timeout: 2.5) { value in
             observation = value
@@ -325,7 +388,7 @@ final class DiagnosticsChannel {
             result["network_extension"] = networkExtension
             // No `service` fragment: macOS has no service control manager,
             // and the report treats a missing fragment as absent.
-            result["native_log"] = NativeTrace.readMirror()
+            result["native_log"] = NativeTrace.observation(NativeTrace.readMirror(after: start), after: refresh)
             done(result)
         }
     }

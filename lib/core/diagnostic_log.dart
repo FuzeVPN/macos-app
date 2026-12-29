@@ -19,6 +19,21 @@ abstract interface class DiagnosticFailureDetails {
   int? get diagnosticHttpStatus;
 }
 
+/// Marks work at dispatch time, before asynchronous API and transport calls.
+/// A late completion may still help local troubleshooting on disk, but cannot
+/// become a business event or a timeline entry of the next account.
+class DiagnosticTraceSession {
+  static final _key = Object();
+  bool _active = true;
+
+  void close() => _active = false;
+
+  T run<T>(T Function() work) => runZoned(work, zoneValues: {_key: this});
+
+  static DiagnosticTraceSession? get _current =>
+      Zone.current[_key] as DiagnosticTraceSession?;
+}
+
 /// Writes a small, local, secret-free execution trace for VPN operations.
 ///
 /// Callers may provide only stable identifiers. Messages, API bodies, tunnel
@@ -31,12 +46,36 @@ class DiagnosticLog {
   static final RegExp _safeIdentifier = RegExp(r'^[a-z0-9_.-]{1,80}$');
   static const _maxPendingLines = 256;
   static final _pending = Queue<String>();
-  static final _recent = Queue<String>();
-  static int _nextRequestId = 0;
+  static final _recent = Queue<
+    ({String line, DiagnosticTraceSession? session, int? request})
+  >();
+  static int _lineCount = 0;
+  static const _requestIdLimit = 0x7ffffffe;
+  static int _requestCount = 0;
   static Future<void>? _writer;
   static final _observers = <void Function(String, String, String?)>{};
 
-  static List<String> get recentLines => List.unmodifiable(_recent);
+  static List<String> get recentLines =>
+      List.unmodifiable(_recent.map((entry) => entry.line));
+
+  // A session boundary must also work if the wall clock changes, two
+  // records have the same timestamp or a previous disk append is pending.
+  static int get lineCount => _lineCount;
+  static int get requestCount => _requestCount;
+
+  static List<String> recentLinesSince(int boundary, int requestBoundary) {
+    final count = (_lineCount - boundary).clamp(0, _recent.length);
+    return List.unmodifiable(
+      _recent
+          .skip(_recent.length - count)
+          .where(
+            (entry) =>
+                (entry.session?._active ?? true) &&
+                (entry.request == null || entry.request! > requestBoundary),
+          )
+          .map((entry) => entry.line),
+    );
+  }
 
   static const tlsFailureReasons = <String>{
     'certificate_expired',
@@ -94,10 +133,7 @@ class DiagnosticLog {
     return null;
   }
 
-  static int nextRequestId() {
-    _nextRequestId = (_nextRequestId % 0x7ffffffe) + 1;
-    return _nextRequestId;
-  }
+  static int nextRequestId() => _requestCount++ % _requestIdLimit + 1;
 
   /// Observers receive identifiers only. They must not perform synchronous I/O;
   /// a collector failure must never affect a VPN operation.
@@ -113,6 +149,10 @@ class DiagnosticLog {
   /// on file content must not depend on the shared log's rotation.
   @visibleForTesting
   static String? debugFilePathOverride;
+
+  /// Real I/O must continue after a widget test's fake clock is discarded.
+  @visibleForTesting
+  static Zone? debugWriterZone;
 
   static String? get filePath {
     final override = debugFilePathOverride;
@@ -173,11 +213,14 @@ class DiagnosticLog {
                 : code,
           );
     final tracedCode = exact ? code : reportedCode;
-    for (final observer in _observers.toList(growable: false)) {
-      try {
-        observer(safeArea, safeEvent, reportedCode);
-      } catch (_) {
-        // Diagnostics are strictly best-effort and outside the VPN lifecycle.
+    final session = DiagnosticTraceSession._current;
+    if (session?._active ?? true) {
+      for (final observer in _observers.toList(growable: false)) {
+        try {
+          observer(safeArea, safeEvent, reportedCode);
+        } catch (_) {
+          // Diagnostics are strictly best-effort and outside the VPN lifecycle.
+        }
       }
     }
     final line = <String>[
@@ -209,13 +252,20 @@ class DiagnosticLog {
     ].join(' ');
 
     if (_recent.length == 1024) _recent.removeFirst();
-    _recent.addLast(line);
+    // Transport and response-body callbacks can leave the initiating zone.
+    // Keep an unwrapped dispatch counter internally even though the public
+    // request identifier is bounded by the trace schema.
+    final request = requestId == null || requestId > _requestCount
+        ? null
+        : _requestCount - (_requestCount - requestId) % _requestIdLimit;
+    _recent.addLast((line: line, session: session, request: request));
+    _lineCount++;
 
     // Bound memory during slow disk/antivirus operations. Keep the most
     // recent diagnostics and serialize rotation with appends.
     if (_pending.length == _maxPendingLines) _pending.removeFirst();
     _pending.addLast(line);
-    unawaited(_writer ??= _drain());
+    unawaited(_writer ??= debugWriterZone?.run(_drain) ?? _drain());
     // Existing callers may await record; disk latency must never become a
     // dependency of the VPN command itself.
     return Future<void>.value();
@@ -458,9 +508,6 @@ class DiagnosticLog {
     );
   }
 
-  // The log file whose directory and file modes were last checked.
-  static String? _privateFile;
-
   /// Appends [line] to the log at [path], rotating it at its size limit.
   /// With [private] (macOS), the log directory is made 0700 and the files
   /// 0600 before anything is written: Dart creates them 0777 and 0666 minus
@@ -473,24 +520,25 @@ class DiagnosticLog {
     String path,
     String line, {
     bool private = false,
+    Future<void> Function(String path, String mode) restrictMode = _restrictMode,
   }) async {
     final file = File(path);
+    final previous = File('$path.previous');
     await file.parent.create(recursive: true);
-    if (private && _privateFile != path) {
-      await _restrictMode(file.parent.path, '700');
-      if (await file.exists()) await _restrictMode(path, '600');
-      final previous = File('$path.previous');
-      if (await previous.exists()) await _restrictMode(previous.path, '600');
-      _privateFile = path;
+    if (private) {
+      // A path is not a file identity. Recheck each batch, including after
+      // a refused chmod, replacement or rotation. chmod runs only if needed.
+      await restrictMode(file.parent.path, '700');
+      if (await file.exists()) await restrictMode(path, '600');
+      if (await previous.exists()) await restrictMode(previous.path, '600');
     }
     if (await file.exists() && await file.length() >= _maxBytes) {
-      final previous = File('$path.previous');
       if (await previous.exists()) await previous.delete();
       await file.rename(previous.path);
     }
     if (private && !await file.exists()) {
-      await file.create();
-      await _restrictMode(path, '600');
+      await file.create(exclusive: true);
+      await restrictMode(path, '600');
     }
     await file.writeAsString(
       '$line$_lineEnding',
@@ -501,12 +549,26 @@ class DiagnosticLog {
 
   /// Removes every group and other permission of [path] (octal [mode]).
   static Future<void> _restrictMode(String path, String mode) async {
+    final expectedType = mode == '700'
+        ? FileSystemEntityType.directory
+        : FileSystemEntityType.file;
+    if (await FileSystemEntity.type(path, followLinks: false) != expectedType) {
+      throw const FileSystemException('Unexpected diagnostic log type.');
+    }
     final stat = await FileStat.stat(path);
-    if (stat.type == FileSystemEntityType.notFound) return;
-    if (stat.mode & 0x3f == 0) return;
+    if (stat.type != expectedType) {
+      throw const FileSystemException('Cannot inspect diagnostic log mode.');
+    }
+    final target = int.parse(mode, radix: 8);
+    if (stat.mode & 0x1ff == target) return;
     try {
       final result = await Process.run('/bin/chmod', [mode, path]);
-      if (result.exitCode == 0) return;
+      if (result.exitCode == 0) {
+        final confirmed = await FileStat.stat(path);
+        if (confirmed.type == expectedType && confirmed.mode & 0x1ff == target) {
+          return;
+        }
+      }
     } on ProcessException {
       // Reported below like a refused change.
     }

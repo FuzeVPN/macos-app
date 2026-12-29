@@ -61,6 +61,7 @@
 		3E6A823A6F9E79DF1394B2A0 /* PlatformChannels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8038DFC2EC18D09738B22DC8 /* PlatformChannels.swift */; };
 		40B411BE6D551444577EE365 /* TunnelManagerProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8A5B3D8450A3B6281079782 /* TunnelManagerProbe.swift */; };
 		4110F9AFE5FAE311F1B539EB /* OpenVPNProfileTests.mm in Sources */ = {isa = PBXBuildFile; fileRef = EDBD675D40E93F60FFED64CC /* OpenVPNProfileTests.mm */; };
+		471F8C0210DF3358E9D2DF25 /* stealth_relay_addresses.json in Resources */ = {isa = PBXBuildFile; fileRef = 050A81C2A5A3B4186B84A49D /* stealth_relay_addresses.json */; };
 		4B16800CCA76DB80A94783AA /* ApiRelayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2D26015AC69A9DB31BC2098 /* ApiRelayTests.swift */; };
 		4B1FDE80B774C7EDE4B0D308 /* LaunchAtLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77D438DE03FC1BFDB386111E /* LaunchAtLogin.swift */; };
 		4C923D0BF57C6C39DE0FFE6A /* ServerAuthorization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E2C1904C8A685BA93801381 /* ServerAuthorization.swift */; };
@@ -109,6 +110,7 @@
 		A83EF96D7CC117C274A7DEBA /* SystemExtensions.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 10F4A0AD4BF85E25734965A2 /* SystemExtensions.framework */; };
 		A8790DDD769E35BD87D3CE48 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = DBE05C428E4EFA9EB69863D4 /* Security.framework */; };
 		A9BD8CE9293277687CF5AF43 /* LocalTrace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A9B429F94BAE745863940DC /* LocalTrace.swift */; };
+		AFA5A3E0D388FBCC9D5897FB /* stealth_relay_addresses.json in Resources */ = {isa = PBXBuildFile; fileRef = 050A81C2A5A3B4186B84A49D /* stealth_relay_addresses.json */; };
 		AFB72955318DEB853DAE7ADC /* SessionDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 224D92B161712AE9C6BB37FD /* SessionDiagnostics.swift */; };
 		B14C97492DC725A1221F2092 /* RestoreRecord.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08EA4C661331B4FD076AB3EC /* RestoreRecord.swift */; };
 		B31D40845C3B484A6C6833CE /* StandardValues.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B63842CE2EAB8CB4AB75B6A /* StandardValues.swift */; };
@@ -204,6 +206,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		050A81C2A5A3B4186B84A49D /* stealth_relay_addresses.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = stealth_relay_addresses.json; path = ../test/fixtures/stealth_relay_addresses.json; sourceTree = SOURCE_ROOT; };
 		08EA4C661331B4FD076AB3EC /* RestoreRecord.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = RestoreRecord.swift; sourceTree = "<group>"; };
 		09BF7EA698D62B32F3994401 /* ServerAuthorizationTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ServerAuthorizationTests.swift; sourceTree = "<group>"; };
 		0D1B3B5A7F355D85A8E95CBC /* StandbyDrainTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = StandbyDrainTests.swift; sourceTree = "<group>"; };
@@ -397,6 +400,7 @@
 				555249D9A5E40FA58F0CFFD8 /* RunnerTests */,
 				76924CC728DACAD3F1BE5EDC /* Shared */,
 				37D84BDDF1827ADD7C6F57C6 /* TunnelTests */,
+				050A81C2A5A3B4186B84A49D /* stealth_relay_addresses.json */,
 				33CEB47122A05771004F2AC0 /* Flutter */,
 				33CC10EE2044A3C60003C045 /* Products */,
 				D73912EC22F37F3D000D13A0 /* Frameworks */,
@@ -783,6 +787,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				471F8C0210DF3358E9D2DF25 /* stealth_relay_addresses.json in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -790,6 +795,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AFA5A3E0D388FBCC9D5897FB /* stealth_relay_addresses.json in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -857,6 +863,7 @@
 			outputFileListPaths = (
 			);
 			outputPaths = (
+				"$(FUZE_XCODE_NATIVE_DIR)/lib/libfuzeengine.a",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;

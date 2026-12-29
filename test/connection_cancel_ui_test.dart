@@ -117,6 +117,44 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
   }
 
+  for (final beforePaint in [true, false]) {
+    for (final startsBlocked in [true, false]) {
+      testWidgets(
+        'a press cannot reverse its intent (blocked $startsBlocked, '
+        'release before repaint $beforePaint)',
+        (tester) async {
+          window(tester, const Size(1080, 640));
+          final app = _HeroController()
+            ..activeProtocol = null
+            ..vpnStatus = startsBlocked
+                ? VpnStatus.blocked
+                : VpnStatus.disconnected;
+          await _pump(tester, app);
+          expect(
+            _primaryLabel(tester),
+            startsBlocked ? 'Déconnecter' : 'Connexion rapide',
+          );
+          final press = await tester.startGesture(tester.getCenter(_primary));
+          app
+            ..vpnStatus = startsBlocked
+                ? VpnStatus.disconnected
+                : VpnStatus.blocked
+            ..notifyListeners();
+          if (!beforePaint) await tester.pump();
+          await press.up();
+          await tester.pumpAndSettle();
+          expect(app.connectRequests, 0);
+          expect(app.stopRequests, 0);
+          await tester.tap(_primary);
+          await tester.pump();
+          expect(app.connectRequests, startsBlocked ? 1 : 0);
+          expect(app.stopRequests, startsBlocked ? 0 : 1);
+          await _dispose(tester, app);
+        },
+      );
+    }
+  }
+
   for (final status in [VpnStatus.preparing, VpnStatus.connecting]) {
     testWidgets('an operation running under the kill switch offers an '
         'enabled Disconnect (${status.name})', (tester) async {

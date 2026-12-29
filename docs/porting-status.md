@@ -247,9 +247,14 @@ physical interface:
   reported as a failed connection. The unified log shows no
   `session start failed` before a connection that works. If one fails this way,
   note how long the session stayed down;
-- `handleAppMessage` answers that take long are not cut short: a WireGuard
-  connection may take 70 seconds, and the application waits 80 seconds for its
-  answer.
+- Long `handleAppMessage` requests return their actual result. For a WireGuard
+  connection or reconnection, let the last candidate answer near the end of
+  the 65-second attempt budget. Delay the final settings by 18 seconds, once
+  with success and once with a refusal followed by a slow return to standby.
+  Repeat with cancellation. The application allows 115 seconds for the
+  final reply including settings and cleanup. Delay a successful reply past
+  that deadline. A final 1.5-second status read recovers its result only
+  for that request and while the same engine is running.
 
 #### Restarts, logout and updates
 
@@ -680,7 +685,8 @@ nothing in clear during any of them:
   `mask.icloud.com` and `mask-h2.icloud.com` with no address would turn it off,
   but for all the traffic of the Mac: that is a product decision.
 - Include mode with address ranges and no domain, for WireGuard and for OpenVPN
-  with and without **DNS protection**: with `tcpdump -n port 53` on the physical
+  with each stored **DNS protection** value in a test fixture. With
+  `tcpdump -n port 53` on the physical
   interface, looking up any name with `dscacheutil -q host -a name <name>` and
   opening it in Safari asks nothing there while the VPN DNS servers answer.
 - Include mode with an IPv6 range and a server without IPv6: the window says
@@ -698,7 +704,8 @@ nothing in clear during any of them:
   whether a range typed in the exclusions changes it. Only the network of the
   primary interface is expected to.
 - The diagnostic with only listed ranges and domains in the VPN (include mode),
-  in WireGuard and in OpenVPN, with and without **DNS protection**: the default
+  in WireGuard and in OpenVPN, with each stored **DNS protection** value in a
+  test fixture. The default
   route and DNS checks are "not run" or passed, never failed. Compare with
   `scutil --dns`, and with `show State:/Network/Global/DNS` typed in `scutil`:
   it is not known whether macOS lists the resolvers of the tunnel there in this
@@ -1030,9 +1037,10 @@ checked with a dictionary in their place.
   listed ranges and domains in include mode, all other traffic in exclude mode.
   On-demand normally starts it again, which Apple does not guarantee. Without
   split tunnelling, what macOS does meanwhile is not measured yet.
-- The AmneziaWG tunnel check is one DNS question through the tunnel. Windows
-  also accepts an HTTPS request to the API, which on macOS would need a
-  provider socket inside the provider's own tunnel.
+- AmneziaWG checks the tunnel by asking its DNS resolvers a fixed question.
+  At most two requests overlap. A valid reply ends the check and cancels
+  any pending request. Windows also accepts an HTTPS request to the API,
+  which on macOS would need a provider socket inside its own tunnel.
 - OpenVPN uses only the AEAD ciphers that the activation lists: they are the
   only ones announced to the server, and another pushed cipher ends the
   attempt. On Windows, OpenVPN 3 Core ignores the list.

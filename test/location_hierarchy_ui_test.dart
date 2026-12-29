@@ -17,6 +17,8 @@ import 'connection_ux_test.dart' show ConnectionUxController;
 import 'support/audit_fixtures.dart' as fixtures;
 import 'support/desktop_platforms.dart';
 import 'support/device_server.dart';
+import 'support/location_scroll.dart';
+import 'support/material_fonts.dart';
 
 const _frankfurt1 = Location(
   id: 'de-1',
@@ -94,6 +96,13 @@ class _HierarchyController extends ConnectionUxController {
 }
 
 class _Store extends fixtures.ProbeStore {
+  final choices = <String>[];
+  @override
+  Future<void> saveSelectedLocation(String value) async {
+    await super.saveSelectedLocation(value);
+    choices.add(value);
+  }
+
   // Read on macOS only. An unmocked channel never answers in fake time.
   @override
   Future<String?> menuBarIcon() async => null;
@@ -113,8 +122,7 @@ Finder _key(String key) => find.byKey(ValueKey(key));
 
 Future<void> _tap(WidgetTester tester, String key) async {
   final target = _key(key);
-  await tester.ensureVisible(target);
-  await tester.pumpAndSettle();
+  await revealLocationRow(tester, target);
   await tester.tap(target);
   await tester.pumpAndSettle();
 }
@@ -392,60 +400,85 @@ void main() {
   );
 
   desktopPlatforms(() {
-    for (final stops in [true, false]) {
-      testWidgets('a change confirmed while the VPN stops waits for its end '
-          '(${stops ? 'stopped' : 'stop refused'})', (tester) async {
-        tester.view.devicePixelRatio = 1;
-        tester.view.physicalSize = const Size(1080, 680);
-        addTearDown(tester.view.reset);
-        final wireGuard = _SlowStop();
-        final app = fixtures.makeController(store: _Store(), wg: wireGuard);
-        await app.initialize();
-        await app.quickConnect();
-        expect(app.vpnStatus, VpnStatus.connected);
-        expect(app.tunnelLocationId, fixtures.source.id);
-        app.selectSection(AppSection.locations);
-        await tester.pumpWidget(FuzeVpnApp(controller: app));
-        await tester.pump();
-        for (final key in [
-          'location-open-country-DE',
-          'location-select-city-DE-target',
-        ]) {
-          await tester.ensureVisible(_key(key));
-          await tester.pump(const Duration(seconds: 1));
-          await tester.tap(_key(key));
-          await tester.pump(const Duration(seconds: 1));
-        }
-        expect(find.text('Changer de serveur ?'), findsOneWidget);
-
-        // Disconnect in the menu bar, under the dialog.
-        final stopping = app.disconnectVpn();
-        await tester.pump();
-        expect(app.vpnStatus, VpnStatus.disconnecting);
-        await tester.tap(
-          find.widgetWithText(FilledButton, 'Changer de serveur'),
-        );
-        await tester.pump(const Duration(seconds: 1));
-        wireGuard
-          ..failDisconnect = !stops
-          ..gate.complete();
-        for (var tick = 0; tick < 20; tick++) {
-          await tester.pump(const Duration(milliseconds: 500));
-        }
-        await stopping;
-
-        expect(wireGuard.connectCalls, 1);
-        if (stops) {
-          expect(app.vpnStatus, VpnStatus.disconnected);
-          expect(app.selectedLocation, fixtures.target);
-        } else {
+    for (final (stops, first, confirms) in [
+      for (final success in [true, false])
+        for (final completed in [true, false])
+          for (final accept in [true, false]) (success, completed, accept),
+    ]) {
+      testWidgets(
+        'a change ${confirms ? 'confirmed' : 'declined'} '
+        '${first ? 'after' : 'during'} a ${stops ? 'successful' : 'refused'} stop',
+        (tester) async {
+          tester.view.devicePixelRatio = 1;
+          tester.view.physicalSize = const Size(1080, 680);
+          addTearDown(tester.view.reset);
+          final wireGuard = _SlowStop();
+          final store = _Store();
+          final app = fixtures.makeController(store: store, wg: wireGuard);
+          await app.initialize();
+          await app.quickConnect();
           expect(app.vpnStatus, VpnStatus.connected);
-          expect(app.errorMessage, contains('Réessayez la déconnexion.'));
-        }
-        await tester.pumpWidget(const SizedBox.shrink());
-        await tester.pump(const Duration(seconds: 1));
-        app.dispose();
-      });
+          expect(app.tunnelLocationId, fixtures.source.id);
+          app.selectSection(AppSection.locations);
+          await tester.pumpWidget(FuzeVpnApp(controller: app));
+          await tester.pump();
+          for (final key in [
+            'location-open-country-DE',
+            'location-select-city-DE-target',
+          ]) {
+            await tester.ensureVisible(_key(key));
+            await tester.pump(const Duration(seconds: 1));
+            await tester.tap(_key(key));
+            await tester.pump(const Duration(seconds: 1));
+          }
+          expect(find.text('Changer de serveur ?'), findsOneWidget);
+
+          // Disconnect in the menu bar, under the dialog.
+          store.choices.clear();
+          app.selectSection(AppSection.connection);
+          final stopping = app.disconnectVpn();
+          await tester.pump();
+          expect(app.vpnStatus, VpnStatus.disconnecting);
+          Future<void> finishStop() async {
+            wireGuard
+              ..failDisconnect = !stops
+              ..gate.complete();
+            for (var tick = 0; tick < 20; tick++) {
+              await tester.pump(const Duration(milliseconds: 150));
+            }
+            await stopping;
+          }
+
+          if (first) await finishStop();
+          await tester.tap(
+            confirms
+                ? find.widgetWithText(FilledButton, 'Changer de serveur')
+                : find.widgetWithText(TextButton, 'Annuler'),
+          );
+          await tester.pump(const Duration(seconds: 1));
+          if (!first) await finishStop();
+          await tester.pumpAndSettle();
+
+          expect(store.choices, confirms ? [fixtures.target.id] : isEmpty);
+          expect(
+            app.selectedLocation,
+            confirms ? fixtures.target : fixtures.source,
+          );
+          expect(app.pendingTargetLocation, isNull);
+          expect(wireGuard.connectCalls, 1);
+          expect(wireGuard.suspendCalls, 0);
+          if (stops) {
+            expect(app.vpnStatus, VpnStatus.disconnected);
+          } else {
+            expect(app.vpnStatus, VpnStatus.connected);
+            expect(app.tunnelLocationId, fixtures.source.id);
+            expect(app.errorMessage, contains('Réessayez la déconnexion.'));
+          }
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(seconds: 1));
+          app.dispose();
+        },
+      );
     }
   });
 
@@ -522,11 +555,16 @@ void main() {
         server('de', 'Berlin', 'DE'),
       ];
     await _pump(tester, controller);
-    final tops = [
-      for (final code in ['DE', 'EG', 'ES', 'US', 'FR'])
-        tester.getTopLeft(_key('location-open-country-$code')).dy,
-    ];
+    final scroll = Scrollable.of(tester.element(_key('location-search')));
+    final tops = <double>[];
+    for (final code in ['DE', 'EG', 'ES', 'US', 'FR']) {
+      final row = _key('location-open-country-$code');
+      await revealLocationRow(tester, row);
+      tops.add(tester.getTopLeft(row).dy + scroll.position.pixels);
+    }
     expect(tops, [...tops]..sort());
+    scroll.position.jumpTo(0);
+    await tester.pumpAndSettle();
 
     for (final (query, id) in [
       ('etats', 'us'),
@@ -543,7 +581,6 @@ void main() {
   testWidgets('a server row is read once, with its star as a separate button', (
     tester,
   ) async {
-    final semantics = tester.ensureSemantics();
     final controller = _HierarchyController()
       ..recentLocationIds = [_frankfurt2.id];
     await _pump(tester, controller);
@@ -564,13 +601,298 @@ void main() {
     );
     expect(
       tester.getSemantics(star),
-      isSemantics(isButton: true, hasTapAction: true, label: ''),
+      isSemantics(
+        isButton: true,
+        hasTapAction: true,
+        label: 'Ajouter aux favoris : Frankfurt 2',
+      ),
     );
     await tester.tap(star);
     await tester.pumpAndSettle();
     expect(controller.favoriteLocationIds, {_frankfurt2.id});
     expect(controller.requested, isEmpty);
-    semantics.dispose();
+    expect(
+      tester.getSemantics(star),
+      isSemantics(
+        isButton: true,
+        hasTapAction: true,
+        label: 'Retirer des favoris : Frankfurt 2',
+      ),
+    );
+    await tester.tap(star);
+    await tester.pumpAndSettle();
+    expect(controller.favoriteLocationIds, isEmpty);
+    expect(controller.requested, isEmpty);
+  });
+
+  for (final language in [AppLanguage.french, AppLanguage.arabic]) {
+    testWidgets('homonymous favorite targets follow every list in $language', (
+      tester,
+    ) async {
+      const servers = [
+        Location(
+          id: 'de-b',
+          city: 'Berlin',
+          countryCode: 'DE',
+          displayName: 'Central',
+          p2pAllowed: true,
+        ),
+        Location(
+          id: 'de-a',
+          city: 'Berlin',
+          countryCode: 'DE',
+          displayName: 'Central',
+        ),
+        Location(
+          id: 'fr',
+          city: 'Paris',
+          countryCode: 'FR',
+          displayName: 'Central',
+        ),
+      ];
+      final controller = _HierarchyController()
+        ..language = language
+        ..locations = servers
+        ..selectedLocation = servers.first;
+      await _pump(tester, controller);
+      final strings = AppStrings.forLanguage(language);
+      final berlin = 'Berlin, ${strings.countryName('DE')}';
+      final paris = 'Paris, ${strings.countryName('FR')}';
+
+      Future<void> checkStar(
+        String row,
+        String target, {
+        bool favorite = false,
+        bool activate = false,
+      }) async {
+        await revealLocationRow(tester, _key(row));
+        final button = find.descendant(
+          of: _key(row),
+          matching: find.byType(IconButton),
+        );
+        expect(button.hitTestable(), findsOneWidget);
+        final action = strings.text(
+          favorite ? 'Retirer des favoris' : 'Ajouter aux favoris',
+        );
+        final label = strings
+            .text('{label} : {value}')
+            .replaceAll('{label}', action)
+            .replaceAll('{value}', target);
+        expect(tester.getSemantics(button).getSemanticsData().label, label);
+        if (activate) {
+          final icon = find.descendant(of: button, matching: find.byType(Icon));
+          Focus.of(tester.element(icon)).requestFocus();
+          await tester.pumpAndSettle();
+          expect(_hasFocusWithin(button), isTrue);
+          expect(tester.getSemantics(button).getSemanticsData().label, label);
+          await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+          await tester.pumpAndSettle();
+          expect(controller.requested, isEmpty);
+        }
+      }
+
+      const second = 'location-server-de-b';
+      final target = 'Central #2, $berlin';
+      final search = _key('location-search');
+      await tester.enterText(search, 'Central');
+      await tester.pumpAndSettle();
+      await checkStar('location-server-fr', 'Central, $paris');
+      await checkStar('location-server-de-a', 'Central #1, $berlin');
+      await checkStar(second, target, activate: true);
+      expect(controller.favoriteLocationIds, {'de-b'});
+      controller.publish(servers.reversed.toList());
+      await tester.pumpAndSettle();
+      await checkStar(second, target, favorite: true);
+      expect(find.text('Central #2'), findsOneWidget);
+      await tester.enterText(search, 'Central #2');
+      await tester.pumpAndSettle();
+      expect(_key('location-server-de-a'), findsNothing);
+      expect(_key('location-server-fr'), findsNothing);
+      await checkStar(second, target, favorite: true);
+      await _tap(tester, 'location-filter-p2p');
+      await checkStar(second, target, favorite: true);
+      await _tap(tester, 'location-filter-favorites');
+      await checkStar(second, target, favorite: true, activate: true);
+      expect(controller.favoriteLocationIds, isEmpty);
+      await tester.enterText(search, '');
+      await tester.pumpAndSettle();
+      await _tap(tester, 'location-filter-all');
+      await _tap(tester, 'location-open-country-FR');
+      const parisRow = 'location-select-city-FR-paris';
+      await checkStar(parisRow, 'Central, $paris', activate: true);
+      expect(controller.favoriteLocationIds, {'fr'});
+      await checkStar(parisRow, 'Central, $paris', favorite: true);
+      await _tap(tester, 'location-back-countries');
+      expect(
+        tester.getSemantics(_key('location-select-country-DE')).label,
+        contains(target),
+      );
+      await _tap(tester, 'location-open-country-DE');
+      expect(
+        tester.getSemantics(_key('location-select-city-DE-berlin')).label,
+        contains(target),
+      );
+      await _tap(tester, 'location-open-city-DE-berlin');
+      await checkStar(second, target);
+      await checkStar('location-server-de-a', 'Central #1, $berlin');
+      controller.publish([servers.first]);
+      await tester.pumpAndSettle();
+      await tester.enterText(search, 'Central');
+      await tester.pumpAndSettle();
+      await checkStar(second, 'Central');
+    });
+  }
+
+  for (final (id, number) in [('de-a', 1), ('de-b', 2)]) {
+    testWidgets(
+      'the selected namesake is identifiable through Connection $id',
+      (tester) async {
+        withHostPlatform(HostPlatform.macos);
+        const servers = [
+          Location(
+            id: 'de-a',
+            city: 'Berlin',
+            countryCode: 'DE',
+            displayName: 'Central',
+          ),
+          Location(
+            id: 'de-b',
+            city: 'Berlin',
+            countryCode: 'DE',
+            displayName: 'Central',
+          ),
+          Location(
+            id: 'fr',
+            city: 'Paris',
+            countryCode: 'FR',
+            displayName: 'Central',
+          ),
+        ];
+        final controller = _HierarchyController()
+          ..locations = servers
+          ..selectedLocation = servers.last
+          ..favoriteLocationIds = {id};
+        await _pump(tester, controller);
+        final label = 'Central #$number, Berlin, Allemagne';
+        expect(find.text('Choisir : $label'), findsOneWidget);
+        await _tap(tester, 'location-open-country-DE');
+        expect(find.text('Choisir : $label'), findsOneWidget);
+        await _tap(tester, 'location-select-city-DE-berlin');
+        expect(controller.selectedLocation!.id, id);
+        expect(find.text('Sélectionné : $label'), findsOneWidget);
+        controller.selectSection(AppSection.connection);
+        await tester.pumpAndSettle();
+        expect(tester.getSemantics(find.text(label)).label, contains(label));
+        controller
+          ..language = AppLanguage.english
+          ..notifyListeners();
+        await tester.pumpAndSettle();
+        expect(find.text('Central #$number, Berlin, Germany'), findsOneWidget);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    );
+  }
+
+  testWidgets('numbered namesakes reserve even nested catalogue names', (
+    tester,
+  ) async {
+    final servers = [
+      for (final (id, name) in [
+        ('a', 'Central'),
+        ('b', 'Central'),
+        ('c', 'Central #1'),
+        ('d', 'Central #2'),
+        ('e', 'Central #1 #1'),
+        ('f', 'Central #1'),
+      ])
+        Location(id: id, city: 'Berlin', countryCode: 'DE', displayName: name),
+    ];
+    final controller = _HierarchyController()
+      ..locations = servers
+      ..selectedLocation = servers.first;
+    await _pump(tester, controller);
+    final search = _key('location-search');
+    await tester.enterText(search, 'Central');
+    await tester.pumpAndSettle();
+    for (final catalogue in [servers, servers.reversed.toList()]) {
+      controller.publish(catalogue);
+      await tester.pumpAndSettle();
+      for (final (id, title) in [
+        ('a', 'Central #3'),
+        ('b', 'Central #4'),
+        ('c', 'Central #1 #2'),
+        ('d', 'Central #2'),
+        ('e', 'Central #1 #1'),
+        ('f', 'Central #1 #3'),
+      ]) {
+        final row = _key('location-server-$id');
+        await revealLocationRow(tester, row);
+        expect(
+          find.descendant(of: row, matching: find.text(title)),
+          findsOneWidget,
+        );
+        final star = find.descendant(
+          of: row,
+          matching: find.byType(IconButton),
+        );
+        final label = '$title, Berlin, Allemagne';
+        // The two unambiguous original titles keep their short star labels.
+        final target = id == 'd' || id == 'e' ? title : label;
+        expect(tester.getSemantics(star).label, 'Ajouter aux favoris : $target');
+        expect(tester.getSemantics(row).label, startsWith(label));
+      }
+    }
+    await tester.enterText(search, 'Central #3');
+    await tester.pumpAndSettle();
+    expect(_key('location-server-a'), findsOneWidget);
+    for (final other in servers.skip(1)) {
+      expect(_key('location-server-${other.id}'), findsNothing);
+    }
+  });
+
+  testWidgets('unavailable namesakes keep a visible city beside the reason', (
+    tester,
+  ) async {
+    final controller = _HierarchyController()
+      ..locations = const [
+        Location(
+          id: 'de-a',
+          city: 'Berlin',
+          countryCode: 'DE',
+          displayName: 'Central',
+        ),
+        Location(
+          id: 'de-b',
+          city: 'Frankfurt',
+          countryCode: 'DE',
+          displayName: 'Central',
+        ),
+      ]
+      ..protocolPreference = VpnProtocolPreference.openVpn
+      ..vpnProtocol = VpnProtocol.openVpn
+      ..openVpnRuntimeAvailable = true;
+    await _pump(tester, controller);
+    await tester.enterText(_key('location-search'), 'Central');
+    await tester.pumpAndSettle();
+    for (final server in controller.locations) {
+      final row = _key('location-server-${server.id}');
+      expect(
+        find.descendant(
+          of: row,
+          matching: find.text('${server.city} · Allemagne'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: row,
+          matching: find.text(
+            'Aucun serveur compatible avec le protocole choisi.',
+          ),
+        ),
+        findsOneWidget,
+      );
+    }
   });
 
   testWidgets('a server that cannot be chosen says why', (tester) async {
@@ -758,12 +1080,12 @@ void main() {
     // Widget tests default to Ahem squares. Use local fonts for readable
     // preview artifacts without adding fonts or dependencies to the app.
     await tester.runAsync(() async {
-      const fontFiles = {
+      final fontFiles = {
         'Archivo': 'assets/fonts/Archivo-Variable.ttf',
         'Segoe UI Variable Display': 'C:/Windows/Fonts/segoeui.ttf',
         'Segoe UI': 'C:/Windows/Fonts/segoeui.ttf',
         'Roboto': 'C:/Windows/Fonts/segoeui.ttf',
-        'MaterialIcons': '.toolchain/flutter/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
+        'MaterialIcons': materialIconsFont().path,
       };
       for (final entry in fontFiles.entries) {
         final file = File(entry.value);

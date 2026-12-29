@@ -18,10 +18,12 @@ SWIFT_OBJC_BRIDGING_HEADER = PacketTunnel/PacketTunnel-Bridging-Header.h
 
 // Native engines built by tools/build-native.sh (Go engine, OpenVPN 3 Core
 // and its dependencies) for the architectures being built.
-FUZE_NATIVE_DIR = $(PROJECT_DIR)/../build/macos-native
-HEADER_SEARCH_PATHS = $(inherited) "$(PROJECT_DIR)/engine/include" "$(FUZE_NATIVE_DIR)/include" "$(PROJECT_DIR)/../third_party/openvpn3-core" "$(PROJECT_DIR)/../third_party/openvpn3-core/client"
-LIBRARY_SEARCH_PATHS = $(inherited) "$(FUZE_NATIVE_DIR)/lib"
-OTHER_LDFLAGS = $(inherited) -lfuzeengine $(FUZE_OPENVPN_LDFLAGS)
+FUZE_XCODE_NATIVE_DIR = $(CONFIGURATION_TEMP_DIR)/FuzeEngine
+HEADER_SEARCH_PATHS = $(inherited) "$(PROJECT_DIR)/engine/include" "$(FUZE_XCODE_NATIVE_DIR)/OpenVPN/include" "$(PROJECT_DIR)/../third_party/openvpn3-core" "$(PROJECT_DIR)/../third_party/openvpn3-core/client"
+LIBRARY_SEARCH_PATHS = $(inherited) "$(FUZE_XCODE_NATIVE_DIR)/lib"
+// Build native engines stages a stable copy for this Xcode configuration.
+// TunnelTests shares CONFIGURATION_TEMP_DIR with the extension target.
+OTHER_LDFLAGS = $(inherited) "$(FUZE_XCODE_NATIVE_DIR)/lib/libfuzeengine.a" $(FUZE_OPENVPN_LDFLAGS)
 
 // OpenVPN 3 Core is compiled into the extension (OpenVPN/FZOpenVPNCore.cpp,
 // bridged by OpenVPN/FZOpenVPNClient.mm) against the static libraries of

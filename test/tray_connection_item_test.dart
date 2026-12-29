@@ -45,6 +45,8 @@ class _TrayApp extends AppController {
   bool commandRunning = false;
   bool otherSession = false;
   @override
+  NetworkProtectionStatus? appliedTunnel;
+  @override
   bool canResumeOffline = false;
   final commands = <String>[];
 
@@ -249,6 +251,15 @@ void _tests() {
       arrange: (app) => app
         ..isInitialized = false
         ..requiresDisconnect = true
+        ..appliedTunnel = const NetworkProtectionStatus(
+          active: true,
+          phase: 'tunnel',
+          killSwitch: true,
+          killSwitchVerified: true,
+          sessionGeneration: 'session',
+          appliedSplitMode: 'off',
+          hasRouteExceptions: false,
+        )
         ..vpnStatus = VpnStatus.connected,
     );
     expect(menus.last.status, 'VPN : protégé');

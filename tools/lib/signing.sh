@@ -8,6 +8,17 @@ tunnel_extension_of() {
   printf '%s\n' "$1/Contents/Library/SystemExtensions/$(fuze_pin macos.tunnel_bundle_identifier).systemextension"
 }
 
+# The release directory holds exactly one expected disk image. Never erase
+# another one (for instance the earlier unsigned package) on the user's behalf.
+check_image_directory() {
+  local expected="$1" candidate
+  for candidate in "${expected%/*}"/*.dmg; do
+    [[ -e "$candidate" || -L "$candidate" ]] || continue
+    [[ "$candidate" == "$expected" && -f "$candidate" && ! -L "$candidate" ]] \
+      || fuze_die "unexpected DMG: $candidate. Move it out of the release directory first"
+  done
+}
+
 # Name of the Developer ID Application certificate that signed <code>, empty
 # when there is none.
 signing_identity_of() {

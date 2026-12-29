@@ -17,6 +17,8 @@ import 'package:fuzevpn_macos/core/secure_store.dart';
 import 'package:fuzevpn_macos/core/wireguard_bridge.dart';
 import 'package:fuzevpn_macos/core/window_bridge.dart';
 
+import 'support/device_store.dart';
+
 void main() {
   const location = Location(
     id: 'frankfurt-01',
@@ -829,6 +831,7 @@ void main() {
     FakeWireGuardBridge? wireguard,
     DateTime Function()? now,
   }) {
+    final started = now?.call();
     api.deviceList = const DeviceList(
       limit: 2,
       devices: [
@@ -846,6 +849,7 @@ void main() {
         wireguard: wireguard ?? FakeWireGuardBridge(),
         openVpn: openVpn,
         now: now,
+        elapsed: now == null ? null : () => now().difference(started!),
       )
       ..profile = const UserProfile(
         userId: 'user-client',
@@ -1848,7 +1852,7 @@ class _DeviceNameWindow extends WindowBridge {
   Future<String> deviceName() async => 'FuzeVPN 1.2.3 -- Windows 11';
 }
 
-class FakeSecureStore extends SecureStore {
+class FakeSecureStore extends SecureStore with FakeDeviceStore {
   String? removedDeviceAccountValue;
   @override
   Future<String?> removedDeviceAccount() async => removedDeviceAccountValue;

@@ -81,8 +81,9 @@ final class PathObserver {
         self.onChange = onChange
         store = makeStore()
         lock.unlock()
-        monitor.pathUpdateHandler = { [weak self] path in
-            self?.update(path)
+        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+            guard let monitor = monitor else { return }
+            self?.update(path, from: monitor)
         }
         monitor.start(queue: queue)
     }
@@ -116,12 +117,13 @@ final class PathObserver {
         return interface
     }
 
-    /// Whether the physical network carries IPv6 and no IPv4. Not part of
-    /// `State`: a change of it alone is not reported.
-    var isIpv6Only: Bool {
+    /// Only a live, satisfied path may supply the DNS service and the socket
+    /// binding. Read them together with the address-family preference.
+    var resolverPath: DirectResolver.Path? {
         lock.lock()
         defer { lock.unlock() }
-        return ipv6Only
+        guard started, delivered, state.satisfied, let name = state.interfaceName else { return nil }
+        return DirectResolver.Path(interfaceIndex: state.interfaceIndex, interfaceName: name, ipv6Only: ipv6Only)
     }
 
     private static func isTunnel(_ interface: NWInterface) -> Bool {
@@ -130,7 +132,7 @@ final class PathObserver {
             name.hasPrefix("lo") || interface.type == .loopback
     }
 
-    private func update(_ path: Network.NWPath) {
+    private func update(_ path: Network.NWPath, from source: NWPathMonitor) {
         let physical = path.availableInterfaces.first { interface in
             !PathObserver.isTunnel(interface) && interface.type != .other
         } ?? path.availableInterfaces.first { !PathObserver.isTunnel($0) }
@@ -141,6 +143,10 @@ final class PathObserver {
             next.interfaceName = physical.name
         }
         lock.lock()
+        guard monitor === source else {
+            lock.unlock()
+            return
+        }
         let previous = state
         let first = !delivered
         delivered = true

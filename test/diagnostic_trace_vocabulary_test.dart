@@ -303,8 +303,6 @@ Future<List<Map<Object?, Object?>>> _accepted(List<String> lines) async {
 }
 
 void main() {
-  setUp(() => DiagnosticLog.debugFilePathOverride = null);
-
   group('the application writes only words the reader accepts', () {
     final sources = _sources('lib', ['.dart'])
       ..remove('lib/core/diagnostic_log.dart');

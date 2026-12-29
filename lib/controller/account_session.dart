@@ -33,12 +33,15 @@ class AccountSession {
   /// The saved session has not been validated against the server yet.
   bool validationPending = false;
 
-  /// The protected store could not read the saved session: it stays on
-  /// disk and only a passive verification is offered.
+  /// Failed reads always preserve the saved session. Only a format error
+  /// permits offering a separate, user-confirmed local reset.
   bool storageUnavailable = false;
+  bool storageCorrupt = false;
   String? verificationErrorMessage;
   bool recoveryInProgress = false;
   Timer? _verificationTimer;
+  int? _deferredVerificationEpoch;
+  bool get verificationDeferredByServer => _deferredVerificationEpoch == epoch;
   int verificationRetries = 0;
   static const verificationDelays = [500, 1500, 3000];
 
@@ -62,13 +65,15 @@ class AccountSession {
 
   void markStorageReadable() {
     storageUnavailable = false;
+    storageCorrupt = false;
     verificationErrorMessage = null;
   }
 
-  /// A failed protected-store read cannot establish that no account was
-  /// saved: the value stays on disk and only passive verification runs.
-  void markStorageUnreadable() {
+  /// A failed read cannot establish absence. Automatic checks never erase
+  /// the stored session.
+  void markStorageUnreadable({bool corrupt = false}) {
     storageUnavailable = true;
+    storageCorrupt = corrupt;
     validationPending = true;
     verificationErrorMessage = 'Votre session enregistrée ne peut pas être lue. Réessayez la vérification.';
   }
@@ -76,7 +81,35 @@ class AccountSession {
   void cancelVerificationRetry() {
     _verificationTimer?.cancel();
     _verificationTimer = null;
+    _deferredVerificationEpoch = null;
     verificationRetries = 0;
+  }
+
+  /// A server delay replaces the ordinary retry timer. Timer measures a
+  /// duration independently of civil time and gates manual and foreground reads.
+  void deferVerification(Duration delay, void Function(int) onDue) {
+    _verificationTimer?.cancel();
+    _deferredVerificationEpoch = epoch;
+    _verificationTimer = Timer(delay, () {
+      _verificationTimer = null;
+      final current = verificationDeferredByServer;
+      _deferredVerificationEpoch = null;
+      if (current) onDue(epoch);
+    });
+  }
+
+  /// A failed sign-in keeps the previous saved credential and its retry delay.
+  /// The new profile is read directly, and a successful replacement clears
+  /// the previous verification timer along with the saved-session state.
+  int beginSignInEpoch() {
+    final deferred = verificationDeferredByServer;
+    epoch++;
+    if (deferred) {
+      _deferredVerificationEpoch = epoch;
+    } else {
+      cancelVerificationRetry();
+    }
+    return epoch;
   }
 
   /// Schedules the next verification after the next of [delays]; false when

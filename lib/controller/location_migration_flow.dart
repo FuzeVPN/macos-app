@@ -39,20 +39,158 @@ extension LocationMigrationFlow on AppController {
   /// OpenVPN change stored earlier is over, whatever is still said of it.
   void _forgetStoredLocationMigration() {
     if (isLocationMigrationActive) return;
+    if (_migration.resumingId != null) {
+      _migration.cancelPolling();
+      _migration.resumingId = null;
+    }
     unawaited(_safe<void>(_store.clearLocationMigration()));
   }
 
+  /// A rejected replacement can leave an older durable marker even though
+  /// its GET was cancelled. A new choice must still take precedence over it.
+  Future<StoredLocationChoice> _orderedLocationChoice(String id) async {
+    final deviceId = currentDeviceId;
+    final userId = profile?.userId;
+    if (deviceId == null || userId == null) return StoredLocationChoice(id);
+    if (_migration.markerReads > 0) {
+      return StoredLocationChoice(id, readingDeviceId: deviceId);
+    }
+    final StoredLocationMigration? marker;
+    try {
+      marker = await _store.locationMigration();
+    } catch (_) {
+      final known = _migration.resumingId;
+      return known == null
+          ? StoredLocationChoice(id, readingDeviceId: deviceId)
+          : StoredLocationChoice(id, afterMigration: known);
+    }
+    if (marker == null ||
+        marker.userId != userId ||
+        marker.deviceId != deviceId) {
+      return StoredLocationChoice(id);
+    }
+    return StoredLocationChoice(id, afterMigration: marker.migrationId);
+  }
+
+  // Capture before the prewrite. An absent catalogue entry can still be the
+  // user's choice, including the order of that choice relative to a migration.
+  StoredLocationChoice? _previousLocationChoice({Location? fallback}) {
+    final id = selectedLocation?.id ?? _unavailableLocationId ?? fallback?.id;
+    if (id == null) return null;
+    final saved = _migration.savedChoice;
+    return saved != null && saved.id == id ? saved : StoredLocationChoice(id);
+  }
+
+  Future<void> _restorePreviousChoice(StoredLocationChoice choice) =>
+      _store.saveSelectedLocation(choice.encode());
+
+  /// A refresh may have completed under the confirmation dialog, during the
+  /// service check or while the choice was being saved. A server that holds
+  /// this device may be full and therefore absent from discovery.
+  Location? _currentDestination(Location request) {
+    final listed = locations.where((node) => node.id == request.id).firstOrNull;
+    if (listed != null) return listed;
+    if (request.id == _fullLocationId) return null;
+    if (!_devicePlacedOn(request)) {
+      return _locationsReadAt == null ? request : null;
+    }
+    final held = _deviceRegistry.current?.location;
+    return held != null && held.id == request.id && held.protocolsAdvertised
+        ? held
+        : request;
+  }
+
+  /// Final synchronous check after reading keys, the device name and any
+  /// first-enrollment marker. No await separates it from the API call.
+  bool _allowsEnrollmentAt(
+    Location request,
+    VpnProtocol enrollmentProtocol,
+    int? operationId,
+  ) {
+    if (!_acceptConnectionOperation(operationId)) return false;
+    final latest = _currentDestination(request);
+    // OpenVPN uses a WireGuard identity to create its first logical device,
+    // even on a server that only offers OpenVPN tunnels.
+    if (latest != null &&
+        (vpnProtocol == VpnProtocol.openVpn ||
+            latest.supportedProtocols.contains(enrollmentProtocol)) &&
+        (vpnProtocol == VpnProtocol.stealth
+            ? _supportsStealth(latest)
+            : latest.supportedProtocols.contains(vpnProtocol))) {
+      return true;
+    }
+    _transitionConnection(operationId, VpnStatus.error);
+    errorMessage = latest == null
+        ? AppController._locationUnavailableMessage
+        : AppController._locationIncompatibleMessage;
+    _notify();
+    return false;
+  }
+
+  /// Stage the user's intent without showing the destination as active.
+  /// Neither the source tunnel nor a server profile has been touched yet.
+  Future<Location?> _stageLocationChange(
+    Location target,
+    int? operationId, {
+    required VpnProtocol? expected,
+  }) async {
+    final previous = _previousLocationChoice();
+    void refuse(String message) {
+      if (_acceptConnectionOperation(operationId)) {
+        _transitionConnection(
+          operationId,
+          activeProtocol == null ? VpnStatus.disconnected : VpnStatus.connected,
+        );
+        pendingTargetLocation = null;
+        locationMigrationMessage = null;
+        errorMessage = message;
+        _notify();
+      }
+    }
+
+    try {
+      final choice = await _orderedLocationChoice(target.id);
+      if (!_acceptConnectionOperation(operationId)) return null;
+      await _store.saveSelectedLocation(choice.encode());
+    } catch (_) {
+      refuse('Le serveur choisi n’a pas pu être enregistré sur cet ordinateur.');
+      return null;
+    }
+    final latest = _currentDestination(target);
+    if (_acceptConnectionOperation(operationId) &&
+        latest != null &&
+        (expected == null || _protocolForLocation(latest) == expected)) {
+      _preferences.locationChoiceSaved();
+      pendingTargetLocation = latest;
+      return latest;
+    }
+    if (previous != null && previous.id != target.id) {
+      await _safe<void>(_restorePreviousChoice(previous));
+    }
+    refuse(
+      latest == null
+          ? AppController._locationUnavailableMessage
+          : AppController._locationIncompatibleMessage,
+    );
+    return null;
+  }
+
   Future<void> _confirmPreparedLocationChange(int operationId) async {
-    final target = pendingTargetLocation;
-    if (target == null) return;
+    final request = pendingTargetLocation;
+    if (request == null) return;
+    if (_connectionChoicesPending &&
+        !await _resolveConnectionChoices(operationId)) {
+      return;
+    }
     final sourceProtocol = activeProtocol;
     if (vpnProtocol == VpnProtocol.stealth &&
         protocolPreference != VpnProtocolPreference.automatic) {
-      await _readUnknownStealthAvailability(target);
+      await _readUnknownStealthAvailability(request);
       if (!_acceptConnectionOperation(operationId)) return;
     }
-    final targetProtocol = _protocolForLocation(target);
-    if (targetProtocol == null) {
+    final target = _currentDestination(request);
+    final targetProtocol = target == null ? null : _protocolForLocation(target);
+    if (target == null || targetProtocol == null) {
       if (sourceProtocol != null) {
         _transitionConnection(operationId, VpnStatus.connected);
       } else if (!await _restoreRetainedNetworkProtection(
@@ -60,7 +198,9 @@ extension LocationMigrationFlow on AppController {
       )) {
         _transitionConnection(operationId, VpnStatus.disconnected);
       }
-      errorMessage = AppController._locationIncompatibleMessage;
+      errorMessage = target == null
+          ? AppController._locationUnavailableMessage
+          : AppController._locationIncompatibleMessage;
       pendingTargetLocation = null;
       _notify();
       return;
@@ -107,9 +247,14 @@ extension LocationMigrationFlow on AppController {
       return;
     }
 
-    // WireGuard has no asynchronous certificate migration. Stop the active
-    // tunnel, select the destination, then reuse the existing registration
-    // flow so the same logical device reconnects on the chosen node.
+    // WireGuard has no asynchronous certificate migration.
+    final previousChoice = _previousLocationChoice(fallback: previous);
+    final staged = await _stageLocationChange(
+      target,
+      operationId,
+      expected: targetProtocol,
+    );
+    if (staged == null || !_acceptConnectionOperation(operationId)) return;
     var chosen = false;
     try {
       if (sourceProtocol != null &&
@@ -117,6 +262,9 @@ extension LocationMigrationFlow on AppController {
             sourceProtocol,
             operationId: operationId,
           )) {
+        if (previousChoice != null && previousChoice.id != target.id) {
+          await _safe<void>(_restorePreviousChoice(previousChoice));
+        }
         // The state is settled; the destination is no longer pending.
         if (_acceptConnectionOperation(operationId)) {
           pendingTargetLocation = null;
@@ -124,9 +272,8 @@ extension LocationMigrationFlow on AppController {
         }
         return;
       }
-      if (!await _selectLocation(target, operationId: operationId)) {
-        throw StateError('La destination n’a pas pu être enregistrée.');
-      }
+      if (!_acceptConnectionOperation(operationId)) return;
+      _applyLocation(staged, operationId: operationId);
       chosen = true;
       pendingTargetLocation = null;
       if (!_transitionConnection(operationId, VpnStatus.preparing)) return;
@@ -411,13 +558,23 @@ extension LocationMigrationFlow on AppController {
     VpnProtocol? reconnectProtocol,
     VpnProtocol? destinationProtocol,
   }) async {
-    final target = pendingTargetLocation;
+    if (_connectionChoicesPending &&
+        !await _resolveConnectionChoices(operationId)) {
+      return;
+    }
+    final request = pendingTargetLocation;
     final sessionEpoch = _session.epoch;
+    // A replacement may start while an older marker's first GET is still
+    // pending. Its success and error paths must both lose ownership now.
+    if (!isLocationMigrationActive && _migration.awaitedTarget == null) {
+      _migration.cancelPolling();
+      _migration.resumingId = null;
+    }
     final migrationEpoch = _migration.epoch;
     final token = await _safe(_accessToken());
     final activeProfile = profile;
     final deviceId = currentDeviceId;
-    if (target == null ||
+    if (request == null ||
         token == null ||
         activeProfile == null ||
         deviceId == null ||
@@ -437,7 +594,7 @@ extension LocationMigrationFlow on AppController {
         _migration.epoch == migrationEpoch;
     if (!sameMove() || !_acceptConnectionOperation(operationId)) return;
     // Read before the tunnel stops: the lock is told from its server.
-    final releaseAmneziaWg = locationLockedByAmneziaWg(target);
+    final releaseAmneziaWg = locationLockedByAmneziaWg(request);
     final stopsTunnel = activeProtocol != null;
     _migration.resumeMarkerMissing = false;
     _migration.restoredProtocols = const {};
@@ -447,9 +604,23 @@ extension LocationMigrationFlow on AppController {
         destinationProtocol ??
         reconnectProtocol ??
         (connectWhenReady ? VpnProtocol.openVpn : null);
-    final previousChoice = selectedLocation?.id;
+    final previousChoice = _previousLocationChoice();
     var requested = false;
     var failed = false;
+    final target = selectedLocation?.id != request.id ||
+            stopsTunnel ||
+            _migration.savedChoice?.readingDeviceId != null
+        ? await _stageLocationChange(
+            request,
+            operationId,
+            expected: destinationProtocol,
+          )
+        : request;
+    if (target == null ||
+        !sameMove() ||
+        !_acceptConnectionOperation(operationId)) {
+      return;
+    }
     // Whatever becomes of this command, the next connection asks for the
     // server the device may already be on, never for the way back.
     void keepRequestedLocation() {
@@ -491,14 +662,30 @@ extension LocationMigrationFlow on AppController {
         throw StateError('Le profil AmneziaWG n’a pas pu être rendu.');
       }
       if (!sameMove() || !_acceptConnectionOperation(operationId)) return;
-      _deviceRegistry.invalidateSnapshots();
-      if (previousChoice != target.id) {
-        // Durable before the request leaves: its answer can be lost, or the
-        // application closed before it, and the server moves the device all
-        // the same.
-        await _safe<void>(_store.saveSelectedLocation(target.id));
-        if (!sameMove() || !_acceptConnectionOperation(operationId)) return;
+      final latest = _currentDestination(target);
+      if (destinationProtocol != null &&
+          (latest == null ||
+              !latest.supportedProtocols.contains(destinationProtocol))) {
+        locationMigrationError = latest == null
+            ? AppController._locationUnavailableMessage
+            : AppController._locationIncompatibleMessage;
+        pendingTargetLocation = null;
+        locationMigrationMessage = null;
+        if (stopsTunnel &&
+            reconnectProtocol != null &&
+            operationId != null &&
+            _serviceFailedLocationChange(operationId)) {
+          await _returnFromFailedLocationChange(
+            target,
+            previous: _currentStealthLocation,
+            forcedProtocol: reconnectProtocol,
+            operationId: operationId,
+          );
+        }
+        _notify();
+        return;
       }
+      _deviceRegistry.invalidateSnapshots();
       requested = true;
       final migration = await _requestDeviceMove(
         () => _api.startLocationMigration(
@@ -551,11 +738,11 @@ extension LocationMigrationFlow on AppController {
       if (requested && sameMove()) {
         if (_mayHaveStartedLocationMigration(error)) {
           keepRequestedLocation();
-        } else if (previousChoice != null && previousChoice != target.id) {
-          await _safe<void>(_store.saveSelectedLocation(previousChoice));
+        } else if (previousChoice != null && previousChoice.id != target.id) {
+          await _safe<void>(_restorePreviousChoice(previousChoice));
         }
       }
-      if (!_acceptConnectionOperation(operationId)) return;
+      if (!sameMove() || !_acceptConnectionOperation(operationId)) return;
       await _handleLocationMigrationError(error);
       if (error.errorCode == 'location_migration_pending' &&
           wantedProtocol != null &&
@@ -583,6 +770,15 @@ extension LocationMigrationFlow on AppController {
       locationMigrationError = 'Le changement de serveur n’a pas pu être démarré. Réessayez plus tard.';
       locationMigrationMessage = null;
       _notify();
+    } finally {
+      // No server move was requested. In particular a refused suspension
+      // must not change the stored destination for the next launch.
+      if (!requested &&
+          sameMove() &&
+          previousChoice != null &&
+          previousChoice.id != target.id) {
+        await _safe<void>(_restorePreviousChoice(previousChoice));
+      }
     }
     final continues = isLocationMigrationActive;
     if (!continues &&
@@ -693,24 +889,91 @@ extension LocationMigrationFlow on AppController {
     return await _wireGuardBackend() == protocol;
   }
 
-  Future<void> _resumeStoredLocationMigration({int? operationId}) async {
+  Future<void> _resumeStoredLocationMigration({
+    int? operationId,
+    bool reloadChoiceIfPresent = false,
+  }) async {
+    if (_migration.waitingForServer) return;
+    if (isLocationMigrationActive) {
+      // The finalizer of a ready poll joins the active command, so the
+      // command itself must never wait for that poll.
+      if (_connectionCommand == null) await _pollLocationMigration();
+      return;
+    }
+    if (operationId == null && _connectionCommand != null) {
+      // Do not read the previous marker during another command's POST.
+      // A replacement invalidates pending reads and writes its own marker.
+      if (!_migration.hasScheduledPoll) _scheduleLocationMigrationPoll(2);
+      return;
+    }
     final epoch = _migration.epoch;
     final sessionEpoch = _session.epoch;
     final activeProfile = profile;
-    final token = await _safe(_accessToken());
-    final marker = await _safe(_store.locationMigration());
+    _migration.markerReads++;
+    final String? token;
+    final StoredLocationMigration? pendingMarker;
+    try {
+      token = await _safe<String?>(_accessToken());
+      pendingMarker = await _safe<StoredLocationMigration?>(
+        _store.locationMigration(),
+      );
+    } finally {
+      _migration.markerReads--;
+    }
+    final marker = pendingMarker;
+    if (epoch != _migration.epoch || isLocationMigrationActive) return;
     _migration.storedUnread = false;
     if (activeProfile == null ||
         marker == null ||
         !_isCurrentSession(sessionEpoch, activeProfile.userId) ||
-        epoch != _migration.epoch ||
         marker.userId != activeProfile.userId ||
         marker.deviceId != currentDeviceId) {
       return;
     }
+    _migration.resumingId = marker.migrationId;
+    if (reloadChoiceIfPresent && _migration.savedChoice == null) {
+      _migration.reloadChoice = true;
+    }
+    bool sameMarker() =>
+        _isCurrentSession(sessionEpoch, activeProfile.userId) &&
+        epoch == _migration.epoch &&
+        currentDeviceId == marker.deviceId &&
+        _migration.resumingId == marker.migrationId &&
+        !isLocationMigrationActive;
     // Starts the clock of the fast polling window before any reschedule,
     // so that a lasting failure slows down instead of polling every 5 s.
     _migration.pollingStartedAt ??= _now();
+    if (_migration.waitingForChoice) {
+      // Resolve an ordinary saved destination too: the GET can fail, and
+      // Connect must not fall back to the first public server meanwhile.
+      // Only a choice ordered after this marker overrides a ready migration.
+      await _readLaunchLocation(stillCurrent: sameMarker);
+      if (!sameMarker()) return;
+      if (_migration.waitingForChoice) {
+        _scheduleLocationMigrationPoll(2);
+        return;
+      }
+    }
+    _migration.reloadChoice = false;
+    final saved = _migration.savedChoice;
+    if (saved != null &&
+        (saved.afterMigration == marker.migrationId ||
+            saved.readingDeviceId == marker.deviceId)) {
+      _migration.chosenLocationId ??= saved.id;
+      // The first preference read can fail at launch. A provisional
+      // catalogue selection then predates this recovered, durable choice.
+      if (_migration.chosenLocationId == saved.id &&
+          (selectedLocation?.id ?? _unavailableLocationId) != saved.id) {
+        final chosen = locations.where((node) => node.id == saved.id).firstOrNull;
+        if (chosen == null) {
+          _markUnavailableLocation(saved.id);
+          if (saved.refused) _fullLocationId = saved.id;
+          _restoreStealthSelection();
+        } else {
+          _applyLocation(chosen, operationId: operationId);
+        }
+      }
+    }
     if (token == null) {
       // The marker says a migration may be running: an unreadable session
       // postpones following it, never abandons it.
@@ -733,10 +996,7 @@ extension LocationMigrationFlow on AppController {
         deviceId: marker.deviceId,
         migrationId: marker.migrationId,
       );
-      if (!_isCurrentSession(sessionEpoch, activeProfile.userId) ||
-          epoch != _migration.epoch) {
-        return;
-      }
+      if (!sameMarker()) return;
       if (migration.migrationId != marker.migrationId ||
           migration.targetLocationId != marker.targetLocationId ||
           migration.deviceId != marker.deviceId) {
@@ -744,16 +1004,10 @@ extension LocationMigrationFlow on AppController {
       }
       await _acceptLocationMigration(migration, operationId: operationId);
     } on ApiException catch (error) {
-      if (!_isCurrentSession(sessionEpoch, activeProfile.userId) ||
-          epoch != _migration.epoch) {
-        return;
-      }
+      if (!sameMarker()) return;
       await _handleLocationMigrationError(error, keepResumeMarker: true);
     } catch (_) {
-      if (!_isCurrentSession(sessionEpoch, activeProfile.userId) ||
-          epoch != _migration.epoch) {
-        return;
-      }
+      if (!sameMarker()) return;
       locationMigrationError = 'Le changement de serveur sera repris lorsque la connexion sera disponible.';
       _scheduleLocationMigrationPoll(2);
       _notify();
@@ -794,14 +1048,20 @@ extension LocationMigrationFlow on AppController {
         locationMigrationMessage = source.isEmpty
             ? 'Retrait de l’accès au serveur VPN…'
             : 'Retrait de l’accès à $source…';
-        _scheduleLocationMigrationPoll(migration.retryAfterSeconds);
+        _scheduleLocationMigrationPoll(
+          migration.retryAfterSeconds,
+          serverWait: migration.hasRetryAfterHeader,
+        );
         break;
       case LocationMigrationStatus.activating:
         final destination = _locationName(migration.targetLocationId);
         locationMigrationMessage = destination.isEmpty
             ? 'Activation sur le serveur VPN…'
             : 'Activation sur $destination…';
-        _scheduleLocationMigrationPoll(migration.retryAfterSeconds);
+        _scheduleLocationMigrationPoll(
+          migration.retryAfterSeconds,
+          serverWait: migration.hasRetryAfterHeader,
+        );
         break;
       case LocationMigrationStatus.ready:
         if (cancelled) {
@@ -830,7 +1090,10 @@ extension LocationMigrationFlow on AppController {
 
   /// Polls the server's migration until it ends (see
   /// [LocationMigrationTracker.schedulePoll]).
-  void _scheduleLocationMigrationPoll(int seconds) => _migration.schedulePoll(
+  void _scheduleLocationMigrationPoll(
+    int seconds, {
+    bool serverWait = false,
+  }) => _migration.schedulePoll(
     seconds,
     () => unawaited(
       _connectAfterLocationMigration(
@@ -839,6 +1102,7 @@ extension LocationMigrationFlow on AppController {
             : _pollLocationMigration(),
       ),
     ),
+    serverWait: serverWait,
   );
 
   /// A launch connection waits for the server change that an earlier run left
@@ -849,20 +1113,22 @@ extension LocationMigrationFlow on AppController {
   }
 
   Future<void> _pollLocationMigration() async {
-    if (isPollingLocationMigration || locationMigration == null) return;
+    if (!canPollLocationMigration) return;
+    final migration = locationMigration;
+    if (migration == null) return;
     final epoch = _migration.epoch;
     final sessionEpoch = _session.epoch;
     final userId = profile?.userId;
+    bool sameMigration() =>
+        epoch == _migration.epoch &&
+        _isCurrentSession(sessionEpoch, userId) &&
+        locationMigration?.migrationId == migration.migrationId &&
+        locationMigration?.deviceId == migration.deviceId;
     isPollingLocationMigration = true;
     _notify();
     try {
       final token = await _safe(_accessToken());
-      final migration = locationMigration;
-      if (migration == null ||
-          epoch != _migration.epoch ||
-          !_isCurrentSession(sessionEpoch, userId)) {
-        return;
-      }
+      if (!sameMigration()) return;
       if (token == null) {
         // An unreadable session is not the end of the migration: it still
         // refuses connections, so it is followed again shortly.
@@ -880,10 +1146,7 @@ extension LocationMigrationFlow on AppController {
         deviceId: migration.deviceId,
         migrationId: migration.migrationId,
       );
-      if (epoch != _migration.epoch ||
-          !_isCurrentSession(sessionEpoch, userId)) {
-        return;
-      }
+      if (!sameMigration()) return;
       if (update.migrationId != migration.migrationId ||
           update.targetLocationId != migration.targetLocationId ||
           update.deviceId != migration.deviceId) {
@@ -891,21 +1154,14 @@ extension LocationMigrationFlow on AppController {
       }
       await _acceptLocationMigration(update);
     } on ApiException catch (error) {
-      if (epoch != _migration.epoch ||
-          !_isCurrentSession(sessionEpoch, userId)) {
-        return;
-      }
+      if (!sameMigration()) return;
       await _handleLocationMigrationError(error, keepResumeMarker: true);
     } catch (_) {
-      if (epoch != _migration.epoch ||
-          !_isCurrentSession(sessionEpoch, userId)) {
-        return;
-      }
+      if (!sameMigration()) return;
       locationMigrationError = 'La progression du changement de serveur est momentanément indisponible.';
       _scheduleLocationMigrationPoll(2);
     } finally {
-      if (epoch == _migration.epoch &&
-          _isCurrentSession(sessionEpoch, userId)) {
+      if (sameMigration()) {
         isPollingLocationMigration = false;
         _notify();
       }
@@ -945,10 +1201,14 @@ extension LocationMigrationFlow on AppController {
 
   /// The server the user chose since the followed change was asked for, by an
   /// earlier run or an account session that ended: the device goes there next.
-  Location? get _chosenSinceLocationChange {
-    final selected = selectedLocation;
-    return selected?.id == _migration.chosenLocationId ? selected : null;
+  String? get _choiceIdSinceLocationChange {
+    final id = selectedLocation?.id ?? _unavailableLocationId;
+    return id == _migration.chosenLocationId ? id : null;
   }
+
+  Location? get _nextMigrationDestination => _choiceIdSinceLocationChange == null
+      ? pendingTargetLocation
+      : selectedLocation;
 
   Future<void> _finishLocationMigration(
     LocationMigration migration, {
@@ -977,7 +1237,7 @@ extension LocationMigrationFlow on AppController {
           _migration.reconnectProtocol != null &&
           _migration.reconnectRequestedByUser &&
           _stoppedOutsideAppOverridden;
-      final target = _chosenSinceLocationChange ?? pendingTargetLocation;
+      final target = _nextMigrationDestination;
       final protocol = _migration.reconnectProtocol;
       final restoration = _migration.restoration;
       await _runConnectionCommand(
@@ -1029,10 +1289,7 @@ extension LocationMigrationFlow on AppController {
     try {
       await refreshDevices();
       if (!stillCurrent()) return;
-      // A ready migration belongs to this device even if its destination has
-      // since filled up and disappeared from the public discovery catalogue.
-      final target = _readyLocation(migration.targetLocationId);
-      if (!devicesReachable || target == null) {
+      if (!devicesReachable) {
         throw StateError('La destination ne peut pas être confirmée.');
       }
       final listed = _deviceRegistry.current?.location;
@@ -1040,8 +1297,25 @@ extension LocationMigrationFlow on AppController {
         if (!_migration.observed) {
           // Another connection has moved the device since this change was
           // stored: the listed server is the one its traffic leaves from.
+          final restoreListed =
+              _migration.reconnectProtocol == null &&
+              _choiceIdSinceLocationChange == null &&
+              (selectedLocation?.id ?? _unavailableLocationId) ==
+                  migration.targetLocationId;
+          if (restoreListed) {
+            await _store.saveSelectedLocation(listed.id);
+            if (!stillCurrent()) return;
+          }
           await _store.clearLocationMigration();
-          if (stillCurrent()) _migration.clear();
+          if (!stillCurrent()) return;
+          if (restoreListed) {
+            _applyLocation(
+              locations.where((node) => node.id == listed.id).firstOrNull ??
+                  listed,
+              operationId: operationId,
+            );
+          }
+          _migration.clear();
           return;
         }
         // The list may be a little late on a change that has just ended,
@@ -1054,16 +1328,44 @@ extension LocationMigrationFlow on AppController {
         }
         throw StateError('L’appareil n’est pas sur la destination.');
       }
-      final chosen = _chosenSinceLocationChange;
-      final wanted = chosen == null || chosen.id == target.id ? target : chosen;
-      // Commit durable state before clearing the visible pending migration.
-      await _store.saveSelectedLocation(wanted.id);
-      if (!stillCurrent()) return;
+      // Only after ruling out an overtaken move do we need its destination.
+      // A full node may be absent from discovery and available on the device.
+      final target = _readyLocation(migration.targetLocationId);
+      if (target == null) {
+        if (++_migration.unconfirmedArrivals > 3) {
+          await _reconcileMigrationDevice(
+            'Le changement de serveur ne peut pas être poursuivi. Actualisez les emplacements puis réessayez.',
+          );
+          return;
+        }
+        throw StateError('La destination ne peut pas être confirmée.');
+      }
+      final choiceId = _choiceIdSinceLocationChange;
+      final wanted = choiceId == null || choiceId == target.id
+          ? target
+          : selectedLocation;
+      // A newer choice is already durable. Keep its ordering information
+      // until the older marker is gone, including if this process exits.
+      if (choiceId == null) {
+        await _store.saveSelectedLocation(target.id);
+        if (!stillCurrent()) return;
+      }
       await _store.clearLocationMigration();
       if (!stillCurrent()) return;
+      if (choiceId != null) {
+        await _safe<void>(_store.saveSelectedLocation(choiceId));
+        if (!stillCurrent()) return;
+      }
       _deviceRegistry.invalidateSnapshots();
       _confirmDeviceServer(target);
-      selectedLocation = wanted;
+      if (wanted == null) {
+        _markUnavailableLocation(choiceId!);
+        _migration.reconnectProtocol = null;
+      } else {
+        selectedLocation = wanted;
+        _locationSelectionUnavailable = false;
+        _unavailableLocationId = null;
+      }
       _connectionTargetLocation = wanted;
     } catch (_) {
       if (!stillCurrent()) return;
@@ -1118,7 +1420,11 @@ extension LocationMigrationFlow on AppController {
             error.statusCode == 429 ||
             error.statusCode >= 500)) {
       locationMigrationError = localMessage ?? 'La progression du changement de serveur est momentanément indisponible.';
-      _scheduleLocationMigrationPoll(error.retryAfterSeconds ?? 2);
+      _scheduleLocationMigrationPoll(
+        error.retryAfterSeconds ?? 2,
+        serverWait: error.hasRetryAfterHeader ||
+            (error.statusCode == 429 && error.retryAfterSeconds != null),
+      );
       _notify();
       return;
     }
@@ -1159,7 +1465,7 @@ extension LocationMigrationFlow on AppController {
     final capacityIssue = _locationCapacityIssue(error);
     if (capacityIssue != null) {
       locationMigrationError = capacityIssue.message;
-      _refreshAfterCapacityRejection(capacityIssue, pendingTargetLocation);
+      await _refreshAfterCapacityRejection(capacityIssue, pendingTargetLocation);
     } else if (error.isUnauthorized) {
       await _expireLocalSession();
       // The change ended with its session. A sign-in completed meanwhile
@@ -1320,31 +1626,42 @@ extension LocationMigrationFlow on AppController {
       return;
     }
     final confirmedLocation = _deviceRegistry.current?.location;
-    final chosen = _chosenSinceLocationChange;
-    try {
-      if (confirmedLocation != null && chosen == null) {
-        await _store.saveSelectedLocation(confirmedLocation.id);
-        if (!stillCurrent()) return;
-      }
-      // A device the server lists without any location has no migration to
-      // resume either: keeping the marker would refuse every connection.
-      await _store.clearLocationMigration();
+    // A terminal GET can arrive while a choice is still being written.
+    // Serialize the entire decision with the preference write, including
+    // deciding whether its write actually succeeded.
+    var committed = false;
+    final arrival = _preferences.experienceWriteQueue.then((_) async {
       if (!stillCurrent()) return;
-    } catch (_) {
-      // Keep the resume state until the durable cleanup is confirmed.
-      retryLater();
-      return;
-    }
-    final target = chosen ?? pendingTargetLocation;
+      try {
+        if (confirmedLocation != null && _choiceIdSinceLocationChange == null) {
+          await _store.saveSelectedLocation(confirmedLocation.id);
+          if (!stillCurrent()) return;
+        }
+        // A device listed without a location has no migration to resume.
+        await _store.clearLocationMigration();
+        if (!stillCurrent()) return;
+        committed = true;
+      } catch (_) {
+        // Keep the resume state until the durable cleanup is confirmed.
+        retryLater();
+      }
+    });
+    _preferences.experienceWriteQueue = arrival;
+    await arrival;
+    if (!committed || !stillCurrent()) return;
+    final choiceId = _choiceIdSinceLocationChange;
+    final target = _nextMigrationDestination;
     final protocol = _migration.reconnectProtocol;
     final restoration = _migration.restoration;
     _migration.clear();
     locationMigrationError = message;
     if (confirmedLocation != null) {
-      selectedLocation = chosen ?? confirmedLocation;
       _confirmDeviceServer(confirmedLocation);
-      _locationSelectionUnavailable = false;
-      _unavailableLocationId = null;
+      if (choiceId == null) {
+        selectedLocation = confirmedLocation;
+        _locationSelectionUnavailable = false;
+        _unavailableLocationId = null;
+      }
       _prepareProfilesAfterMigration();
     }
     _noteLocationMigrationEndedWithoutReconnect();

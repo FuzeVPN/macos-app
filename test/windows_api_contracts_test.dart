@@ -171,6 +171,27 @@ void main() {
     });
   }
 
+  const openVpnSource = Location(
+    id: 'source',
+    city: 'Source',
+    countryCode: 'DE',
+    displayName: 'Source',
+    supportedProtocols: {VpnProtocol.wireGuard, VpnProtocol.openVpn},
+  );
+
+  test('a stale OpenVPN selection cannot overrule the live catalogue', () async {
+    final api = _ContractApi();
+    final controller = _signedInController(api: api)
+      ..protocolPreference = VpnProtocolPreference.openVpn
+      ..vpnProtocol = VpnProtocol.openVpn
+      ..selectedLocation = openVpnSource
+      ..openVpnRuntimeAvailable = true;
+    addTearDown(controller.dispose);
+    await controller.toggleConnection();
+    expect(api.openVpnCalls, 0);
+    expect(controller.profile, audit.account);
+  });
+
   test(
     '500/openvpn_operation_pending cannot replay profile creation',
     () async {
@@ -183,13 +204,9 @@ void main() {
       final controller = _signedInController(api: api)
         ..protocolPreference = VpnProtocolPreference.openVpn
         ..vpnProtocol = VpnProtocol.openVpn
-        ..selectedLocation = const Location(
-          id: 'source',
-          city: 'Source',
-          countryCode: 'DE',
-          displayName: 'Source',
-          supportedProtocols: {VpnProtocol.wireGuard, VpnProtocol.openVpn},
-        )
+        ..locations = [openVpnSource, audit.target]
+        ..selectedLocation = openVpnSource
+        ..realDeviceLocation = openVpnSource
         ..openVpnRuntimeAvailable = true;
       addTearDown(controller.dispose);
       await controller.toggleConnection();

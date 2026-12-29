@@ -9,6 +9,9 @@ class DevicesPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final signedIn = controller.profile != null;
+    final disconnectFirst =
+        !controller.savedSessionVerificationPending &&
+        controller.signInRequiresDisconnect;
     return _PageLayout(
       title: 'Appareils',
       subtitle: 'Gérez les appareils associés à votre compte.',
@@ -27,10 +30,15 @@ class DevicesPage extends StatelessWidget {
               icon: Icons.lock_outline,
               title: 'Connectez-vous pour gérer vos appareils',
               message: 'Vous pourrez voir les appareils associés à votre compte et retirer un accès perdu.',
-              actionLabel: 'Se connecter',
-              onAction: () {
-                unawaited(_showSignInDialog(context, controller));
-              },
+              detail: disconnectFirst
+                  ? context.tr(
+                      'Déconnectez le VPN avant de vous connecter à votre compte.',
+                    )
+                  : null,
+              actionLabel: disconnectFirst ? null : 'Se connecter',
+              onAction: disconnectFirst
+                  ? null
+                  : () => unawaited(_showSignInDialog(context, controller)),
             )
           : controller.isLoadingDevices
           ? const Center(
@@ -211,6 +219,11 @@ class _DeviceRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final isCurrentDevice = controller.isCurrentDevice(device);
     final isRevoking = controller.revokingDeviceId == device.deviceId;
+    final name = _localizedDeviceName(context, device);
+    final detail = _deviceRegistration(context, device);
+    final removalLabel = context.tr(
+      isRevoking ? 'Retrait…' : 'Retirer l’appareil',
+    );
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final identity = Row(
@@ -236,28 +249,18 @@ class _DeviceRow extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                _localizedDeviceName(context, device),
+                name,
                 style: theme.textTheme.bodyMedium?.copyWith(
                   fontWeight: FontWeight.w700,
                 ),
               ),
-              if (device.createdAt != null) ...[
-                const SizedBox(height: 3),
-                Text(
-                  context
-                      .tr('Ajouté le {date}')
-                      .replaceAll(
-                        '{date}',
-                        formatAppDate(
-                          device.createdAt!,
-                          Localizations.localeOf(context),
-                        ),
-                      ),
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                  ),
+              const SizedBox(height: 3),
+              Text(
+                detail,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
                 ),
-              ],
+              ),
             ],
           ),
         ),
@@ -285,12 +288,16 @@ class _DeviceRow extends StatelessWidget {
       minimumSize: const Size(44, 44),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
     );
-    final canRemove = controller.revokingDeviceId == null;
+    final userId = controller.profile?.userId;
+    final canRemove =
+        userId != null &&
+        !controller.isRemovingDevice &&
+        !controller.isSigningOut;
     final action = TextButton.icon(
       key: ValueKey('device-remove-${device.deviceId}'),
       style: removalStyle,
       onPressed: canRemove
-          ? () => _confirmRevocation(context, controller, device)
+          ? () => _confirmRevocation(context, controller, userId, device)
           : null,
       icon: isRevoking
           ? const SizedBox(
@@ -299,7 +306,7 @@ class _DeviceRow extends StatelessWidget {
               child: CircularProgressIndicator(strokeWidth: 2),
             )
           : const Icon(Icons.delete_outline, size: 18),
-      label: Text(context.tr(isRevoking ? 'Retrait…' : 'Retirer l’appareil')),
+      label: Text(removalLabel, semanticsLabel: '$removalLabel, $name, $detail'),
     );
     return Container(
       key: ValueKey('device-row-${device.deviceId}'),
@@ -368,51 +375,95 @@ String _localizedDeviceName(BuildContext context, VpnDevice device) =>
     ? context.tr('Appareil sans nom')
     : device.name;
 
+/// Two installations can share a name and a registration time. Show a short
+/// reference derived from the binding, never the API identifier itself.
+String _deviceRegistration(BuildContext context, VpnDevice device) {
+  final digest = sha256.convert(utf8.encode(device.deviceId)).toString();
+  final reference = '#${digest.substring(0, 8).toUpperCase()}';
+  final created = device.createdAt;
+  if (created == null) return reference;
+  final date = formatAppDateTime(created, Localizations.localeOf(context));
+  return '${context.tr('Ajouté le {date}').replaceAll('{date}', date)} · $reference';
+}
+
 Future<void> _confirmRevocation(
   BuildContext pageContext,
   AppController controller,
+  String userId,
   VpnDevice device,
 ) async {
   final context = _lastingContext(pageContext);
-  final userId = controller.profile?.userId;
   final isCurrentDevice = controller.isCurrentDevice(device);
+  final warning = isCurrentDevice
+      ? context.tr(
+          'Cet appareil est utilisé ici. FuzeVPN va se déconnecter et supprimer son identité VPN locale. Vous devrez le reconnecter pour l’ajouter de nouveau.',
+        )
+      : context
+            .tr(
+              'L’accès VPN de « {device} » sera retiré. La révocation peut prendre quelques instants à être appliquée par le serveur VPN.',
+            )
+            .replaceAll('{device}', _localizedDeviceName(context, device));
   final confirmed = await _confirmVpnRemoval(
     context,
+    controller: controller,
+    userId: userId,
     title: context.tr('Retirer cet appareil ?'),
-    message: isCurrentDevice
-        ? context.tr(
-            'Cet appareil est utilisé ici. FuzeVPN va se déconnecter et supprimer son identité VPN locale. Vous devrez le reconnecter pour l’ajouter de nouveau.',
-          )
-        : context
-              .tr(
-                'L’accès VPN de « {device} » sera retiré. La révocation peut prendre quelques instants à être appliquée par le serveur VPN.',
-              )
-              .replaceAll('{device}', _localizedDeviceName(context, device)),
+    message: '$warning\n\n${_deviceRegistration(context, device)}',
   );
-  if (confirmed != true || controller.profile?.userId != userId) return;
+  if (confirmed != true ||
+      controller.profile?.userId != userId ||
+      controller.isRemovingDevice ||
+      controller.isSigningOut) {
+    return;
+  }
+  if (controller.isCurrentDevice(device) != isCurrentDevice) {
+    // The device was enrolled (or detached) while the dialog was open.
+    // Its consequences changed. Ask again with the current role.
+    final updated = controller.devices
+        .where((item) => item.deviceId == device.deviceId)
+        .firstOrNull;
+    if (context.mounted && updated != null) {
+      await _confirmRevocation(context, controller, userId, updated);
+    }
+    return;
+  }
 
   final result = await controller.revokeDevice(device);
   if (!context.mounted) return;
+  final remaining = controller.profile?.userId;
+  if (remaining != null && remaining != userId) return;
+  if (result == DeviceRevocationResult.failed && remaining == null) {
+    await _showDeviceRemovalNotice(context, controller, signInRequired: true);
+    return;
+  }
   final message = switch (result) {
     DeviceRevocationResult.revoked when isCurrentDevice =>
       'Appareil retiré et identité VPN locale supprimée.',
     DeviceRevocationResult.revoked =>
       'Appareil retiré. La révocation est en cours de propagation.',
     DeviceRevocationResult.revokedWithLocalCleanupWarning =>
-      controller.deviceErrorMessage ?? 'Appareil retiré.',
+      controller.deviceErrorMessage ?? 'L’accès VPN a été retiré, mais le nettoyage local n’a pas pu être terminé.',
     DeviceRevocationResult.failed =>
       controller.deviceErrorMessage ?? 'Cet appareil n’a pas pu être retiré.',
   };
+  if (result != DeviceRevocationResult.revoked) {
+    await _showDeviceRemovalNotice(context, controller, message: message);
+    return;
+  }
   ScaffoldMessenger.of(context)
       .showSnackBar(SnackBar(content: Text(context.tr(message))));
 }
 
 Future<bool?> _confirmVpnRemoval(
   BuildContext context, {
+  required AppController controller,
+  required String userId,
   required String title,
   required String message,
-}) => showDialog<bool>(
+}) => _showProfileDialog<bool>(
   context: context,
+  controller: controller,
+  userId: userId,
   builder: (dialogContext) => AlertDialog(
     scrollable: true,
     title: Text(title),

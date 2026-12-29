@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"net/netip"
 	"os"
@@ -179,6 +180,252 @@ func TestSplitHoldFollowsAliasesForward(t *testing.T) {
 	})
 }
 
+func splitAliasRecord(kind uint16, owner, target string, ttl uint32) dnsmessage.Resource {
+	record := recordCNAME(owner, target)
+	service := dnsmessage.SVCBResource{Priority: 1, Target: name(target)}
+	switch kind {
+	case dnsTypeHTTPS:
+		record = resource(owner, &dnsmessage.HTTPSResource{SVCBResource: service})
+	case dnsTypeSVCB:
+		record = resource(owner, &service)
+	}
+	record.Header.TTL = ttl
+	return record
+}
+
+func TestSplitHoldAliasSleepAndClockCorrection(t *testing.T) {
+	const owner, target, ip = "www.example.com", "old.net", "203.0.113.31"
+	const ttl = 30 * time.Second
+	for _, kind := range []uint16{dnsTypeCNAME, dnsTypeSVCB, dnsTypeHTTPS} {
+		for _, tc := range []struct {
+			name        string
+			awake, wall time.Duration
+			valid       bool
+		}{
+			{"short sleep", 0, ttl - time.Nanosecond, true},
+			{"sleep at TTL", 0, ttl, false},
+			{"long sleep", 0, time.Hour, false},
+			{"correction before TTL", ttl - time.Nanosecond, -time.Hour, true},
+			{"correction at TTL", ttl, -time.Hour, false},
+		} {
+			for _, transport := range []string{"UDP", "TCP"} {
+				t.Run(fmt.Sprintf("%d/%s/%s", kind, tc.name, transport), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						rig := openHold(t)
+						now := splitAliasNow()
+						rig.aliasNow = func() splitAliasTime { return now }
+						rig.offer(owner, splitAliasRecord(kind, owner, target, 30))
+						if !rig.names.covers(target) {
+							t.Fatal("alias was not learned")
+						}
+						now.awake = now.awake.Add(tc.awake)
+						now.wall = now.wall.Add(tc.wall)
+						answer := recordA(target, ip)
+						var held bool
+						if transport == "UDP" {
+							rig.ask(typeA, target)
+							if (len(rig.asked) != 0) != tc.valid {
+								t.Fatal("lookup paired with the wrong alias state")
+							}
+							held = rig.offer(target, answer)
+						} else {
+							// Expiry must also work without observing the question.
+							rig.pass(tcpPacket(splitResolver, splitClient, 0, tcpSYN, nil))
+							wire := framed(pack(t, reply(typeA, target, answer)))
+							held = rig.pass(tcpPacket(splitResolver, splitClient, 1, 0x18, wire))
+						}
+						if held != tc.valid || rig.names.covers(target) != tc.valid {
+							t.Fatalf("new address held=%t, want %t", held, tc.valid)
+						}
+						if tc.valid {
+							rig.batch(ip)
+							rig.done(splitRouted)
+						} else {
+							rig.batch()
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestSplitHoldAliasClocksCanExpireDifferentLinksFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, sleep := range []bool{false, true} {
+			rig := openHold(t)
+			now := splitAliasNow()
+			rig.aliasNow = func() splitAliasTime { return now }
+			rig.offer("a.example.com", splitAliasRecord(dnsTypeCNAME, "a.example.com", "a.net", 30))
+			now.wall = now.wall.Add(-time.Hour)
+			rig.offer("b.example.com", splitAliasRecord(dnsTypeCNAME, "b.example.com", "b.net", 60))
+			if sleep {
+				now.wall = now.wall.Add(time.Minute)
+			} else {
+				now.awake = now.awake.Add(30 * time.Second)
+				now.wall = now.wall.Add(30 * time.Second)
+			}
+			rig.ask(typeA, "a.net")
+			if rig.names.covers("a.net") != sleep || rig.names.covers("b.net") == sleep || rig.names.count != 1 {
+				t.Fatalf("wrong first expiry after sleep=%t", sleep)
+			}
+			now.awake = now.awake.Add(time.Minute)
+			rig.ask(typeA, "b.net")
+			if rig.names.count != 0 {
+				t.Fatal("remaining deadline was lost while pruning")
+			}
+		}
+	})
+}
+
+func TestSplitHoldAliasRotationAndExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, kind := range []uint16{dnsTypeCNAME, dnsTypeHTTPS, dnsTypeSVCB} {
+			rig := openHold(t)
+			const owner = "www.example.com"
+			link := func(target string, ttl uint32) dnsmessage.Resource {
+				return splitAliasRecord(kind, owner, target, ttl)
+			}
+			rig.offer(owner, link("old.net", 2))
+			if !rig.offer("old.net", recordA("old.net", "203.0.113.1")) {
+				t.Fatalf("kind %d: fresh alias was missed", kind)
+			}
+			rig.batch("203.0.113.1")
+			rig.done(splitRouted)
+			time.Sleep(2*time.Second - splitHoldSettle)
+			rig.ask(typeA, "old.net")
+			if len(rig.asked) != 0 || len(rig.names.links) != 0 {
+				t.Fatalf("kind %d: expired target still paired with a lookup", kind)
+			}
+			rig.offer(owner, link("new.net", 30))
+			if rig.offer("old.net", recordA("old.net", "203.0.113.2")) ||
+				!rig.offer("new.net", recordA("new.net", "203.0.113.3")) {
+				t.Fatalf("kind %d: old or new target was misclassified", kind)
+			}
+			rig.batch("203.0.113.3")
+			rig.done(splitRouted)
+			// A replacement before expiry retires the previous target too.
+			rig.offer(owner, link("latest.net", 1))
+			if rig.offer("new.net", recordA("new.net", "203.0.113.4")) {
+				t.Fatalf("kind %d: a replaced target was retained", kind)
+			}
+			time.Sleep(time.Second)
+			if rig.offer("latest.net", recordA("latest.net", "203.0.113.5")) || rig.names.count != 0 {
+				t.Fatalf("kind %d: expiry depended on seeing a query", kind)
+			}
+			// A non-cacheable relation is usable only within this answer.
+			if !rig.offer(owner, link("once.net", 0), recordA("once.net", "203.0.113.6")) ||
+				rig.offer("once.net", recordA("once.net", "203.0.113.7")) {
+				t.Fatalf("kind %d: wrong handling of TTL zero", kind)
+			}
+			rig.batch("203.0.113.6")
+			rig.done(splitRouted)
+		}
+	})
+}
+
+func TestSplitHoldAliasExpiryRespectsIndependentPaths(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rig := openHold(t)
+		alias := func(owner, target string, ttl uint32) dnsmessage.Resource {
+			record := recordCNAME(owner, target)
+			record.Header.TTL = ttl
+			return record
+		}
+		// Different parents, a chain in reverse order, and a cycle with
+		// no independent path to a listed domain.
+		rig.offer("a.example.com", alias("shared.net", "edge.net", 20),
+			alias("a.example.com", "shared.net", 1))
+		rig.offer("b.example.com", alias("b.example.com", "shared.net", 3))
+		rig.offer("c.example.com", alias("c.example.com", "x.net", 1),
+			alias("x.net", "y.net", 10), alias("y.net", "x.net", 10))
+		time.Sleep(time.Second)
+		if rig.offer("y.net", recordA("y.net", "203.0.113.1")) ||
+			!rig.offer("edge.net", recordA("edge.net", "203.0.113.2")) || rig.names.count != 2 {
+			t.Fatal("an unreachable cycle survived or a valid shared path was lost")
+		}
+		rig.batch("203.0.113.2")
+		rig.done(splitRouted)
+		rig.offer("b.example.com", alias("b.example.com", "shared.net", 4))
+		time.Sleep(2 * time.Second)
+		// Inserting an intermediate name into the remaining chain does
+		// not disconnect a still valid descendant, even in reverse order.
+		rig.offer("b.example.com", alias("via.net", "shared.net", 10),
+			alias("b.example.com", "via.net", 2))
+		if !rig.offer("edge.net", recordA("edge.net", "203.0.113.3")) {
+			t.Fatal("refreshing a parent lost the still valid child")
+		}
+		rig.batch("203.0.113.3")
+		rig.done(splitRouted)
+		time.Sleep(2 * time.Second)
+		if rig.offer("edge.net", recordA("edge.net", "203.0.113.4")) ||
+			len(rig.names.aliases) != 0 || len(rig.names.links) != 0 {
+			t.Fatal("the last parent's expiry did not release its descendants")
+		}
+	})
+}
+
+func TestSplitHoldAliasCapacityFreedAtExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rig := openHold(t)
+		// Many owners can lead to just one target. Bound the number of
+		// relationships as well as that of distinct targets.
+		for start := 0; start < splitMaxAliases; start += 128 {
+			records := make([]dnsmessage.Resource, 128)
+			for index := range records {
+				records[index] = recordCNAME(fmt.Sprintf("%d.example.com", start+index), "shared.net")
+				records[index].Header.TTL = 1
+			}
+			rig.offer("example.com", records...)
+		}
+		link := recordCNAME("extra.example.com", "extra.net")
+		rig.offer("extra.example.com", link)
+		if rig.names.count != splitMaxAliases || len(rig.names.aliases) != 1 ||
+			rig.offer("extra.net", recordA("extra.net", "203.0.113.1")) {
+			t.Fatal("the relationship table grew beyond its limit")
+		}
+		time.Sleep(time.Second)
+		rig.offer("extra.example.com", link)
+		if rig.names.count != 1 || len(rig.names.links) != 1 ||
+			!rig.offer("extra.net", recordA("extra.net", "203.0.113.2")) {
+			t.Fatal("expired links did not make room")
+		}
+		rig.batch("203.0.113.2")
+		rig.done(splitRouted)
+	})
+}
+
+func TestSplitHoldRejectsUnusableAliasRecords(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rig := openHold(t)
+		const host = "a.example.com"
+		link := recordCNAME(host, "edge.net")
+		badTTL, otherClass := link, link
+		badTTL.Header.TTL = 1 << 31
+		otherClass.Header.Class = dnsmessage.ClassCHAOS
+		rig.offer(host, badTTL)
+		rig.offer(host, otherClass)
+		badReply := reply(typeA, host, link, recordA("edge.net", "203.0.113.1"))
+		badReply.RCode = dnsmessage.RCodeServerFailure
+		if rig.pass(udpPacket(t, splitResolver, splitClient, pack(t, badReply))) {
+			t.Fatal("a resolver failure caused a route")
+		}
+		for _, record := range []dnsmessage.Resource{link, recordHTTPS(host, "edge.net")} {
+			wire := pack(t, reply(typeA, host, record))
+			message, ok := readDNSMessage(wire)
+			if !ok {
+				t.Fatal("valid record rejected")
+			}
+			start := message.records[0].start
+			clear(wire[start+8 : start+10]) // the target's bytes are outside RDATA
+			rig.pass(udpPacket(t, splitResolver, splitClient, wire))
+		}
+		if rig.names.count != 0 || rig.offer("edge.net", recordA("edge.net", "203.0.113.2")) {
+			t.Fatal("an unusable record established an alias")
+		}
+	})
+}
+
 // An answer too long for UDP comes over TCP: its last segment waits.
 func TestSplitHoldOverTCP(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -200,12 +447,13 @@ func TestSplitHoldOverTCP(t *testing.T) {
 		segment := func(from, to int, flags byte) []byte {
 			return tcpPacket(splitResolver, splitClient, start+uint32(from), flags, stream[from:to])
 		}
-		if rig.pass(tcpPacket(splitResolver, splitClient, start-1, 0x12, nil)) || rig.pass(segment(0, 1, 0x18)) ||
+		head := tcpPacket(splitResolver, splitClient, start-1, 0x12, nil)
+		if rig.pass(head) || rig.pass(segment(0, 1, 0x18)) ||
 			rig.pass(segment(1, 400, 0x18)) || rig.pass(segment(1, 400, 0x18)) {
 			t.Fatal("the start of the answer was held")
 		}
 		last := segment(400, len(stream), 0x18)
-		if !rig.pass(last) || !rig.pass(last) {
+		if !rig.pass(last) || rig.pass(head) || !rig.pass(last) {
 			t.Fatal("the end of the answer was not held")
 		}
 		if rig.pass(tcpPacket(splitResolver, splitClient, start+uint32(len(stream)), 0x11, nil)) {
@@ -216,20 +464,279 @@ func TestSplitHoldOverTCP(t *testing.T) {
 		if rig.out() != 1 || rig.pass(last) {
 			t.Fatal("the segment was not delivered once")
 		}
-		// What cannot be followed passes unread: no start, a gap, then its
-		// continuation.
+		// Without the start of the connection, a normal answer passes
+		// unread. A gap on a tracked stream must not end the tracking.
 		other := netip.MustParseAddrPort("10.66.0.2:50124")
 		answer := framed(pack(t, reply(typeA, "new.example.com", recordA("new.example.com", "203.0.113.201"))))
-		for index, sequence := range []uint32{7, 0, 2, 1} {
-			packet := tcpPacket(splitResolver, other, sequence, 0x18, answer)
-			if index == 1 {
-				packet = tcpPacket(splitResolver, other, sequence, 0x12, nil)
-			}
-			if rig.pass(packet) {
-				t.Fatalf("segment %d was held", index)
-			}
+		if rig.pass(tcpPacket(splitResolver, other, 7, 0x18, answer)) {
+			t.Fatal("an untracked answer was held")
 		}
 		rig.batch()
+		tail := tcpPacket(splitResolver, other, 2, 0x18, answer[1:])
+		if rig.pass(tcpPacket(splitResolver, other, 0, 0x12, nil)) || !rig.pass(tail) ||
+			rig.pass(tcpPacket(splitResolver, other, 1, 0x18, answer[:1])) || !rig.pass(tail) {
+			t.Fatal("the gap was passed or the retransmission missed the gate")
+		}
+		rig.batch("203.0.113.201")
+		rig.done(splitRouted)
+		if rig.out() != 1 {
+			t.Fatal("the in-order retransmission was not delivered exactly once")
+		}
+	})
+}
+
+func TestSplitHoldFiltersDiscoveryOnBothTransports(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rig := openHold(t)
+		ordinary := pack(t, reply(typeA, "other.net", recordA("other.net", "198.51.100.1")))
+		covered := pack(t, reply(typeA, "a.example.com", recordA("a.example.com", "203.0.113.1")))
+		var messages, filtered [][]byte
+		for _, answer := range []*dnsmessage.Message{
+			reply(dnsmessage.TypeSVCB, "_DNS.resolver.arpa", recordHTTPS("_dns.resolver.arpa", "edge.example.com")),
+			reply(typeA, "use-application-dns.net", recordA("a.example.com", "203.0.113.2")),
+		} {
+			wire := pack(t, answer)
+			messages = append(messages, wire)
+			udp := udpPacket(t, splitResolver, splitClient, wire)
+			udp = udp[:rig.inbound(udp, nil)]
+			checkSums(t, udp)
+			got := readAnswer(t, udp)
+			if got == nil || got.AuthenticData || len(got.Answers) != 0 || !slices.Equal(got.Questions, answer.Questions) {
+				t.Fatalf("unexpected discovery response: %v", got)
+			}
+			_, _, body, _ := parseUDPPacket(udp)
+			padded := make([]byte, len(wire))
+			copy(padded, body)
+			filtered = append(filtered, padded)
+
+			// A single frame keeps exactly the UDP reply with zero padding.
+			rig.inbound(tcpPacket(splitResolver, splitClient, 0, tcpSYN, nil), nil)
+			packet := tcpPacket(splitResolver, splitClient, 1, 0x18, framed(wire))
+			replay := bytes.Clone(packet)
+			n := rig.inbound(packet, nil)
+			if !bytes.Equal(packet[:n], tcpPacket(splitResolver, splitClient, 1, 0x18, framed(padded))) {
+				t.Fatal("TCP discovery response differs from UDP")
+			}
+			if size := rig.inbound(replay, nil); !bytes.Equal(replay[:size], packet[:n]) {
+				t.Fatal("lost discovery response was not retransmitted in its filtered form")
+			}
+			// A complete frame can arrive on a stream opened before the gate.
+			other := netip.MustParseAddrPort("10.66.0.2:50124")
+			packet = tcpPacket(splitResolver, other, 30, 0x18, framed(wire, covered))
+			n = rig.inbound(packet, rig.release)
+			if !bytes.Equal(packet[:n], tcpPacket(splitResolver, other, 30, 0x18, framed(padded, covered))) {
+				t.Fatal("untracked TCP discovery was announced or another frame was held")
+			}
+		}
+
+		// In a sequence of frames, keep other messages and hold the whole
+		// rewritten segment until the ordinary covered answer gets a route.
+		rig.pass(tcpPacket(splitResolver, splitClient, 0, tcpSYN, nil))
+		payload := framed(messages[0], ordinary, messages[1], covered)
+		mixed := tcpPacket(splitResolver, splitClient, 1, 0x18, payload)
+		if !rig.pass(mixed) || !rig.pass(mixed) {
+			t.Fatal("the covered frame or its retransmission was not held")
+		}
+		rig.batch("203.0.113.1")
+		rig.done(splitRouted)
+		want := tcpPacket(splitResolver, splitClient, 1, 0x18, framed(filtered[0], ordinary, filtered[1], covered))
+		if len(rig.delivered) != 1 || !bytes.Equal(rig.delivered[0], want) {
+			t.Fatal("wrong frames, padding or checksum in the delivered packet")
+		}
+		if size := rig.inbound(mixed, rig.release); !bytes.Equal(mixed[:size], want) {
+			t.Fatal("the route was applied but a retransmission did not recover the filtered segment")
+		}
+
+		// The two framing bytes alone leave the entire message editable.
+		// After any message bytes were delivered the stream must reset.
+		for i, message := range messages {
+			stream := framed(message)
+			for cut := 1; cut < len(stream); cut++ {
+				rig.pass(tcpPacket(splitResolver, splitClient, 0, tcpSYN, nil))
+				rig.pass(tcpPacket(splitResolver, splitClient, 1, 0x18, stream[:cut]))
+				sequence := 1 + uint32(cut)
+				for range 2 { // the reset itself can be lost
+					last := tcpPacket(splitResolver, splitClient, sequence, 0x18, stream[cut:])
+					n := rig.inbound(last, nil)
+					if cut <= 2 {
+						if !bytes.Equal(last[:n], tcpPacket(splitResolver, splitClient, sequence, 0x18, framed(filtered[i])[cut:])) {
+							t.Fatalf("length prefix split at %d prevented rewriting", cut)
+						}
+						break
+					}
+					if !bytes.Equal(last[:n], tcpPacket(splitResolver, splitClient, sequence, tcpRST, nil)) {
+						t.Fatalf("partially delivered discovery response was not reset at %d", cut)
+					}
+				}
+			}
+		}
+	})
+}
+
+// A suffix that crosses the tunnel first must never be available for the
+// system to complete the original discovery answer on receiving the prefix.
+func TestSplitHoldReorderedDiscoveryAndRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rig := openHold(t)
+		const host = "use-application-dns.net"
+		stream := framed(pack(t, reply(typeA, host, recordA(host, "203.0.113.1"))))
+		empty := reply(typeA, host)
+		empty.AuthenticData = false
+		filtered := bytes.Clone(stream)
+		clear(filtered[2:])
+		copy(filtered[2:], pack(t, empty))
+		const start = 0xfffffff0 // exercise sequence wraparound
+		var clientAck uint32
+		open := func() {
+			clientAck++
+			rig.pass(tcpWithAck(splitResolver, splitClient, start-1, clientAck, 0x12, nil))
+		}
+		send := func(from, to int) []byte {
+			packet := tcpPacket(splitResolver, splitClient, start+uint32(from), 0x18, stream[from:to])
+			return packet[:rig.inbound(packet, rig.release)]
+		}
+		for cut := 1; cut < len(stream); cut++ {
+			open()
+			if suffix := send(cut, len(stream)); len(suffix) != 0 {
+				t.Fatalf("the suffix passed before its prefix at %d", cut)
+			}
+			if prefix := send(0, cut); !bytes.Equal(prefix, tcpPacket(splitResolver, splitClient, start, 0x18, stream[:cut])) {
+				t.Fatalf("lost prefix at %d", cut)
+			}
+			sequence := start + uint32(cut)
+			want := tcpPacket(splitResolver, splitClient, sequence, tcpRST, nil)
+			if cut <= 2 {
+				want = tcpPacket(splitResolver, splitClient, sequence, 0x18, filtered[cut:])
+			}
+			if suffix := send(cut, len(stream)); !bytes.Equal(suffix, want) {
+				t.Fatalf("the in-order suffix was not handled safely at %d", cut)
+			}
+			if cut > 2 {
+				// If even the prefix was lost locally, repeating the reset
+				// at the later sequence would leave the receiver waiting.
+				if got := send(0, cut); !bytes.Equal(got, tcpPacket(splitResolver, splitClient, start, tcpRST, nil)) {
+					t.Fatalf("a lost prefix could not recover at %d", cut)
+				}
+			}
+		}
+		// After a reset, reconnect. Lose the local write and request the
+		// answer again in smaller segments. Their checksums must match too.
+		open()
+		for attempt := range 6 {
+			if got := send(0, len(stream)); !bytes.Equal(got, tcpPacket(splitResolver, splitClient, start, 0x18, filtered)) {
+				t.Fatalf("fresh connection lost the filtered response on attempt %d", attempt+1)
+			}
+		}
+		for from := 0; from < len(stream); from += 7 {
+			to := min(from+7, len(stream))
+			want := tcpPacket(splitResolver, splitClient, start+uint32(from), 0x18, filtered[from:to])
+			if got := send(from, to); !bytes.Equal(got, want) {
+				t.Fatalf("loss of a rewritten packet stalled the stream at %d", from)
+			}
+		}
+		// Subsequent lookups must still ask for a route.
+		next := start + uint32(len(stream))
+		covered := framed(pack(t, reply(typeA, "www.example.com", recordA("www.example.com", "203.0.113.8"))))
+		if !rig.pass(tcpPacket(splitResolver, splitClient, next, 0x18, covered)) {
+			t.Fatal("the following answer was not held")
+		}
+		rig.batch("203.0.113.8")
+		rig.done(splitRouted)
+		if rig.out() != 1 {
+			t.Fatal("the following answer was not delivered")
+		}
+		// Once the history rolls over, fail explicitly instead of dropping
+		// an old retransmission forever or passing its original addresses.
+		next += uint32(len(covered))
+		filler := framed(make([]byte, splitReplayBytes))
+		if rig.pass(tcpPacket(splitResolver, splitClient, next, 0x18, filler)) {
+			t.Fatal("unrelated data was held")
+		}
+		if got := send(0, len(stream)); !bytes.Equal(got, tcpPacket(splitResolver, splitClient, start, tcpRST, nil)) {
+			t.Fatal("the evicted response did not trigger a reset at the requested byte")
+		}
+	})
+}
+
+func TestSplitHoldEvictedDiscoveryMustReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rig := openHold(t)
+		const host = "use-application-dns.net"
+		stream := framed(pack(t, reply(typeA, host, recordA(host, "203.0.113.1"))))
+		const cut = 2 + dnsHeaderLength
+		open := func(client netip.AddrPort) {
+			rig.pass(tcpPacket(splitResolver, client, 0, 0x12, nil))
+		}
+		open(splitClient)
+		if rig.pass(tcpPacket(splitResolver, splitClient, 1, 0x18, stream[:cut])) {
+			t.Fatal("the prefix was held")
+		}
+		for port := range splitMaxStreams {
+			open(netip.AddrPortFrom(splitClient.Addr(), uint16(52000+port)))
+		}
+		checkReset := func() {
+			t.Helper()
+			last := tcpPacket(splitResolver, splitClient, 1+cut, 0x18, stream[cut:])
+			want := tcpPacket(splitResolver, splitClient, 1+cut, tcpRST, nil)
+			if n := rig.inbound(last, nil); !bytes.Equal(last[:n], want) {
+				t.Fatal("an evicted stream could complete the discovery response or stalled")
+			}
+		}
+		for range 4 {
+			checkReset()
+		}
+		// A connection already open when the gate started can still pass
+		// an ordinary answer, even while the stream table is full.
+		other := netip.AddrPortFrom(splitClient.Addr(), 50124)
+		ordinary := framed(pack(t, reply(typeA, "other.net", recordA("other.net", "203.0.113.2"))))
+		if rig.pass(tcpPacket(splitResolver, other, 1, 0x18, ordinary)) {
+			t.Fatal("a never-tracked stream was mistaken for an eviction")
+		}
+		for port := range splitMaxEvicted {
+			open(netip.AddrPortFrom(splitClient.Addr(), uint16(53000+port)))
+		}
+		if len(rig.streams) != splitMaxStreams || rig.evicted != nil {
+			t.Fatal("eviction tracking exceeded its limit")
+		}
+		checkReset()
+		open(splitClient)
+		fresh := tcpPacket(splitResolver, splitClient, 1, 0x18, stream)
+		if n := rig.inbound(fresh, nil); n != len(fresh) || bytes.HasSuffix(fresh, stream) {
+			t.Fatal("a new SYN did not restore discovery filtering")
+		}
+		checkSums(t, fresh)
+	})
+}
+
+// A receiver expecting byte 52 can ignore a reset at 47.
+// The retransmission beginning at 52 must get a reset at its own sequence.
+func TestSplitHoldOverlapResetTracksRequestedSequence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rig := openHold(t)
+		const host = "use-application-dns.net"
+		discovery := framed(pack(t, reply(typeA, host, recordA(host, "203.0.113.1"))))
+		const next uint32 = 52
+		start := next - uint32(len(discovery))
+		rig.pass(tcpPacket(splitResolver, splitClient, start-1, 0x12, nil))
+		first := tcpPacket(splitResolver, splitClient, start, 0x18, discovery)
+		if n := rig.inbound(first, rig.release); n != len(first) || bytes.HasSuffix(first, discovery) {
+			t.Fatal("the first response was not filtered")
+		}
+		ack := tcpPacket(splitClient, splitResolver, 5, 0x10, nil)
+		binary.BigEndian.PutUint32(ack[ipv4HeaderLength+8:], next)
+		sealIPv4(ack)
+		if rig.outbound(ack) != len(ack) {
+			t.Fatal("the acknowledgment was dropped")
+		}
+		other := framed(pack(t, reply(typeA, "other.net", recordA("other.net", "203.0.113.2"))))
+		for _, offset := range []uint32{5, 0} {
+			sequence := next - offset
+			payload := slices.Concat(discovery[len(discovery)-int(offset):], other)
+			packet := tcpPacket(splitResolver, splitClient, sequence, 0x18, payload)
+			if n := rig.inbound(packet, rig.release); !bytes.Equal(packet[:n], tcpPacket(splitResolver, splitClient, sequence, tcpRST, nil)) {
+				t.Fatalf("the reset did not follow the requested byte %d", sequence)
+			}
+		}
 	})
 }
 
@@ -451,6 +958,55 @@ func TestSplitHoldReplacesTheOldestRoutes(t *testing.T) {
 			t.Fatal("an address that lost its route is not asked for again")
 		}
 		rig.batch(address(1), "-"+address(3))
+	})
+}
+
+// The provider filters a mixed batch: only its one new host route might
+// take the place of an existing one. Both tables must agree after done.
+func TestSplitHoldReplacesOnlyRoutesNeededForAMixedBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, spare := range []int{0, 1} {
+			rig := openHold(t)
+			original := make([]netip.Addr, splitMaxRouted-spare)
+			for index := range original {
+				original[index] = netip.MustParseAddr(fmt.Sprintf("203.0.%d.%d", index/256, index%256))
+				rig.route(original[index])
+			}
+			const host = "www.example.com"
+			var records []dnsmessage.Resource
+			for index := 1; index <= 31; index++ {
+				records = append(records, recordA(host, fmt.Sprintf("198.51.100.%d", index)))
+			}
+			fresh := netip.MustParseAddr("203.0.113.1")
+			if !rig.offer(host, append(records, recordA(host, fresh.String()))...) {
+				t.Fatal("mixed batch was not held")
+			}
+			batch, code := rig.next(time.Second)
+			lines := strings.Fields(batch)
+			if code != codeOK || len(lines) != 64-spare || lines[32] != "-"+original[0].String() {
+				t.Fatalf("unexpected replacement candidates: %q", batch)
+			}
+			if !rig.offer(host, recordA(host, original[1].String())) {
+				t.Fatal("an answer for a possible replacement did not wait")
+			}
+			// The provider already covers 198.51.100.0/24.
+			rig.route(fresh)
+			rig.done(splitRouted)
+			if rig.out() != 2 || !rig.known[fresh].routed {
+				t.Fatal("the accepted route or a waiting answer was lost")
+			}
+			for index, address := range original {
+				known := rig.known[address]
+				if kept := known != nil && known.routed; kept != (index >= 1-spare) {
+					t.Fatalf("wrong route %v with %d spare places", address, spare)
+				}
+			}
+			for _, text := range lines[:31] {
+				if known := rig.known[netip.MustParseAddr(text)]; known == nil || !known.settled || known.routed {
+					t.Fatalf("wrong state for an address covered by a prefix: %s", text)
+				}
+			}
+		}
 	})
 }
 

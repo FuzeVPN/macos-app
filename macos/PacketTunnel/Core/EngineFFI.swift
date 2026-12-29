@@ -61,6 +61,10 @@ struct EngineStatus: Equatable {
     var stoppedCode: Int32
     /// Sends the system refused, which `txBytes` does not count.
     var refusedSends: UInt64
+    /// Fraction of the handshake timestamp. Two handshakes can share a second.
+    var lastHandshakeNanoseconds: UInt32 = 0
+    /// Decrypted IP packets, excluding handshakes and empty keepalives.
+    var receivedIPPackets: UInt64 = 0
 
     /// Handshake time as the unsigned value Windows compares (0 = none).
     var handshake: UInt64 {
@@ -193,7 +197,9 @@ enum FuzeEngine {
             txBytes: raw.tx_bytes,
             probePassed: raw.probe_passed == 1,
             stoppedCode: raw.stopped_code,
-            refusedSends: raw.refused_sends
+            refusedSends: raw.refused_sends,
+            lastHandshakeNanoseconds: raw.last_handshake_nsec,
+            receivedIPPackets: raw.received_ip_packets
         ))
     }
 
@@ -235,7 +241,9 @@ enum FuzeEngine {
         _ = fuze_tunnel_path_changed(handle, boundInterface)
     }
 
-    /// The same after a wake of the Mac, with a new handshake.
+    /// Wake requests a new handshake, subject to the five-second minimum
+    /// between initiations. The engine first expires a session too old by
+    /// the wall clock, since the device clock pauses during sleep.
     static func systemWoke(_ handle: Int32, boundInterface: UInt32) {
         _ = fuze_tunnel_woke(handle, boundInterface)
     }
@@ -285,8 +293,8 @@ enum FuzeEngine {
     /// Room for any packet of `splitTake`.
     static let maximumPacketBytes = 65535
 
-    /// One batch of `splitNext`: addresses to route, and those whose route
-    /// leaves with the same settings.
+    /// One batch of `splitNext`: addresses to route, and replacement
+    /// candidates in the order to use if room is needed.
     struct SplitBatch {
         var added: [String] = []
         var dropped: [String] = []
@@ -303,8 +311,9 @@ enum FuzeEngine {
 
     /// Tells the gate that the provider routes `address`: before these
     /// settings in include mode, once they are in force in exclude mode.
-    static func splitRoute(_ handle: Int32, address: String) {
-        _ = address.withCString { fuze_split_route(handle, $0) }
+    @discardableResult
+    static func splitRoute(_ handle: Int32, address: String) -> Bool {
+        address.withCString { fuze_split_route(handle, $0) == FuzeCode.ok }
     }
 
     /// Exclude mode: waits (at most 5 s) for addresses to route; empty when
@@ -327,7 +336,8 @@ enum FuzeEngine {
         return batch
     }
 
-    /// Ends the last batch of `splitNext` and lets its answers go.
+    /// Commits or cancels include reservations, or ends the last exclude
+    /// batch of `splitNext` and lets its answers go.
     static func splitDone(_ handle: Int32, result: SplitResult) {
         _ = fuze_split_done(handle, result.rawValue)
     }

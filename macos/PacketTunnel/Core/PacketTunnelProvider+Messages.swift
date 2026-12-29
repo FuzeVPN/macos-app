@@ -20,17 +20,10 @@ extension PacketTunnelProvider {
 
     /// Requests that may start the session (start options). They never
     /// carry a secret: start options are not wiped.
-    static let prepareMethods: Set<String> = [
-        TunnelMethod.wireguard("prepareConnection"),
-        TunnelMethod.wireguard("prepareAmneziaWgConnection"),
-        TunnelMethod.openvpn("prepareConnection"),
-    ]
+    static let prepareMethods = SessionMutation.prepareMethods
 
     /// IsCancellableConnectMethod.
-    static let cancellableMethods: Set<String> = [
-        "wireguard.connect", "wireguard.reconnect", "wireguard.connectAmneziaWg",
-        "wireguard.connectStealth", "openvpn.importAndConnect", "openvpn.reconnect",
-    ]
+    static let cancellableMethods = SessionMutation.connectMethods
 
     /// Connect requests whose success replaces the restore record.
     static let restorableMethods: Set<String> = [
@@ -53,7 +46,7 @@ extension PacketTunnelProvider {
     static let releasedSessionGrace: TimeInterval = 5
 
     /// The application's explicit Disconnect: a release (RestorePolicy).
-    static let releasingMethods: Set<String> = ["wireguard.disconnect", "openvpn.disconnect"]
+    static let releasingMethods = SessionMutation.releases
 
     /// Requests after which the application drives the recovery, or no
     /// record may remain: a pending replay of the restore record stops, also
@@ -86,6 +79,22 @@ extension PacketTunnelProvider {
 
     // MARK: Routing
 
+    private func noteConnectionOwner(_ request: TunnelRequest, reply: inout TunnelReply) {
+        let prepared = PacketTunnelProvider.prepareMethods.contains(request.method)
+        guard reply.ok, prepared || PacketTunnelProvider.cancellableMethods.contains(request.method),
+              reply.result?.boolValue != false else { return }
+        let savedUser = savedConfiguration?[TunnelIPC.configurationUserKey] as? String
+        let boundUser = request.secret?["binding"]?["user"]?.stringValue ??
+            request.secret?["amneziaWgProfile"]?["binding"]?["user"]?.stringValue
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        // A prepare leaves a running engine and its owner in place. A
+        // completed connection (also a replay) carries its own binding.
+        let user = prepared && engineRunning ? mutationTarget?.user : boundUser ?? savedUser
+        mutationTarget = user.map { SessionMutation(user: $0, generation: UUID().uuidString) }
+        reply.mutationGeneration = mutationTarget?.generation
+    }
+
     func controller(for method: String) -> EngineController? {
         if method.hasPrefix(TunnelMethod.wireguardPrefix) { return wireGuard }
         if method.hasPrefix(TunnelMethod.openvpnPrefix) { return openVpn }
@@ -96,8 +105,8 @@ extension PacketTunnelProvider {
     /// connect (WT:2933-2936).
     func isConcurrent(_ method: String) -> Bool {
         switch method {
-        case TunnelMethod.sessionStatus, TunnelMethod.sessionSnapshot, TunnelMethod.sessionTrace,
-             TunnelMethod.sessionRestarting, TunnelMethod.wireguard("resolveApiAddresses"):
+        case TunnelMethod.sessionStatus, TunnelMethod.sessionWireGuardResult, TunnelMethod.sessionSnapshot,
+             TunnelMethod.sessionTrace, TunnelMethod.sessionRestarting, TunnelMethod.wireguard("resolveApiAddresses"):
             return true
         default:
             if method.hasSuffix(".cancelConnect") || method.hasSuffix(".trafficStatistics") { return true }
@@ -118,8 +127,19 @@ extension PacketTunnelProvider {
             }
             return
         }
-        noteApplicationRequest()
-        if isConcurrent(request.method) {
+        let scoped = SessionMutation.protects(request)
+        // A probe preceding a refused request must not postpone recovery
+        // on the desktop that took over in the meantime.
+        let probe = request.method == TunnelMethod.sessionStatus && request.args?["mutationProbe"]?.boolValue == true
+        if !scoped && !probe { noteApplicationRequest() }
+        if request.method.hasSuffix(".cancelConnect") {
+            // Record the cancellation before handing the answer to another
+            // queue. The targeted operation can still be waiting for its turn.
+            let reply = cancelConnect(request)
+            statusQueue.async { completion(reply) }
+            return
+        }
+        if (!scoped || request.method == TunnelMethod.sessionRestarting) && isConcurrent(request.method) {
             statusQueue.async { [weak self] in
                 guard let self = self else {
                     completion(.failure(request.id, TunnelError("broker_unavailable")))
@@ -129,10 +149,25 @@ extension PacketTunnelProvider {
             }
             return
         }
+        let transaction = restoreRecord.sessionID
         let takesOver = PacketTunnelProvider.takesOverRecovery(request.method)
+        let saved = scoped ? savedConfiguration : nil
         stateLock.lock()
+        // Check the generation under the very lock that protects recovery.
+        // A stale request must not even cancel a replay or defer its timer.
+        if let error = SessionMutation.refusal(request, live: mutationTarget, saved: saved, plan: planInForce.generation) {
+            stateLock.unlock()
+            statusQueue.async { completion(.failure(request.id, error)) }
+            return
+        }
+        if owner.isOtherFamilyStop(request.method) {
+            stateLock.unlock()
+            statusQueue.async { completion(.success(request.id)) }
+            return
+        }
         let accepted = pendingSerial < PacketTunnelProvider.maximumQueuedRequests
         if accepted { pendingSerial += 1 }
+        if accepted && scoped { applicationSeenAtMs = MonotonicClock.nowMs() }
         if accepted && takesOver {
             pendingTakeovers += 1
             replayPending = false
@@ -157,15 +192,44 @@ extension PacketTunnelProvider {
                 completion(.failure(request.id, TunnelError("broker_unavailable")))
                 return
             }
-            self.processSerial(request) { reply in
+            let finish: (TunnelReply) -> Void = { reply in
                 self.stateLock.lock()
                 self.pendingSerial -= 1
                 if takesOver { self.pendingTakeovers -= 1 }
                 self.stateLock.unlock()
                 completion(reply)
             }
-            if takesOver { self.followStandby() }
+            guard transaction == self.restoreRecord.sessionID else {
+                finish(self.obsoleteSessionReply(request))
+                return
+            }
+            if scoped {
+                // A connection ahead of this message may have handed the
+                // running session over to another account.
+                self.stateLock.lock()
+                let live = self.mutationTarget
+                let plan = self.planInForce.generation
+                self.stateLock.unlock()
+                if let error = SessionMutation.refusal(request, live: live, saved: self.savedConfiguration, plan: plan) {
+                    finish(.failure(request.id, error))
+                    return
+                }
+            }
+            // A handoff ahead of this queued stop can have changed ownership.
+            if self.currentOwner.isOtherFamilyStop(request.method) {
+                finish(.success(request.id))
+            } else {
+                self.processSerial(request, completion: finish)
+            }
+            if takesOver && transaction == self.restoreRecord.sessionID { self.followStandby() }
         }
+    }
+
+    /// Runner must not renew a successor's epoch to work around an old
+    /// provider's refusal to remove an identity.
+    private func obsoleteSessionReply(_ request: TunnelRequest) -> TunnelReply {
+        let code = SessionMutation.protects(request) ? "connection_cancelled" : "broker_unavailable"
+        return .failure(request.id, TunnelError(code))
     }
 
     /// Serves one request on the work queue (application messages, the
@@ -178,9 +242,13 @@ extension PacketTunnelProvider {
             // Nothing starts once the session stops; a Disconnect still
             // releases.
             if PacketTunnelProvider.endingMethods.contains(request.method) {
-                clearRestoreRecord(after: request.method)
+                let cleared = clearRestoreRecord(after: request.method)
                 if PacketTunnelProvider.releasingMethods.contains(request.method) { ledger.markReleased() }
-                completion(.success(request.id))
+                if !cleared && restoreRecord.session.isSuperseded {
+                    completion(obsoleteSessionReply(request))
+                } else {
+                    completion(cleared ? .success(request.id) : .failure(request.id, TunnelError("storage_failure")))
+                }
             } else {
                 let code = PacketTunnelProvider.cancellableMethods.contains(request.method)
                     ? "connection_cancelled" : "broker_unavailable"
@@ -188,9 +256,10 @@ extension PacketTunnelProvider {
             }
             return
         }
-        let method = request.method
-        let quiet = PacketTunnelProvider.isQuiet(method)
-        if !quiet { localTrace.stage("request_decoded") }
+        guard !restoreRecord.session.isSuperseded else {
+            completion(obsoleteSessionReply(request))
+            return
+        }
         completion(routeTraced(request, acceptedBefore: acceptedBefore))
     }
 
@@ -198,19 +267,64 @@ extension PacketTunnelProvider {
 
     /// `route`, with the operation and its failure in the native trace.
     private func routeTraced(_ request: TunnelRequest, acceptedBefore: Bool) -> TunnelReply {
-        localTrace.operation(request.method, state: "started")
-        let reply = route(request, acceptedBefore: acceptedBefore)
-        if !reply.ok, let error = reply.error { localTrace.diagnostic(request.method, error: error) }
-        localTrace.operation(request.method, state: reply.ok ? "succeeded" : "failed")
-        return reply
+        localTrace.withRequest(request, replay: acceptedBefore) {
+            if acceptedBefore { localTrace.record(area: "broker", event: "restore_started") }
+            if !PacketTunnelProvider.isQuiet(request.method) { localTrace.stage("request_decoded") }
+            localTrace.operation(request.method, state: "started")
+            let reply = route(request, acceptedBefore: acceptedBefore)
+            if !reply.ok, let error = reply.error { localTrace.diagnostic(request.method, error: error) }
+            localTrace.operation(request.method, state: reply.ok ? "succeeded" : "failed")
+            return reply
+        }
     }
 
     private func route(_ original: TunnelRequest, acceptedBefore: Bool) -> TunnelReply {
         var request = original
         let method = request.method
         if method == TunnelMethod.sessionRenewStealth { return renewStealth(request) }
+        if method == TunnelMethod.sessionCommitRestore {
+            guard options.current.killSwitch, let token = request.args?.stringValue,
+                  restoreRecord.commit(token: token, epoch: request.epoch) else {
+                return .failure(request.id, TunnelError("storage_failure"))
+            }
+            return .success(request.id)
+        }
         if method.hasPrefix("session.") { return answerConcurrent(request) }
         guard let controller = controller(for: method) else { return PacketTunnelProvider.unknownMethod(request.id) }
+
+        let family = method.hasPrefix(TunnelMethod.wireguardPrefix) ? "wireguard" : "openvpn"
+        let cancellable = PacketTunnelProvider.cancellableMethods.contains(method)
+        // Arm before preparation. A reconnect that falls back to the saved
+        // record keeps its token across both parts of the same request.
+        let takesToken = cancellable || PacketTunnelProvider.prepareMethods.contains(method)
+        let ownsToken = takesToken && !cancellation.isInFlight
+        if ownsToken {
+            if acceptedBefore {
+                cancellation.begin()
+            } else {
+                cancellation.begin(family: family, requestID: request.id)
+            }
+            stateLock.lock()
+            connectInFlight = cancellable
+            if replayInFlight && replayInterrupted { cancellation.request() }
+            stateLock.unlock()
+        }
+        defer {
+            if ownsToken {
+                stateLock.lock()
+                connectInFlight = false
+                stateLock.unlock()
+                cancellation.end()
+            }
+        }
+        if takesToken && cancellation.isRequested {
+            return .failure(request.id, TunnelError("connection_cancelled"))
+        }
+
+        // A server rejection must not bring the previous account back.
+        if cancellable && !acceptedBefore && !restoreRecord.retainOnlyAccount(of: request) {
+            return .failure(request.id, TunnelError("storage_failure"))
+        }
 
         // Audit M4: the provider, not only the application, decides whether
         // a connect request names an acceptable server configuration.
@@ -229,44 +343,55 @@ extension PacketTunnelProvider {
                 "tunnel_active", message: "Stop the AmneziaWG tunnel before connecting OpenVPN."))
         }
 
-        if let reply = prepareSession(for: request) { return reply }
+        // Imports and reconnects install their own protection at the
+        // controller's commit point, once the new profile is validated.
+        if PacketTunnelProvider.prepareMethods.contains(method),
+           let reply = prepareProtection(request) { return reply }
 
-        let family = method.hasPrefix(TunnelMethod.wireguardPrefix) ? "wireguard" : "openvpn"
-        let cancellable = PacketTunnelProvider.cancellableMethods.contains(method)
-        if cancellable {
-            forgetRecordOfAnotherAccount(than: request)
-            cancellation.begin()
-            stateLock.lock()
-            cancellableFamily = family
-            connectInFlight = true
-            if replayInFlight && replayInterrupted { cancellation.request() }
-            stateLock.unlock()
+        if takesToken && cancellation.isRequested {
+            return .failure(request.id, TunnelError("connection_cancelled"))
         }
         localTrace.stage("\(family)_dispatch")
-        let reply = controller.handle(request)
-        localTrace.stage("\(family)_complete")
-        if cancellable {
-            stateLock.lock()
-            cancellableFamily = nil
-            connectInFlight = false
-            stateLock.unlock()
-            cancellation.end()
+        let transaction = restoreRecord.sessionID
+        var reply: TunnelReply
+        if acceptedBefore && method == TunnelMethod.openvpn("importAndConnect") {
+            reply = openVpn.importAndConnect(request, restoring: true)
+        } else {
+            reply = controller.handle(request)
         }
-        updateRestoreRecord(after: request, reply: reply)
-        if method.hasSuffix(".reconnect"), reply.ok, reply.result?.boolValue == false, !isStopping,
+        guard transaction == restoreRecord.sessionID else {
+            return obsoleteSessionReply(request)
+        }
+        localTrace.stage("\(family)_complete")
+        // The direct reply and a later confirmation must identify the
+        // same activation, even if persisting its record takes a long time.
+        noteConnectionOwner(request, reply: &reply)
+        // A slow Keychain write or delayed reply must not hide a successful
+        // connect. The receipt is invalidated as soon as its engine stops.
+        if TunnelMethod.usesWireGuardDeadline(method) {
+            wireGuard.rememberConnection(request, reply: reply)
+        }
+        if let failure = updateRestoreRecord(after: request, reply: reply) {
+            return failure
+        }
+        let openVpnReconnect = method == TunnelMethod.openvpn("reconnect")
+        let refusedCache = openVpnReconnect && OpenVpnReply.isProfileRejection(reply.error?.code ?? "")
+        if method.hasSuffix(".reconnect"), (reply.ok && reply.result?.boolValue == false) || refusedCache, !isStopping,
            let replay = restoreFallback(for: request) {
             // A session restarted without the application has no reconnect
             // cache: the restore record of the same identity resumes it. A
             // failed replay answers false, so the application runs its full
-            // connect; a cancellation or a stop of the session is answered
-            // as such, never as nothing to resume.
+            // connect. A cancellation, stop or definitive profile rejection
+            // is answered as such, never as nothing to resume.
             TunnelLog.provider.info("provider reconnect_from_record")
-            localTrace.record(area: "broker", event: "restore_started")
             let replayed = routeTraced(replay, acceptedBefore: true)
-            if replayed.ok { return .success(request.id, .bool(true)) }
+            if replayed.ok {
+                return .success(request.id, .bool(true), mutationGeneration: replayed.mutationGeneration)
+            }
             TunnelLog.provider.error(
                 "provider reconnect_from_record_failed \(replayed.error?.code ?? "unknown", privacy: .public)")
-            if let error = replayed.error, error.code == "connection_cancelled" {
+            if let error = replayed.error,
+               error.code == "connection_cancelled" || (openVpnReconnect && OpenVpnReply.isProfileRejection(error.code)) {
                 return .failure(request.id, error)
             }
             if isStopping { return .failure(request.id, TunnelError("connection_cancelled")) }
@@ -282,7 +407,8 @@ extension PacketTunnelProvider {
     /// before, with the reconnect's IPv4-only choice.
     private func restoreFallback(for request: TunnelRequest) -> TunnelRequest? {
         let protection = options.current.resumed(by: ArgumentMap(request.args))
-        guard protection.killSwitch, let record = restoreRecord.load() else { return nil }
+        guard protection.killSwitch, let record = currentRecord().request,
+              RestorePolicy.isCurrent(record, epoch: request.epoch) else { return nil }
         var sameIdentity = false
         switch (request.method, record.method) {
         case ("wireguard.reconnect", "wireguard.connect"):
@@ -305,36 +431,12 @@ extension PacketTunnelProvider {
             break
         }
         guard sameIdentity else { return nil }
-        return RestorePolicy.replay(of: record, protection: protection.arguments)
-    }
-
-    /// The record outlives the attempts of its own account only: when those
-    /// of another account fail, the Mac must not return to the connection of
-    /// the first one.
-    private func forgetRecordOfAnotherAccount(than request: TunnelRequest) {
-        guard let account = RestorePolicy.account(of: request),
-              let kept = restoreRecord.load().flatMap({ RestorePolicy.account(of: $0) }), kept != account else {
-            return
+        var replay = RestorePolicy.replay(of: record, protection: protection.arguments)
+        if let deadline = request.wireGuardDeadlineMs, TunnelMethod.usesWireGuardDeadline(request.method) {
+            replay.id = request.id
+            replay.wireGuardDeadlineMs = deadline
         }
-        restoreRecord.delete()
-    }
-
-    /// Session-level part of a request before its controller sees it. A
-    /// reply ends the request there.
-    private func prepareSession(for request: TunnelRequest) -> TunnelReply? {
-        switch request.method {
-        case "wireguard.prepareConnection", "wireguard.prepareAmneziaWgConnection", "openvpn.prepareConnection":
-            return prepareProtection(request)
-        case "openvpn.importAndConnect":
-            return prepareOpenVpnConnect(request)
-        case "openvpn.reconnect":
-            if let ipv4Only = ArgumentMap(request.args)?.values["ipv4Only"]?.boolValue {
-                options.setIpv4Only(ipv4Only)
-            }
-            return nil
-        default:
-            return nil
-        }
+        return replay
     }
 
     /// prepareConnection / prepareAmneziaWgConnection (spec 14.5 #13/#14,
@@ -375,54 +477,42 @@ extension PacketTunnelProvider {
         return nil
     }
 
-    /// importAndConnect: one utun carries one engine. A WireGuard or Stealth
-    /// tunnel is stopped first and the session returns to the fail-closed
-    /// standby of the new options before OpenVPN takes it.
-    private func prepareOpenVpnConnect(_ request: TunnelRequest) -> TunnelReply? {
-        let protection = ArgumentMap(request.args).flatMap { SessionProtection.decode($0) }
-        if wireGuard.isEngineRunning {
-            stopController(wireGuard)
-            if let protection = protection { options.current = protection }
-            if let error = enterStandbyAndWait() {
-                return .failure(request.id, TunnelError(
-                    "network_protection_failed", message: "OpenVPN operation failed.",
-                    details: error.details?.objectValue))
-            }
-        } else if let protection = protection {
-            options.current = protection
-        }
-        return nil
-    }
-
     // MARK: Restore record (DESIGN.md 2.6)
 
     /// Deletes the record when `method`, one of `endingMethods`, ends the
     /// connection it holds. A Disconnect does not have to read it.
-    private func clearRestoreRecord(after method: String) {
+    private func clearRestoreRecord(after method: String) -> Bool {
         if PacketTunnelProvider.releasingMethods.contains(method) {
-            restoreRecord.delete()
-        } else if let record = restoreRecord.load(), RestorePolicy.clearsRecord(method, of: record.method) {
-            restoreRecord.delete()
+            return restoreRecord.delete()
+        }
+        if method.hasSuffix(".suspendForMigration") {
+            restoreRecord.discardPending()
+            return true
+        }
+        return restoreRecord.deleteIfMatching { record in
+            RestorePolicy.clearsRecord(method, of: record.method)
         }
     }
 
     /// The record is the last connection that succeeded: only the next one
     /// replaces it. An attempt that fails, also with another protocol or
     /// another server, keeps it.
-    private func updateRestoreRecord(after request: TunnelRequest, reply: TunnelReply) {
+    private func updateRestoreRecord(after request: TunnelRequest, reply: TunnelReply) -> TunnelReply? {
         let method = request.method
         if PacketTunnelProvider.endingMethods.contains(method) {
-            clearRestoreRecord(after: method)
+            let cleared = clearRestoreRecord(after: method)
             if PacketTunnelProvider.releasingMethods.contains(method) {
                 ledger.markReleased()
                 endReleasedSession()
             }
-            return
+            if !cleared && restoreRecord.session.isSuperseded { return obsoleteSessionReply(request) }
+            if !cleared && reply.ok { return .failure(request.id, TunnelError("storage_failure")) }
+            return nil
         }
         // A request that ends after the stop began leaves the record to the
         // stop. The seal refuses a save that races it, which is no reason to
         // delete the record of a restart.
-        if isStopping { return }
+        if isStopping { return nil }
         if reply.ok && (PacketTunnelProvider.prepareMethods.contains(method) ||
                         PacketTunnelProvider.cancellableMethods.contains(method)) {
             // The application uses the session: an earlier Disconnect that
@@ -430,12 +520,14 @@ extension PacketTunnelProvider {
             ledger.markRunning()
         }
         if reply.ok && PacketTunnelProvider.restorableMethods.contains(method) {
+            restoreRecord.discardPending()
+            if options.current.killSwitch && restoreRecord.stage(request) { return nil }
             // Only behind the kill switch may the provider reconnect by
             // itself; otherwise no key is kept at rest.
             if !options.current.killSwitch || (!restoreRecord.save(request) && !isStopping) {
                 restoreRecord.delete()
             }
-            return
+            return nil
         }
         if reply.ok && method.hasSuffix(".reconnect") {
             // WireGuard and OpenVPN resume the connection of their record,
@@ -447,7 +539,7 @@ extension PacketTunnelProvider {
                !restoreRecord.save(record) && !isStopping {
                 restoreRecord.delete()
             }
-            return
+            return nil
         }
         // Turned off by a prepare, or by a connection that failed: no key
         // is kept at rest without the kill switch.
@@ -455,6 +547,7 @@ extension PacketTunnelProvider {
            currentPhase != .tunnel {
             restoreRecord.delete()
         }
+        return nil
     }
 
     /// The application renewed the access of the running Stealth tunnel: the
@@ -466,7 +559,7 @@ extension PacketTunnelProvider {
               entries.allSatisfy({ $0.objectValue.flatMap(StealthProfile.decode) != nil }) else {
             return .failure(request.id, WireGuardFailure.invalidConfiguration.error())
         }
-        if options.current.killSwitch, let record = restoreRecord.load(),
+        if options.current.killSwitch, let record = currentRecord().request,
            let renewed = RestorePolicy.renewStealth(record, with: request), restoreRecord.save(renewed) {
             TunnelLog.provider.info("provider restore_record_renewed")
         }
@@ -494,14 +587,33 @@ extension PacketTunnelProvider {
         let method = request.method
         switch method {
         case TunnelMethod.sessionStatus:
-            return .success(request.id, sessionStatusValue())
+            let observe = request.args?["mutationProbe"]?.boolValue != true
+            return sessionStatusReply(request, observePeer: observe)
+        case TunnelMethod.sessionWireGuardResult:
+            stateLock.lock()
+            let active = !stopping && owner.isWireGuardFamily && phase == .tunnel && engineRunning
+            stateLock.unlock()
+            guard active, let receipt = wireGuard.confirmConnection(for: request.args?.stringValue) else {
+                return .failure(request.id, TunnelError("broker_unavailable"))
+            }
+            return .success(request.id, receipt.result, mutationGeneration: receipt.mutationGeneration)
         case TunnelMethod.sessionSnapshot:
-            return .success(request.id, sessionSnapshot())
+            guard let snapshot = sessionSnapshot(requester: request.secret?["diagnosticUser"]?.stringValue) else {
+                return .failure(request.id, TunnelError("runtime_status_unavailable"))
+            }
+            return .success(request.id, snapshot)
         case TunnelMethod.sessionTrace:
             return .success(request.id, traceReply(request.args))
         case TunnelMethod.sessionRestarting:
+            let saved = savedConfiguration
             stateLock.lock()
-            restartAnnouncedAtMs = MonotonicClock.nowMs()
+            if let error = SessionMutation.refusal(request, live: mutationTarget, saved: saved) {
+                stateLock.unlock()
+                return .failure(request.id, error)
+            }
+            let now = MonotonicClock.nowMs()
+            restartAnnouncedAtMs = now
+            applicationSeenAtMs = now
             stateLock.unlock()
             TunnelLog.provider.info("provider restart_announced")
             return .success(request.id)
@@ -510,26 +622,42 @@ extension PacketTunnelProvider {
         default:
             if method.hasSuffix(".cancelConnect") { return cancelConnect(request) }
             guard let controller = controller(for: method) else { return PacketTunnelProvider.unknownMethod(request.id) }
+            if method.hasSuffix(".trafficStatistics") {
+                stateLock.lock()
+                let active = owner.reportsTraffic(for: method, phase: phase, running: engineRunning)
+                stateLock.unlock()
+                guard active else { return .success(request.id, .null) }
+            }
             return controller.handle(request)
         }
     }
 
-    /// session.status (spec 14.3). Each call runs one peer health
-    /// observation when a WireGuard-family engine is connected.
-    func sessionStatusValue() -> JSONValue {
+    /// session.status (spec 14.3). An ownership probe reads the existing
+    /// health sample without advancing another desktop's observation.
+    private func sessionStatusReply(_ request: TunnelRequest, observePeer: Bool) -> TunnelReply {
         stateLock.lock()
+        let observe = observePeer && owner.isWireGuardFamily && phase == .tunnel && engineRunning
+        let before = planInForce.generation
+        stateLock.unlock()
+        let observed = observe ? wireGuard.observePeerHealth() : nil
+        stateLock.lock()
+        if let refusal = SessionMutation.probeRefusal(
+            expectedUser: request.secret?["expectedUser"]?.stringValue, live: mutationTarget
+        ) {
+            stateLock.unlock()
+            return .failure(request.id, refusal)
+        }
         let currentOwner = owner
         let currentPhase = phase
         let running = engineRunning
-        var healthy = peerHealthy
+        let healthy = before == planInForce.generation ? observed ?? peerHealthy : peerHealthy
         let unrouted = splitRangesUnrouted
         let inFlight = connectInFlight
-        stateLock.unlock()
-        if currentOwner.isWireGuardFamily && currentPhase == .tunnel && running,
-           let observed = wireGuard.observePeerHealth() {
-            healthy = observed
-        }
+        let generation = mutationTarget?.generation
+        let sessionGeneration = SessionMutation.displayedGeneration(plan: planInForce.generation, live: mutationTarget)
         let protection = options.current
+        let applied = confirmedProtection(protection)
+        stateLock.unlock()
         let status = TunnelSessionStatus(
             owner: currentOwner,
             phase: currentPhase,
@@ -537,25 +665,30 @@ extension PacketTunnelProvider {
             ipv4Only: protection.ipv4Only,
             engineRunning: running,
             peerHealthy: running ? healthy : nil,
-            connectInFlight: inFlight || cancellation.isInFlight,
+            connectInFlight: inFlight,
             relayPort: relay.activePort,
-            splitTunnelRangesUnrouted: currentPhase == .tunnel && running ? unrouted : nil
+            splitTunnelRangesUnrouted: currentPhase == .tunnel && running ? unrouted : nil,
+            mutationGeneration: generation,
+            sessionGeneration: sessionGeneration,
+            appliedProtection: applied
         )
-        return PacketTunnelProvider.jsonValue(status) ?? .null
+        return .success(request.id, PacketTunnelProvider.jsonValue(status) ?? .null)
     }
 
-    /// `<family>.cancelConnect` (L-Cancel): sets the token of the request in
-    /// flight when it belongs to this family. A controller that serves its
-    /// own cancellation (listed as concurrent) is asked as well.
+    /// `<family>.cancelConnect` (L-Cancel): targets the request IDs the
+    /// application assigned before sending work to this provider.
     private func cancelConnect(_ request: TunnelRequest) -> TunnelReply {
+        guard controller(for: request.method) != nil else { return PacketTunnelProvider.unknownMethod(request.id) }
         let family = request.method.hasPrefix(TunnelMethod.openvpnPrefix) ? "openvpn" : "wireguard"
-        stateLock.lock()
-        let matches = cancellableFamily == family
-        stateLock.unlock()
-        var cancelled = matches && cancellation.request()
-        if let controller = controller(for: request.method), controller.concurrentMethods.contains(request.method) {
-            let reply = controller.handle(request)
-            if reply.ok, reply.result?["cancelled"]?.boolValue == true { cancelled = true }
+        var cancelled = false
+        if let ids = request.args?["requestIds"]?.arrayValue {
+            for id in ids.prefix(PacketTunnelProvider.maximumQueuedRequests) {
+                if let value = id.stringValue, cancellation.request(family: family, requestID: value) {
+                    cancelled = true
+                }
+            }
+        } else if request.args == nil {
+            cancelled = cancellation.request(family: family, requestID: nil)
         }
         return .success(request.id, .object(["cancelled": .bool(cancelled)]))
     }
@@ -588,7 +721,7 @@ extension PacketTunnelProvider {
     /// the resolvers: the application keeps the answer for 30 s, and asks
     /// again when no connection worked with it.
     private func resolveApiAddresses(_ request: TunnelRequest) -> TunnelReply {
-        if currentPhase == .tunnel { return .success(request.id, .array([])) }
+        guard EngineHandoff.canOfferRelay(in: currentPhase) else { return .success(request.id, .array([])) }
         guard let addresses = resolver.resolveApiAddresses(ipv4Only: options.current.ipv4Only) else {
             return .failure(request.id, TunnelError.stage("api_bootstrap_unavailable", "resolution"))
         }
@@ -601,7 +734,7 @@ extension PacketTunnelProvider {
             return .failure(request.id, TunnelError.stage("api_bootstrap_unavailable", "relay"))
         }
         // A tunnel that came up meanwhile carries the API itself.
-        if currentPhase == .tunnel {
+        if !EngineHandoff.canOfferRelay(in: currentPhase) {
             relay.deactivate()
             return .success(request.id, .array([]))
         }

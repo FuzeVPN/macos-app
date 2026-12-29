@@ -12,6 +12,8 @@ import 'package:fuzevpn_macos/core/secure_store.dart';
 import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/window_bridge.dart';
 
+import 'support/device_store.dart';
+
 const _paris = Location(
   id: 'paris',
   city: 'Paris',
@@ -31,7 +33,7 @@ const _oslo = Location(
   displayName: 'Oslo',
 );
 
-class _Store extends SecureStore {
+class _Store extends SecureStore with FakeDeviceStore {
   String? removedDeviceAccountValue;
   @override
   Future<String?> removedDeviceAccount() async => removedDeviceAccountValue;

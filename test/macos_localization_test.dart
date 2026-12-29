@@ -53,7 +53,8 @@ const macOSKeys = [
   'Les mises à jour de FuzeVPN pour macOS sont publiées sur la page des versions.',
   'Avant de remplacer FuzeVPN dans le dossier Applications, déconnectez le VPN et quittez l’application.',
   'Les rapports de diagnostic ne peuvent pas encore être envoyés depuis macOS. Copiez-les pour les joindre à votre demande.',
-  'Protection garantie avec le kill switch sur macOS.',
+  'Sur macOS, les règles de routage du VPN s’appliquent aussi au DNS et à WebRTC.',
+  'Les machines virtuelles en mode pont contournent le VPN. En mode NAT, elles suivent les routes du Mac.',
   'L’extension réseau FuzeVPN a été désinstallée.',
   'L’extension réseau FuzeVPN sera entièrement retirée au prochain redémarrage de votre Mac.',
   'La configuration VPN de FuzeVPN a été retirée, mais macOS a gardé l’extension réseau. Réessayez pour la désinstaller.',
@@ -61,13 +62,18 @@ const macOSKeys = [
   'L’interface réseau du tunnel OpenVPN n’a pas pu être ouverte.',
   'Interface réseau du VPN',
   'FuzeVPN va réessayer de se connecter de lui-même. Pour rester sans VPN, déconnectez-le.',
-  'Connecté, votre trafic reste toujours dans le tunnel. Le kill switch bloque aussi Internet pendant la connexion, la reconnexion et après une coupure ou un plantage de l’application. Sans lui, rien n’est bloqué hors connexion. Au redémarrage du Mac, du trafic peut passer avant que le blocage ne commence.',
+  'Le kill switch limite le trafic en cas de coupure. Avant son activation ou si l’extension réseau s’arrête, du trafic peut passer hors du VPN.',
   'Seules les adresses de la liste passent par le VPN. Le reste utilise votre connexion habituelle. Si l’emplacement ne transporte pas l’IPv6, les plages IPv6 de la liste restent bloquées.',
-  'Le DNS passe toujours par le VPN. Avec le kill switch, si le VPN se coupe, les plages d’adresses de la liste et le réseau local autorisé restent joignables, mais les domaines de la liste sont bloqués.',
-  'Les domaines de la liste sont demandés au DNS du VPN ; pour les autres, macOS peut utiliser le DNS de votre connexion habituelle. Avec le kill switch, tout Internet est bloqué au début de la connexion et après une coupure, pas seulement les adresses de la liste.',
+  'Si le kill switch prend le relais, les plages exclues et le réseau local autorisé restent accessibles, mais les domaines exclus sont bloqués.',
+  'Si le kill switch prend le relais, seules les exclusions IPv4 par plage ou réseau local restent actives. Les domaines exclus sont bloqués.',
+  'Si le kill switch prend le relais, le blocage s’étend au-delà des adresses de la liste.',
   'Les sites hébergés sur les mêmes adresses IP qu’un domaine de la liste passent aussi par le VPN, sauf s’ils ne partagent que l’adresse d’un sous-domaine.',
   'Une application réglée sur son propre DNS chiffré, comme certains navigateurs, peut joindre ces domaines et leurs sous-domaines hors du VPN.',
   'Comme seules les adresses de votre liste passent par le VPN, certaines demandes DNS peuvent aussi passer en dehors.',
+  'Certaines demandes DNS peuvent passer hors du VPN.',
+  'Seules certaines destinations passent par le VPN.',
+  'Certaines destinations passent hors du VPN.',
+  'Réglages de la prochaine connexion',
   'Quand macOS ajoute une adresse à ces exclusions, il peut couper des connexions en cours, même celles d’autres applications.',
 ];
 
@@ -88,13 +94,13 @@ const macOSReplacements = {
       'L’interface réseau du tunnel OpenVPN n’a pas pu être ouverte.',
   'Pilote VPN': 'Interface réseau du VPN',
   'Connecté, votre trafic reste toujours dans le tunnel. Le kill switch bloque aussi Internet pendant la connexion, la reconnexion, après une coupure, un plantage ou un redémarrage. Sans lui, rien n’est bloqué hors connexion.':
-      'Connecté, votre trafic reste toujours dans le tunnel. Le kill switch bloque aussi Internet pendant la connexion, la reconnexion et après une coupure ou un plantage de l’application. Sans lui, rien n’est bloqué hors connexion. Au redémarrage du Mac, du trafic peut passer avant que le blocage ne commence.',
+      'Le kill switch limite le trafic en cas de coupure. Avant son activation ou si l’extension réseau s’arrête, du trafic peut passer hors du VPN.',
   'Seules les adresses de la liste passent par le VPN, et jamais en dehors, même sans kill switch. Le reste utilise votre connexion habituelle. Si l’emplacement ne transporte pas l’IPv6, les plages IPv6 de la liste restent bloquées.':
       'Seules les adresses de la liste passent par le VPN. Le reste utilise votre connexion habituelle. Si l’emplacement ne transporte pas l’IPv6, les plages IPv6 de la liste restent bloquées.',
   'Le DNS passe toujours par le VPN. Avec le kill switch, ces exceptions restent actives si le VPN se coupe.':
-      'Le DNS passe toujours par le VPN. Avec le kill switch, si le VPN se coupe, les plages d’adresses de la liste et le réseau local autorisé restent joignables, mais les domaines de la liste sont bloqués.',
+      'Si le kill switch prend le relais, les plages exclues et le réseau local autorisé restent accessibles, mais les domaines exclus sont bloqués.',
   'Le DNS passe toujours par le VPN. Avec le kill switch, les adresses de la liste restent bloquées si le VPN se coupe.':
-      'Les domaines de la liste sont demandés au DNS du VPN ; pour les autres, macOS peut utiliser le DNS de votre connexion habituelle. Avec le kill switch, tout Internet est bloqué au début de la connexion et après une coupure, pas seulement les adresses de la liste.',
+      'Si le kill switch prend le relais, le blocage s’étend au-delà des adresses de la liste.',
 };
 
 /// Texts of Windows-only features (administrator release, portable exit,

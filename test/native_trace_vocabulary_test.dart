@@ -276,7 +276,19 @@ void main() {
     });
 
     test('attempt snapshots', () {
-      expect(_snapshotFields, hasLength(13));
+      expect(_snapshotFields, {
+        'candidates',
+        'candidate_index',
+        'stage',
+        'handshake',
+        'success',
+        'elapsed_ms',
+        'budget_ms',
+        'service_start_ms',
+        'handshake_wait_ms',
+        'stop_ms',
+        'stats_reads',
+      });
       final reader = _read('macos/Runner/Platform/NativeTrace.swift');
       Set<String> known(String name) {
         final start = reader.indexOf('let $name: Set<String> = [');
@@ -289,6 +301,7 @@ void main() {
 
       final numbers = known('numericKeys');
       expect(_snapshotFields.difference(numbers), {'stage'});
+      expect(numbers.intersection({'tx_bytes', 'rx_bytes'}), isEmpty);
       final attempt = _file('WireGuardConnect.swift');
       expect(
         _all(attempt, r'\bstage = "(\w+)"').toSet(),

@@ -52,7 +52,7 @@ enum NativeTrace {
         "address_matched", "address_tentative", "address_duplicate", "complete", "last_code",
         "failure_count", "pending_groups", "elapsed_ms", "budget_ms", "candidates",
         "candidate_index", "handshake", "service_start_ms", "handshake_wait_ms", "stop_ms",
-        "tx_bytes", "rx_bytes", "stats_reads",
+        "stats_reads",
     ]
 
     /// Unsigned decimal, at most 10 digits and 0xffffffff.
@@ -140,7 +140,10 @@ enum NativeTrace {
         return result
     }
 
-    static func sanitizeTail(_ input: [UInt8], startsMidline: Bool) -> [String: Any] {
+    static func sanitizeTail(_ input: [UInt8], startsMidline: Bool,
+                             after start: UInt64? = nil) -> [String: Any] {
+        let end = DispatchTime.now().uptimeNanoseconds
+        let user = String(getuid())
         var truncated = startsMidline
         var midline = startsMidline
         var discarded: Int64 = 0
@@ -167,11 +170,16 @@ enum NativeTrace {
             // A partially written final record is never complete evidence.
             guard let newline = bytes.firstIndex(of: 0x0a) else {
                 discarded += 1
+                truncated = true
                 break
             }
-            let parsed = parseLine(bytes[bytes.startIndex..<newline])
+            let line = bytes[bytes.startIndex..<newline]
             bytes = bytes[bytes.index(after: newline)...]
-            guard let event = parsed else {
+            if let start = start, !NativeTraceClock.belongs(line, to: user, after: start, through: end) {
+                discarded += 1
+                continue
+            }
+            guard let event = parseLine(line) else {
                 discarded += 1
                 continue
             }
@@ -199,7 +207,8 @@ enum NativeTrace {
     private static let regularType: mode_t = 0o100000
 
     /// The `native_log` fragment, read from the mirror.
-    static func readMirror() -> [String: Any] {
+    static func readMirror(in directory: URL? = NativeTrace.directory, now: Date = Date(),
+                           after start: UInt64? = nil) -> [String: Any] {
         guard let directory = directory else { return failure("unavailable") }
         var directoryInfo = stat()
         if lstat(directory.path, &directoryInfo) != 0 {
@@ -233,10 +242,38 @@ enum NativeTrace {
         }
         bytes.removeSubrange(offset..<bytes.count)
         defer { DiagnosticsModel.clear(&bytes) }
-        return sanitizeTail(bytes, startsMidline: length > Int64(count))
+        var log = sanitizeTail(bytes, startsMidline: length > Int64(count), after: start)
+        // The descriptor's timestamp belongs to the bytes just read, even
+        // when a concurrent refresh has already replaced their path.
+        let modified = TimeInterval(info.st_mtimespec.tv_sec) +
+            TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
+        let age = (now.timeIntervalSince1970 - modified) * 1000
+        if age >= 0, age <= 9_007_199_254_740_991 {
+            log["age_ms"] = NSNumber(value: Int64(age))
+        }
+        return log
     }
 
     // MARK: Mirror
+
+    enum Refresh: String {
+        case updated
+        case noSession = "no_session"
+        case timeout
+        case requestFailed = "request_failed"
+        case invalidReply = "invalid_reply"
+        case writeFailed = "write_failed"
+    }
+
+    /// Keep a readable older mirror on a failed refresh, explicitly marked
+    /// as cached. The state's two parts distinguish IPC from file failures.
+    static func observation(_ mirror: [String: Any], after refresh: Refresh) -> [String: Any] {
+        var log = mirror
+        let readable = mirror["status"] as? String == "ok"
+        log["refresh"] = refresh.rawValue
+        log["origin"] = readable ? (refresh == .updated ? "live" : "cache") : "none"
+        return log
+    }
 
     /// One write at a time: they share a temporary file.
     private static let mirrorQueue = DispatchQueue(label: "com.fuzevpn.native-trace", qos: .userInitiated)
@@ -255,7 +292,8 @@ enum NativeTrace {
     /// The mirror of a trace: its last whole lines, at most 64 KiB with the
     /// mark of a truncated one.
     static func mirrorContent(_ text: String, truncated: Bool) -> [UInt8] {
-        let lines = Array(text.utf8)
+        // A running extension may still be an older build.
+        let lines = Array(NativeTraceVocabulary.withoutTrafficCounters(text).utf8)
         let maximum = maximumBytes - truncationMark.count
         guard lines.count > maximum else { return truncated ? truncationMark + lines : lines }
         let tail = lines.suffix(maximum)
@@ -301,8 +339,23 @@ enum NativeTrace {
     /// Asks the running session for its trace and refreshes the mirror. Never
     /// starts a session. Completes on the main queue.
     static func refreshMirror(timeout: TimeInterval = 1.5, completion: (() -> Void)? = nil) {
+        refreshForDiagnostic(timeout: timeout) { _ in completion?() }
+    }
+
+    static func storeReply(_ reply: Result<JSONValue, TunnelError>, write: ([UInt8]) -> Bool) -> Refresh {
+        switch reply {
+        case .failure(let error):
+            return error.code == "broker_response_timeout" ? .timeout : .requestFailed
+        case .success(let value):
+            guard let text = traceText(value) else { return .invalidReply }
+            let truncated = value["truncated"]?.boolValue ?? false
+            return write(mirrorContent(text, truncated: truncated)) ? .updated : .writeFailed
+        }
+    }
+
+    static func refreshForDiagnostic(timeout: TimeInterval, completion: @escaping (Refresh) -> Void) {
         guard TunnelController.shared.isSessionRunning else {
-            DispatchQueue.main.async { completion?() }
+            DispatchQueue.main.async { completion(.noSession) }
             return
         }
         TunnelController.shared.send(
@@ -311,14 +364,9 @@ enum NativeTrace {
             secret: nil,
             timeout: timeout
         ) { result in
-            if case .success(let reply) = result, let text = traceText(reply) {
-                let truncated = reply["truncated"]?.boolValue ?? false
-                mirrorQueue.async {
-                    writeMirror(mirrorContent(text, truncated: truncated))
-                    DispatchQueue.main.async { completion?() }
-                }
-            } else {
-                DispatchQueue.main.async { completion?() }
+            mirrorQueue.async {
+                let refresh = storeReply(result, write: writeMirror)
+                DispatchQueue.main.async { completion(refresh) }
             }
         }
     }

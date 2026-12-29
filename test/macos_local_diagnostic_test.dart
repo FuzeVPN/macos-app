@@ -121,16 +121,19 @@ void main() {
   group('macOS', () {
     setUp(() async {
       withHostPlatform(HostPlatform.macos);
-      // On a Mac the whole suite writes to one trace file. Past 1,024 events,
-      // the document drops the oldest ones and counts them.
+      // A fresh file for each report, independent of previous tests here.
       await DiagnosticLog.flush();
       final directory = await Directory.systemTemp.createTemp('fuzevpn-log-');
+      final previous = DiagnosticLog.debugFilePathOverride;
       DiagnosticLog.debugFilePathOverride =
           '${directory.path}${Platform.pathSeparator}diagnostic.log';
       addTearDown(() async {
-        await DiagnosticLog.flush();
-        DiagnosticLog.debugFilePathOverride = null;
-        await directory.delete(recursive: true);
+        try {
+          await DiagnosticLog.flush();
+        } finally {
+          DiagnosticLog.debugFilePathOverride = previous;
+          await directory.delete(recursive: true);
+        }
       });
     });
 

@@ -314,6 +314,7 @@ class _Harness {
             wireguard: enrollment.FakeWireGuardBridge(),
             openVpn: openVpn,
             now: clock.call,
+            elapsed: () => clock.value.difference(_now),
           )
           ..profile = _user
           ..locations = const [_location]

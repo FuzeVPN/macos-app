@@ -12,12 +12,45 @@ try {
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'protected_terms.txt') -Destination $tool.FullName
   Copy-Item -LiteralPath (Join-Path $root 'lib/l10n/catalogs') -Destination $l10n.FullName -Recurse
   Copy-Item -LiteralPath (Join-Path $root 'lib/l10n/generated_catalogs.dart') -Destination $l10n.FullName
+  $swiftRelative = 'macos/Runner/Platform/StartupFailureCatalog.swift'
+  $swift = Join-Path $work $swiftRelative
+  if (Test-Path -LiteralPath (Join-Path $root 'macos/Runner')) {
+    New-Item -ItemType Directory -Path (Split-Path -Parent $swift) -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $root $swiftRelative) -Destination $swift
+  }
   $batch = Join-Path $work 'review.json'
   $importer = Join-Path $tool.FullName 'import_review_batch.ps1'
   $entry = @{ id = 'app.1 serveur'; source = '1 serveur'; target = '1 serveur' }
   @{ locale = 'fr'; entries = @($entry) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $batch
   & $importer -Path $batch
   if (Test-Path -LiteralPath (Join-Path $work 'installer')) { throw 'Unexpected installer tree' }
+
+  # Finnish "Peru" is the Undo command as well as a country name. Only
+  # this exact translation may pass the country-alignment check.
+  $finnish = Join-Path $l10n.FullName 'catalogs/fi.json'
+  $fi = Get-Content -LiteralPath $finnish -Raw | ConvertFrom-Json -AsHashtable
+  $fiBatch = Join-Path $work 'fi.json'
+  $unchanged = @{ id = 'app.1 serveur'; source = '1 serveur'; target = $fi['1 serveur'] }
+  @{ locale = 'fi'; entries = @($unchanged) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $fiBatch
+  & $importer -Path $fiBatch
+  $before = (Get-FileHash -LiteralPath $finnish).Hash
+  foreach ($shift in @(
+    @{ id = 'app.1 serveur'; source = '1 serveur'; target = $fi['@country:PE'] }
+    @{ id = 'app.Annuler la saisie'; source = 'Annuler la saisie'; target = $fi['@country:FI'] }
+  )) {
+    $misaligned = Join-Path $work 'misaligned.json'
+    @{ locale = 'fi'; entries = @($shift) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $misaligned
+    try {
+      & $importer -Path $misaligned
+      throw "Misaligned translation accepted: $($shift.id)"
+    } catch {
+      if ($_.Exception.Message -cnotlike 'Translation alignment error:*') { throw }
+    }
+    if ((Get-FileHash -LiteralPath $finnish).Hash -cne $before -or
+        (Test-Path -LiteralPath (Join-Path $work 'build/l10n/reviewed/misaligned.json'))) {
+      throw 'Rejected country name modified the catalog or review log'
+    }
+  }
   Push-Location -LiteralPath $work
   try {
     & dart (Join-Path $PSScriptRoot 'generate_catalogs.dart') --check
@@ -54,6 +87,34 @@ try {
   }
   if ((Get-FileHash -LiteralPath $english).Hash -cne $before) {
     throw 'Rejected import modified the catalog'
+  }
+
+  if (Test-Path -LiteralPath $swift) {
+    # A translated native label must invalidate both generated outputs.
+    # The fixture also exercises quotes, interpolation and non-BMP scalars.
+    $native = Get-Content -LiteralPath $english -Raw | ConvertFrom-Json -AsHashtable
+    $native['Fermer'] = 'Close "now" \(literal) 🎈'
+    $native | ConvertTo-Json | Set-Content -LiteralPath $english
+    $generator = Join-Path $PSScriptRoot 'generate_catalogs.dart'
+    $original = (Get-FileHash -LiteralPath $swift).Hash
+    Push-Location -LiteralPath $work
+    try {
+      $result = & dart $generator --check 2>&1 | Out-String
+      if ($LASTEXITCODE -eq 0 -or $result -cnotlike "*$swiftRelative is out of date*") {
+        throw "Expected generator to reject stale Swift catalog. Output: $result"
+      }
+      if ((Get-FileHash -LiteralPath $swift).Hash -cne $original) {
+        throw '--check rewrote the native catalog'
+      }
+      & dart $generator
+      if ($LASTEXITCODE -ne 0) { throw 'Catalog regeneration failed' }
+      $updated = Get-Content -LiteralPath $swift -Raw
+      if (-not $updated.Contains('close: "Close \"now\" \\(literal) \u{1f388}"')) {
+        throw 'Regenerated Swift catalog has an incorrect string literal'
+      }
+      & dart $generator --check
+      if ($LASTEXITCODE -ne 0) { throw 'Regenerated catalogs are stale' }
+    } finally { Pop-Location }
   }
 
   # Editing the JSON directly must not bypass the same check during generation.

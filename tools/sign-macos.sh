@@ -65,6 +65,7 @@ trap 'rm -rf "$work"' EXIT
 
 # 1. Bundle and certificate.
 bash "$FUZE_ROOT/tools/check-bundle.sh" "$app"
+/usr/bin/python3 -I "$FUZE_ROOT/tools/release-material.py" "$directory"
 if [[ -z "$identity" ]]; then
   # "  1) <SHA-1> "Developer ID Application: <name> (<team>)" (<problem>)".
   identities="$(security find-identity -p codesigning ${FUZE_SIGNING_KEYCHAIN:+"$FUZE_SIGNING_KEYCHAIN"} \
@@ -104,5 +105,6 @@ xattr -cr "$app"
 # 4-5.
 sign_application "$app" "$identity" "$work/application.entitlements" "$work/extension.entitlements"
 bash "$FUZE_ROOT/tools/check-bundle.sh" "$app" --signed --team "$team"
+/usr/bin/python3 -I "$FUZE_ROOT/tools/release-material.py" "$directory" --resigned
 fuze_log "Signed $app with certificate $identity"
 fuze_log "Next: tools/notarize-macos.sh $directory"

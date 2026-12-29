@@ -65,13 +65,16 @@ void main() {
           ..connected = true
           ..protectionActive = true;
         final store = audit.ProbeStore()..selectionGate = Completer<void>();
-        final controller = audit.makeController(wg: wg, store: store)
+        var registrations = 0;
+        final api = audit.ProbeApi()..onRegister = () => registrations++;
+        final controller = audit.makeController(wg: wg, store: store, api: api)
           ..profile = audit.account
           ..currentDeviceId = audit.device.deviceId
           ..devices = [audit.device]
           ..locations = [audit.source, audit.target]
           ..selectedLocation = audit.source
           ..realDeviceLocation = audit.source
+          ..tunnelLocationId = audit.source.id
           ..activeProtocol = VpnProtocol.wireGuard
           ..vpnStatus = VpnStatus.connected;
         addTearDown(controller.dispose);
@@ -81,11 +84,15 @@ void main() {
           await Future<void>.delayed(Duration.zero);
         }
         expect(store.selectionWriteStarted, isTrue);
-        expect(wg.connected, isFalse);
+        // The source stays live until the destination is durable. WFP
+        // protects it throughout the write, including a failed write.
+        expect(wg.connected, isTrue);
         expect(wg.protectionActive, isTrue);
-        expect(wg.suspendCalls, 1);
+        expect(controller.tunnelLocationId, audit.source.id);
+        expect(wg.suspendCalls, 0);
         expect(wg.disconnectCalls, 0);
-        expect(wg.prepareCalls, 1);
+        expect(wg.prepareCalls, 0);
+        expect(registrations, 0);
         if (failPersistence) {
           store.selectionGate!.completeError(
             StateError('Local storage failed'),
@@ -95,10 +102,15 @@ void main() {
         }
         await changing;
         expect(wg.protectionActive, isTrue);
-        expect(
-          controller.vpnStatus,
-          failPersistence ? VpnStatus.blocked : VpnStatus.connected,
-        );
+        expect(wg.connected, isTrue);
+        expect(wg.suspendCalls, failPersistence ? 0 : 1);
+        expect(wg.disconnectCalls, 0);
+        expect(wg.prepareCalls, failPersistence ? 0 : greaterThanOrEqualTo(1));
+        expect(registrations, failPersistence ? 0 : 1);
+        final expected = failPersistence ? audit.source : audit.target;
+        expect(controller.selectedLocation, expected);
+        expect(controller.tunnelLocationId, expected.id);
+        expect(controller.vpnStatus, VpnStatus.connected);
         expect(controller.requiresExplicitDisconnect, isTrue);
       },
     );

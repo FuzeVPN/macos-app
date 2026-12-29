@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	xnet "github.com/xtls/xray-core/common/net"
@@ -40,19 +41,47 @@ func TestStealthDialerRejectsInvalidTargetsAndLimits(t *testing.T) {
 // these documentation addresses.
 func TestStealthTargetNeedsAnIPv6Route(t *testing.T) {
 	ipv4, ipv6 := netip.MustParseAddrPort("192.0.2.1:443"), netip.MustParseAddrPort("[2001:db8::1]:443")
-	loopback := loopbackIndex(t)
-	started := time.Now()
-	if newTarget(ipv6, 1, loopback).reachable() {
-		t.Fatal("the loopback interface reaches an IPv6 entry")
-	}
-	if took := time.Since(started); took > time.Second {
-		t.Fatalf("the refusal took %v", took)
-	}
-	for _, target := range []*stealthTarget{newTarget(ipv6, 1, 0), newTarget(ipv4, 1, loopback)} {
-		if !target.reachable() {
-			t.Fatalf("%v was refused on interface %d", target.remote, target.path.Load().index)
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			remote     netip.AddrPort
+			index      uint32
+			ip         string
+			checkRoute bool
+			hasRoute   bool
+			want       bool
+		}{
+			{ipv6, 5, "::1", false, true, false},
+			{ipv6, 5, "fe80::1", false, true, false},
+			{ipv6, 5, "2001:db8::2", true, true, true},
+			{ipv6, 5, "fd12:3456::2", true, false, false},
+			{ipv6, 5, "unavailable", true, true, true},
+			{ipv6, 0, "", false, false, true},
+			{ipv4, 5, "", false, false, true},
+		} {
+			lookedUp, checkedRoute := false, false
+			target := newTarget(tc.remote, 1, tc.index)
+			started := time.Now()
+			got := target.reachableVia(func(index int) ([]net.Addr, error) {
+				lookedUp = true
+				if index != int(tc.index) {
+					t.Fatalf("unexpected interface %d", index)
+				}
+				if tc.ip == "unavailable" {
+					return nil, syscall.ENXIO
+				}
+				return []net.Addr{&net.IPNet{IP: net.ParseIP(tc.ip)}}, nil
+			}, func(path *entryPath) bool {
+				checkedRoute = true
+				return path.index == tc.index && tc.hasRoute
+			})
+			if got != tc.want || lookedUp != (tc.ip != "") || checkedRoute != tc.checkRoute {
+				t.Errorf("%+v: reachable %v, lookup %v, route check %v", tc, got, lookedUp, checkedRoute)
+			}
+			if took := time.Since(started); !got && took > time.Second {
+				t.Fatalf("the refusal took %v", took)
+			}
 		}
-	}
+	})
 	for text, want := range map[string]bool{
 		"2001:db8::2/64": true, "fd12:3456::2/64": true, "fe80::1/64": false, "::1/128": false,
 		"192.168.1.2/24": false, "169.254.7.7/16": false,
@@ -65,6 +94,17 @@ func TestStealthTargetNeedsAnIPv6Route(t *testing.T) {
 			t.Errorf("wrong answer for an interface with %s", text)
 		}
 	}
+}
+
+// Exercise the real interface separately: OS enumeration latency varies with
+// the host. A verbose run with -count=N records each observation.
+func TestStealthLoopbackRejectsIPv6Entry(t *testing.T) {
+	target := newTarget(netip.MustParseAddrPort("[2001:db8::1]:443"), 1, loopbackIndex(t))
+	started := time.Now()
+	if target.reachable() {
+		t.Fatal("the loopback interface reaches an IPv6 entry")
+	}
+	t.Logf("loopback IPv6 route check: %v", time.Since(started))
 }
 
 func TestStealthDialerWithoutRelayRefuses(t *testing.T) {

@@ -189,29 +189,51 @@ builds the universal application. The Flutter embedding phase signs
 script then signs again, from the inside out, every framework and library in
 `Contents/Frameworks`, the system extension and the application, with the
 certificate that signed the application, `--timestamp`, `--options runtime` and
-the entitlements Xcode produced (any `get-task-allow` removed). It verifies
-the result with `tools/check-bundle.sh --signed`:
+the entitlements Xcode produced (any `get-task-allow` removed). The build
+runs `tools/check-bundle.sh --signed` to verify the result.
 
-- the extension was built with OpenVPN (`FuzeOpenVpnEnabled` in its
-  Info.plist);
-- `codesign --verify --deep --strict` of the application;
-- for the application and the extension: a Developer ID Application
-  authority, the hardened runtime flag, a secure timestamp, the expected
-  Team ID and an embedded provisioning profile;
-- for every nested framework and library: a Developer ID Application
-  authority of the same team and a secure timestamp;
-- the entitlements: `com.apple.developer.system-extension.install` in the
-  application, `packet-tunnel-provider-systemextension` and the application
-  group `<Team ID>.com.fuzevpn.mac` in both, an extension
-  `NEMachServiceName` of `<Team ID>.com.fuzevpn.mac.tunnel`, and no
-  `get-task-allow`;
-- the same version and build number in the application and the extension;
-- `lipo -archs` gives `arm64 x86_64` and `LC_BUILD_VERSION` gives `minos 13.0`
-  for both architectures of both executables.
+- The extension includes OpenVPN (`FuzeOpenVpnEnabled` in its Info.plist).
+- The application passes `codesign --verify --deep --strict`.
+- Both bundles carry a Developer ID Application signature with the hardened
+  runtime, a secure timestamp and the same expected Team ID. Each embedded
+  distribution profile must still be valid for its bundle, team and signing
+  certificate.
+- Every nested framework and library has a Developer ID Application
+  signature from the same team and a secure timestamp.
+- The signed entitlements match the release file and provisioning profile
+  of each target. The check rejects additional restricted entitlements.
+  Only the application requests
+  `com.apple.developer.system-extension.install`. Both targets request
+  `packet-tunnel-provider-systemextension` and share the application group
+  `<Team ID>.com.fuzevpn.mac`. The extension uses
+  `<Team ID>.com.fuzevpn.mac.tunnel` for `NEMachServiceName`. Neither target
+  has `get-task-allow`.
+- The application and the extension have the same version and build number.
+- The application and tunnel executables have execute permission. The
+  application contains `App.framework` and `FlutterMacOS.framework`. Every
+  embedded Mach-O binary has both `arm64` and `x86_64` slices. The executable
+  of each target requires macOS 13.0 on both architectures. Dependencies may
+  also support older versions. Each slice must resolve its required local
+  libraries through the executable, loader or runpaths. Weak loads are
+  optional and system libraries can reside in the dyld shared cache.
 
-It then writes `dist/macos/<version>/FuzeVPN.app`, the signed DMG (with the
-`Licenses` folder described in [distribution](distribution.md)) and
-`SHA256SUMS`.
+The build checks the version, build number and Git revision in the new
+application. It writes `FuzeVPN.app`, a snapshot of the
+[`Licenses` folder](distribution.md), `release-material.json`, the signed
+DMG and `SHA256SUMS` to `dist/macos/<version>/`. The manifest records the
+checksums of the main executables, notices and OpenVPN source archive.
+The ZIP uses the commit time in UTC and includes the commit ID. The export
+ignores user and system Git attributes. At build time and on each subsequent
+verification, the script checks the full list of archive entries and the bytes
+of each file against the committed OpenVPN tree. If Git omits a source file
+or changes its contents, check the export rules in `.git/info/attributes`
+and the repository's `.gitattributes` files before rebuilding.
+
+The manifest also records how the native build obtained vcpkg. Signing,
+packaging a signed build and notarization require `vcpkg_tool` to be
+`source`. If an unsigned build used the prebuilt tool or its manifest lacks
+the field, rebuild with `FUZE_VCPKG_TOOL` unset. Keep the whole directory
+until notarization finishes. Only the DMG and `SHA256SUMS` are published.
 
 ## Notarize and staple
 
@@ -224,7 +246,9 @@ tools/notarize-macos.sh "dist/macos/$version" --team <Team ID>
 
 `tools/notarize-macos.sh`:
 
-1. checks the signatures again;
+1. checks the signatures again and verifies the revision and the notices
+   against the original build. Move any unrelated DMG out of this directory
+   first, including a previous unsigned package;
 2. submits the application (zipped with `ditto`) with
    `xcrun notarytool submit`, waits for the result, keeps the log in
    `build/notarization/`, fails unless the status is `Accepted`, then staples
@@ -243,7 +267,8 @@ Notarization usually takes minutes, but Apple holds some submissions for hours
 or days, more often the first ones of an application. The script waits 2 hours
 for each of the two submissions; give the first release more, with
 `--timeout 48h`. When the time is up, or after an interruption, the submission
-goes on at Apple: leave `dist/macos/<version>` as it is and run the same
+goes on at Apple: leave `dist/macos/<version>` as it is, check out the
+original build commit if necessary, and run the same
 command again later with the identifier that the script printed (also listed by
 `xcrun notarytool history`):
 
@@ -251,8 +276,15 @@ command again later with the identifier that the script printed (also listed by
 tools/notarize-macos.sh "dist/macos/$version" --team <Team ID> --resume <submission ID>
 ```
 
-Nothing is built, signed or submitted twice. Signing the application again, on
-the other hand, needs a new submission.
+The directory now includes `notarization-receipt.json`. It binds the active
+submission ID to this build, its manifest and its submitted contents. Use
+the latest ID. The script checks the receipt before resuming and after the
+wait. It staples a copy of the application, validates the ticket and saves
+both checksums before exchanging the two bundles atomically. An interruption
+between that exchange and the DMG submission can resume from the application
+ID. The script also staples a copy of the DMG and records its new checksum
+before replacing the original. A missing receipt or another build requires
+a new submission.
 
 ## Test before publication
 
@@ -304,8 +336,8 @@ the dependencies (vcpkg, OpenSSL, Go modules, Xcode phases) runs only there:
 
 1. checks that the tag matches `pubspec.yaml`;
 2. selects the pinned Xcode and runs the strict bootstrap;
-3. runs `tools/build-macos.sh --unsigned --no-dmg` and hands the application
-   and the notices of its native engines over as a workflow artifact. Like the
+3. runs `tools/build-macos.sh --unsigned --no-dmg` and hands the application,
+   the frozen notices and the manifest over as a workflow artifact. Like the
    unsigned DMG of Source checks, that build cannot start a tunnel.
 
 **Sign, notarize and staple** runs in the protected **release** environment,

@@ -26,6 +26,7 @@ var engine struct {
 	tunnel         *tunnel
 	tunnelHandle   int32
 	tunnelStarting bool
+	tunnelStopping bool // the handle is gone but the device still owns its utun
 
 	stealth         *stealthInstance
 	stealthHandle   int32
@@ -87,7 +88,7 @@ func tunnelStart(kind tunnelKind, fd int32, data []byte, boundIf uint32) int32 {
 	defer config.wipe()
 
 	engine.Lock()
-	if engine.tunnel != nil || engine.tunnelStarting {
+	if engine.tunnel != nil || engine.tunnelStarting || engine.tunnelStopping {
 		engine.Unlock()
 		return codeBusy
 	}
@@ -131,10 +132,12 @@ func tunnelStart(kind tunnelKind, fd int32, data []byte, boundIf uint32) int32 {
 	}
 	if handle >= 0 {
 		engine.tunnel, engine.tunnelHandle = t, handle
+	} else {
+		engine.tunnelStopping = true
 	}
 	engine.Unlock()
 	if handle < 0 {
-		t.stop()
+		finishTunnelStop(t)
 	}
 	return handle
 }
@@ -202,8 +205,18 @@ func tunnelStop(handle int32) {
 		return
 	}
 	engine.tunnel = nil
+	engine.tunnelStopping = true
 	engine.Unlock()
+	finishTunnelStop(t)
+}
+
+// Keep the tunnel slot reserved until the duplicate descriptor is closed.
+// Neither the device nor its pending questions need the registry lock.
+func finishTunnelStop(t *tunnel) {
 	t.stop()
+	engine.Lock()
+	engine.tunnelStopping = false
+	engine.Unlock()
 }
 
 // stealthStart returns the relay handle and its loopback UDP port. It
@@ -323,11 +336,16 @@ func splitRoute(handle int32, text string) int32 {
 	if err != nil || address.Zone() != "" {
 		return codeInvalidConfig
 	}
-	gate := lookupSplit(handle)
-	if gate == nil {
+	// An include map can be reopened under a different handle. Check and
+	// reserve together so a late call cannot touch the new settings.
+	engine.Lock()
+	defer engine.Unlock()
+	if engine.split == nil || engine.splitHandle != handle {
 		return codeUnknownHandle
 	}
-	gate.route(address)
+	if !engine.split.route(address) {
+		return codeExhausted
+	}
 	return codeOK
 }
 
@@ -362,9 +380,16 @@ func splitNext(handle int32, timeout time.Duration) (string, int32) {
 }
 
 func splitDone(handle, result int32) int32 {
-	gate := lookupSplit(handle)
-	if gate == nil {
+	engine.Lock()
+	gate := engine.split
+	if gate == nil || engine.splitHandle != handle {
+		engine.Unlock()
 		return codeUnknownHandle
+	}
+	if _, include := gate.(*splitMap); include {
+		defer engine.Unlock() // as for splitRoute, serialize with reopen
+	} else {
+		engine.Unlock() // an exclude gate can block while delivering answers
 	}
 	gate.done(result)
 	return codeOK
@@ -398,13 +423,16 @@ func stopAll() {
 	engine.epoch++
 	t, instance, gate := engine.tunnel, engine.stealth, engine.split
 	engine.tunnel, engine.stealth, engine.split = nil, nil, nil
+	if t != nil {
+		engine.tunnelStopping = true
+	}
 	engine.splitMap, engine.splitMapConfig = nil, nil
 	engine.Unlock()
 	if gate != nil {
 		gate.close()
 	}
 	if t != nil {
-		t.stop()
+		finishTunnelStop(t)
 	}
 	if instance != nil {
 		instance.stop()

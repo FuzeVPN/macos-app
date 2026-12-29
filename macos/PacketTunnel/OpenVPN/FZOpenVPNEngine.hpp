@@ -16,12 +16,53 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "FZOpenVPNFailure.hpp"
 #include "FZSplitTunnelPolicy.hpp"
 
 namespace fuzevpn::ovpn {
+
+// Protected by the packet bridge mutex. The system permits one outstanding
+// read, which cannot be cancelled. It may span a transport reconnect but
+// never a session change. Core writes belong to a single socketpair.
+class OpenVpnBridgeSession {
+  public:
+    enum class Batch { discard, hold, forward };
+
+    std::uint64_t Attach(std::uint64_t generation) {
+        attached_ = true;
+        generation_ = generation;
+        return ++socket_;
+    }
+
+    void Detach(bool session_over) {
+        attached_ = false;
+        if (session_over) ++session_;
+    }
+
+    bool CurrentSocket(std::uint64_t socket) const { return attached_ && socket == socket_; }
+    bool CurrentEngine(std::uint64_t generation) const { return attached_ && generation == generation_; }
+
+    std::optional<std::uint64_t> BeginRead() {
+        if (!attached_ || reading_) return std::nullopt;
+        reading_ = true;
+        return session_;
+    }
+
+    Batch CompleteRead(std::uint64_t session) {
+        if (!std::exchange(reading_, false) || session != session_) return Batch::discard;
+        return attached_ ? Batch::forward : Batch::hold;
+    }
+
+  private:
+    std::uint64_t socket_ = 0;
+    std::uint64_t generation_ = 0;
+    std::uint64_t session_ = 0;
+    bool attached_ = false;
+    bool reading_ = false;
+};
 
 // Zeroes memory in a way the optimizer cannot drop.
 inline void SecureZero(void *data, std::size_t size) noexcept {
@@ -142,13 +183,14 @@ class Platform {
     // Binds a transport socket of Core to the physical interface.
     virtual void ProtectSocket(int descriptor, bool ipv6) = 0;
     // New packet bridge for the settings last applied; Core's descriptor or -1.
-    virtual int AttachPacketBridge() = 0;
+    virtual int AttachPacketBridge(std::uint64_t generation) = 0;
     // Stops the packet bridge, for good or until Core has reconnected.
     // Idempotent.
     virtual void DetachPacketBridge(bool session_over) = 0;
     // Core reconnecting (false) or connected again (true) after a success.
     virtual void PeerHealthChanged(bool healthy) = 0;
-    // The worker of a successful attempt ended without a stop request.
+    // Unexpected end of a committed attempt, or a rejected push even
+    // during startup or stop. Called on the worker before it is joined.
     virtual void EngineEnded(const std::string &code, std::uint64_t generation) = 0;
 };
 
@@ -183,12 +225,13 @@ class Engine {
     // Windows RunOpenVpnConnectAttempt on the macOS machine. Blocks for at
     // most the 25 s connection deadline plus two 20 s stop bounds.
     // `private_key_pem` is consumed and wiped. An invalid profile leaves the
-    // previous engine running. `will_start` runs once the profile is valid
-    // and the previous engine stopped, or its stop timed out (the Windows
-    // PrepareProtection step); returning false fails the attempt with
+    // previous engine running. `will_stop` runs after validation, before
+    // detaching the old bridge. `will_start` follows a confirmed stop
+    // (the Windows PrepareProtection step). Returning false fails with
     // network_protection_failed.
     Outcome Connect(const ActivationInput &activation, std::string *private_key_pem,
-                    const std::function<bool()> &cancel_requested, const std::function<bool()> &will_start);
+                    const std::function<bool()> &cancel_requested, const std::function<void()> &will_stop,
+                    const std::function<bool()> &will_start);
 
     // Full stop of the engine (20 s bound). False with openvpn_stop_timeout.
     bool Stop(std::string *failure_code);
@@ -199,7 +242,7 @@ class Engine {
     bool Connected() const;
     bool Running() const;
     bool TrafficStatistics(std::int64_t *received, std::int64_t *sent) const;
-    // Core reconnect(0) of the established session, also while Core is already
+    // Queue reconnect(0) for this worker, including while Core is already
     // reconnecting (network change, wake).
     void ReconnectTransport();
     // Re-applies the settings of the established tunnel (split-tunnel

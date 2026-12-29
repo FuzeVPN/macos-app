@@ -22,6 +22,8 @@ esac
 fuze_require xcrun
 
 core="$FUZE_ROOT/third_party/openvpn3-core"
+fuze_lock_native
+fuze_prepare_native_output "$FUZE_NATIVE_DIR" read
 for library in ssl crypto lz4 fmt; do
   [[ -f "$FUZE_NATIVE_DIR/lib/lib$library.a" ]] || fuze_die "lib$library.a is missing: run tools/build-native.sh"
 done
@@ -30,7 +32,7 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/fuzevpn-core-test.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 # The Core definitions of macos/PacketTunnel/Configs/PacketTunnel.xcconfig.
-xcrun --sdk macosx clang++ -std=c++20 -O1 -arch "$(uname -m)" \
+xcrun --sdk macosx clang++ -std=c++20 -O1 -arch "$(fuze_host_arch)" \
   "-mmacosx-version-min=$(fuze_deployment_target)" \
   -DUSE_OPENSSL=1 -DUSE_ASIO=1 -DASIO_STANDALONE=1 -DASIO_NO_DEPRECATED=1 -DHAVE_LZ4=1 \
   -DUSE_TUN_BUILDER=1 -DOPENVPN_CORE_API_VISIBILITY_HIDDEN=1 \

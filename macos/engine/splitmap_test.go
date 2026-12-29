@@ -424,7 +424,6 @@ func TestSplitMapHidesOtherRecords(t *testing.T) {
 		reply(dnsmessage.TypeCNAME, "www.example.com", recordCNAME("www.example.com", "cdn.net")),
 		reply(dnsTypeDNAME, "example.com", resource("example.com", &dnsmessage.UnknownResource{Type: dnsTypeDNAME, Data: []byte("\x03cdn\x03net\x00")})),
 		denied,
-		reply(typeA, "www.example.com", recordCNAME("www.example.com", "cdn.net")),
 		reply(dnsmessage.TypeSVCB, "_dns.resolver.arpa", recordHTTPS("_dns.resolver.arpa", "dns.vpn.net")),
 		reply(typeA, "use-application-dns.net", recordA("use-application-dns.net", "203.0.113.8")),
 		// Another name that leads to a covered one.
@@ -1062,13 +1061,16 @@ func TestSplitMapOverTCP(t *testing.T) {
 	if parts := segments(t, gate, local(6), framed(covered[:len(covered)-3])); len(parts[0]) != 0 {
 		t.Fatal("an unreadable message was delivered")
 	}
-	if len(receive(t, gate, tcpPacket(splitResolver, local(7), 1, 0x18, framed(other)))) != 0 {
-		t.Fatal("an unknown connection was delivered")
-	}
-	// Data that comes with the start of the connection is not read.
-	if len(receive(t, gate, tcpPacket(splitResolver, local(8), 1, 0x12, framed(covered)))) != 0 ||
-		len(receive(t, gate, tcpPacket(splitResolver, local(8), 2, 0x18, framed(other)))) != 0 {
+	// Data that comes with the start of the connection is not read. This
+	// connection and one without a SYN both get a reset without payload.
+	if len(receive(t, gate, tcpPacket(splitResolver, local(8), 1, 0x12, framed(covered)))) != 0 {
 		t.Fatal("a connection that starts with data was delivered")
+	}
+	for _, port := range []uint16{7, 8} {
+		got := receive(t, gate, tcpPacket(splitResolver, local(port), 2, 0x18, framed(other)))
+		if len(got) != 40 || got[33] != tcpRST || binary.BigEndian.Uint32(got[24:]) != 2 {
+			t.Fatal("an unknown connection did not receive an empty reset")
+		}
 	}
 }
 
@@ -1088,11 +1090,22 @@ func TestSplitMapTCPOrder(t *testing.T) {
 	if !deliver(start, other) || !deliver(start, other) || !deliver(next, nil) {
 		t.Fatal("a repeated segment was refused")
 	}
-	if deliver(start+1, append(other[1:], covered...)) {
-		t.Fatal("an overlap was delivered")
+	original := tcpPacket(splitResolver, splitClient, next, 0x18, covered)
+	first, repeated := receive(t, gate, original), receive(t, gate, original)
+	if len(first) != len(original) || bytes.Equal(first[40:], covered) || !bytes.Equal(first, repeated) {
+		t.Fatal("a retransmission did not repeat the rewritten data")
 	}
-	if !deliver(next, covered) || deliver(next, covered) {
-		t.Fatal("a rewritten segment came back as it was")
+	// A retransmission straddling old and new data ends the stream.
+	// A later retry starts at the receiver's actual next byte.
+	next += uint32(len(covered))
+	for _, step := range []struct {
+		position uint32
+		data     []byte
+	}{{next - 5, slices.Concat(covered[len(covered)-5:], other)}, {next, other}} {
+		got := receive(t, gate, tcpPacket(splitResolver, splitClient, step.position, 0x18, step.data))
+		if len(got) != 40 || got[33] != tcpRST || binary.BigEndian.Uint32(got[24:]) != step.position {
+			t.Fatal("an overlap was delivered or reset at the wrong byte")
+		}
 	}
 }
 

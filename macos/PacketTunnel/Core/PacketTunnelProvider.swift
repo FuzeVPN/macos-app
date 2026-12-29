@@ -51,16 +51,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
     private(set) var splitRangesUnrouted = false
     /// Told apart by every change of the owner's phase.
     private var sessionSerial: UInt64 = 0
+    /// Only this intermediate phase belongs to a spontaneous engine stop.
+    private var interruption = EngineHandoff.Interruption()
+    /// Also distinguishes two users taking turns on the same live session.
+    var mutationTarget: SessionMutation? {
+        didSet { localTrace.bind(mutationTarget) }
+    }
     var connectInFlight = false
     var pendingSerial = 0
-    private var planInForce = PlanInForce()
-    private(set) var appliedDns: [String] = []
-    /// Interface addresses of the last settings applied without error.
-    private(set) var appliedIpv4: [String] = []
-    private(set) var appliedIpv6: [String] = []
+    private var providerGeneration = UUID()
+    private(set) var planInForce = PlanInForce()
     private var cachedUtun: Int32 = -1
-    /// "wireguard" or "openvpn" while a cancellable request is served.
-    var cancellableFamily: String?
     /// stopTunnel began: nothing starts and nothing is written any more.
     var stopping = false
     /// The restore record is replayed until the application takes over.
@@ -87,15 +88,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
     override init() {
         let directory = ExtensionStorage.directory()
         localTrace = LocalTrace(directory: directory)
-        restoreRecord = RestoreRecord(directory: directory)
-        ledger = SessionLedger(directory: directory)
+        let files = RestoreSession(directory: directory)
+        restoreRecord = RestoreRecord(directory: directory, session: files)
+        ledger = SessionLedger(directory: directory, session: files)
         super.init()
         // A lookup or a relayed connection can outlive the provider, which macOS
         // releases after stopTunnel while the process goes on.
-        let resolver = DirectResolver(
-            interfaceIndex: { [weak self] in self?.physicalInterfaceIndex() ?? 0 },
-            interfaceName: { [weak self] in self?.pathObserver.current.interfaceName },
-            ipv6Only: { [weak self] in self?.pathObserver.isIpv6Only ?? false })
+        let resolver = DirectResolver(currentPath: { [weak self] in self?.pathObserver.resolverPath })
         self.resolver = resolver
         relay = ApiRelay(physicalInterface: { [weak self] in self?.pathObserver.physicalInterface })
         domainRoutes = SplitDomainRoutes()
@@ -109,7 +108,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
             sessionOwner: { [unowned self] in self.currentOwner },
             sessionPhase: { [unowned self] in self.currentPhase },
             isOpenVpnRunning: { [unowned self] in self.openVpn.isEngineRunning },
-            stopOpenVpn: { [unowned self] in self.stopController(self.openVpn) }
+            stopOpenVpn: { [unowned self] in self.openVpn.stopForHandoff() }
         ))
     }
 
@@ -135,17 +134,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
 
     func setOwner(_ newOwner: TunnelOwner) {
         stateLock.lock()
+        if owner != newOwner { planInForce.forget() }
         owner = newOwner
         stateLock.unlock()
     }
 
-    /// Stops one controller's engine and waits (bounded).
-    func stopController(_ controller: EngineController) {
-        let done = DispatchSemaphore(value: 0)
-        controller.stopEngine { done.signal() }
-        if done.wait(timeout: .now() + PacketTunnelProvider.stopTimeout) == .timedOut {
-            TunnelLog.provider.error("provider engine_stop_timeout")
-        }
+    /// Called with stateLock held, alongside the phase, owner and plan.
+    func confirmedProtection(_ protection: SessionProtection) -> TunnelAppliedProtection? {
+        guard !stopping else { return nil }
+        let configuration = protocolConfiguration
+        // The LAN exception is implemented by explicit excluded routes.
+        // A system-wide local exemption would bypass the acknowledged plan.
+        guard !configuration.excludeLocalNetworks else { return nil }
+        return planInForce.confirmed(protection, phase: phase, running: engineRunning,
+                                     includeAllNetworks: configuration.includeAllNetworks,
+                                     enforceRoutes: configuration.enforceRoutes)
     }
 
     // MARK: TunnelHost
@@ -191,37 +194,40 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
     /// them.
     func applyNetworkSettings(_ plan: RoutePlan, ifCurrent isCurrent: @escaping () -> Bool,
                               completion: @escaping (Error?) -> Void) {
+        stateLock.lock()
+        let generation = providerGeneration
+        stateLock.unlock()
         settingsQueue.async { [weak self] in
             guard let self = self, isCurrent() else {
                 completion(NSError(domain: TunnelIPC.errorDomain, code: Int(ECANCELED)))
                 return
             }
             self.stateLock.lock()
+            guard !self.stopping, generation == self.providerGeneration else {
+                self.stateLock.unlock()
+                completion(NSError(domain: TunnelIPC.errorDomain, code: Int(ECANCELED)))
+                return
+            }
             let begun = self.planInForce.begin(plan)
             self.stateLock.unlock()
             guard let number = begun else {
                 completion(nil)
                 return
             }
-            let answer = WireGuardWaitSlot<Error?>()
-            self.setTunnelNetworkSettings(RoutePlanner.networkSettings(plan)) { [weak self] error in
-                if error == nil, let self = self {
-                    self.stateLock.lock()
-                    if self.planInForce.accepted(plan, number: number) {
-                        self.appliedDns = plan.dnsServers ?? []
-                        self.appliedIpv4 = plan.ipv4.map { [$0.address] } ?? []
-                        self.appliedIpv6 = plan.ipv6.map { [$0.address] } ?? []
-                    }
-                    self.stateLock.unlock()
-                }
-                answer.fill(error)
+            let error = PlanInForce.waitForSettings(timeout: PacketTunnelProvider.settingsTimeout) { reply in
+                self.setTunnelNetworkSettings(RoutePlanner.networkSettings(plan)) { reply($0) }
             }
-            guard let result = answer.wait(timeout: PacketTunnelProvider.settingsTimeout) else {
-                TunnelLog.provider.error("provider settings_timeout")
-                completion(NSError(domain: TunnelIPC.errorDomain, code: Int(ETIMEDOUT)))
+            if let error = error {
+                if (error as NSError).code == Int(ETIMEDOUT) {
+                    TunnelLog.provider.error("provider settings_timeout")
+                }
+                completion(error)
                 return
             }
-            completion(result ?? nil)
+            self.stateLock.lock()
+            let accepted = !self.stopping && self.planInForce.accepted(plan, number: number)
+            self.stateLock.unlock()
+            completion(accepted ? nil : NSError(domain: TunnelIPC.errorDomain, code: Int(ECANCELED)))
         }
     }
 
@@ -300,7 +306,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
             return
         }
         sessionSerial &+= 1
-        if let newOwner = newOwner { owner = newOwner }
+        if let newOwner = newOwner, newOwner != owner {
+            planInForce.forget()
+            owner = newOwner
+        }
         phase = newPhase
         engineRunning = running
         if !running {
@@ -337,6 +346,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
         localTrace.record(area: area, event: event, code: code)
     }
 
+    /// The engine no longer owns the utun. Keep the drain stopped until
+    /// settlement on the work queue, but allow the API relay immediately.
+    func engineReleasedTunnel(owner stoppedOwner: TunnelOwner) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !stopping else { return }
+        interruption.withdraw(stopped: stoppedOwner, owner: owner, serial: &sessionSerial, phase: &phase,
+                              running: &engineRunning, healthy: &peerHealthy, unrouted: &splitRangesUnrouted)
+    }
+
     func engineDidStopUnexpectedly(owner stoppedOwner: TunnelOwner, error: TunnelError,
                                    ifCurrent isCurrent: @escaping () -> Bool) {
         TunnelLog.provider.error("provider engine_stopped \(error.code, privacy: .public)")
@@ -345,7 +364,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
         workQueue.async { [weak self] in
             guard let self = self, !self.isStopping, isCurrent() else { return }
             self.stateLock.lock()
-            let ended = self.owner == stoppedOwner && self.phase == .tunnel
+            let interrupted = self.interruption.pending(serial: self.sessionSerial, phase: self.phase)
+            let ended = self.owner == stoppedOwner && (self.phase == .tunnel || interrupted)
             if ended {
                 self.engineRunning = false
                 self.peerHealthy = nil
@@ -393,12 +413,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
     override func startTunnel(options startOptions: [String: NSObject]?,
                               completionHandler: @escaping (Error?) -> Void) {
         reopenAfterStop()
-        dropAbandonedRecord()
+        _ = currentRecord()
         let (persistedOwner, persistedProtection) = persistedConfiguration()
         // Decided before anything runs, so that a refused start starts
         // nothing and applies no network settings.
         let decision: OnDemandStart
         var request: TunnelRequest?
+        let startUser = startOptions?[TunnelIPC.startUserKey] as? String
         if let raw = startOptions?[TunnelIPC.startOptionKey] {
             guard let text = raw as? String, let data = text.data(using: .utf8),
                   let decoded = try? TunnelRequest.decode(data),
@@ -406,9 +427,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
                 completionHandler(TunnelError("invalid_request", details: ["stage": .string("start_options")]).nsError)
                 return
             }
-            if RestorePolicy.isAbandoned(
-                decoded, epoch: savedConfiguration?[TunnelIPC.configurationEpochKey] as? String,
-                released: persistedRelease()) {
+            let saved = savedConfiguration
+            localTrace.checkStart(decoded, user: startUser, saved: saved)
+            // A start already admitted by one desktop can arrive after a
+            // different desktop saved its manager. Manual takeovers and
+            // older runners use the existing release check.
+            let staleStart: Bool
+            if startOptions?[TunnelIPC.startUserKey] != nil {
+                staleStart = !SessionMutation.matchesStart(decoded, user: startUser, saved: saved)
+            } else {
+                staleStart = RestorePolicy.isAbandoned(
+                    decoded, epoch: saved?[TunnelIPC.configurationEpochKey] as? String,
+                    released: persistedRelease())
+            }
+            if staleStart {
                 refuseStart(RestorePolicy.startRequiresApp, completion: completionHandler)
                 return
             }
@@ -438,12 +470,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
             for controller in self.controllers { controller.defaultPathDidChange() }
             if current.satisfied { self.recoverAfterNetworkChange() }
         }
+        let transaction = restoreRecord.sessionID
         workQueue.async { [weak self, request] in
             guard let self = self else {
                 completionHandler(TunnelError("tunnel_failure").nsError)
                 return
             }
+            guard transaction == self.restoreRecord.sessionID else {
+                completionHandler(TunnelError("connection_cancelled").nsError)
+                return
+            }
             if let request = request {
+                let saved = self.savedConfiguration
+                self.localTrace.checkStart(request, user: startUser, saved: saved)
+                if let user = startUser,
+                   !SessionMutation.matchesStart(request, user: user, saved: saved) {
+                    self.refuseStart(RestorePolicy.startRequiresApp, completion: completionHandler)
+                    return
+                }
                 self.startWithRequest(request, completion: completionHandler)
             } else {
                 self.startOnDemand(decision, owner: persistedOwner, protection: persistedProtection,
@@ -457,11 +501,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
     /// last session left must not pass for the protection of this one; the
     /// engines were stopped with it, and nothing else is reset.
     private func reopenAfterStop() {
+        let sessionUser = savedConfiguration?[TunnelIPC.configurationUserKey] as? String
         stateLock.lock()
+        mutationTarget = sessionUser.map { SessionMutation(user: $0, generation: UUID().uuidString) }
         stopping = false
         replayPending = false
         startRefused = false
         restartAnnouncedAtMs = nil
+        providerGeneration = UUID()
         planInForce.forget()
         owner = .none
         phase = .standby
@@ -478,13 +525,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
     /// A restore record that the application gave up while no session ran to
     /// be told (RestorePolicy.isCurrent). An unreadable configuration says
     /// nothing about it.
-    private func dropAbandonedRecord() {
-        guard let saved = savedConfiguration, let record = restoreRecord.load(),
-              !RestorePolicy.isCurrent(record, epoch: saved[TunnelIPC.configurationEpochKey] as? String) else {
-            return
-        }
-        TunnelLog.provider.info("provider restore_record_abandoned")
-        restoreRecord.delete()
+    func currentRecord() -> RestoreRecord.Lookup {
+        guard let saved = savedConfiguration,
+              let user = saved[TunnelIPC.configurationUserKey] as? String, !user.isEmpty else { return .unavailable }
+        return restoreRecord.current(epoch: saved[TunnelIPC.configurationEpochKey] as? String, user: user)
     }
 
     /// A start without the user that the restore policy refuses: the
@@ -494,6 +538,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
     private func refuseStart(_ code: String, completion: @escaping (Error?) -> Void) {
         if code == RestorePolicy.stoppedOutsideApp {
             ledger.confirmRelease(marked: persistedRelease(), deleting: restoreRecord)
+            // This start acquired the files from the previous provider,
+            // including the duty to finish a user stop after its grace.
+            if let previous = ledger.load(), previous.state == .stopped,
+               let at = previous.atMs, RestorePolicy.releasedByUser(previous, boot: BootSession.current()) {
+                let now = MonotonicClock.nowMs()
+                let elapsed = now - min(now, at)
+                let grace = RestorePolicy.restartDurationMs
+                let remaining = grace - min(elapsed, grace)
+                DispatchQueue.global(qos: .utility).asyncAfter(
+                    deadline: .now() + .milliseconds(Int(remaining))
+                ) { [ledger = self.ledger, restoreRecord = self.restoreRecord] in
+                    ledger.confirmRelease(marked: false, deleting: restoreRecord)
+                }
+            }
         }
         stateLock.lock()
         startRefused = true
@@ -545,7 +603,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
         // The owner of the connection to restore: the saved one may be that
         // of a later attempt that never connected.
         let restoredOwner = decision == .replay
-            ? restoreRecord.load().flatMap { RestorePolicy.owner(ofRecord: $0.method) } : nil
+            ? currentRecord().request.flatMap { RestorePolicy.owner(ofRecord: $0.method) } : nil
         setOwner(restoredOwner ?? persistedOwner)
         if let error = enterStandbyAndWait() {
             completion(error.nsError)
@@ -628,12 +686,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
 
     /// Replays the restore record, with the protection the session holds.
     private func replayRestoreRecord() {
-        guard let record = restoreRecord.load() else {
+        let record: TunnelRequest
+        switch currentRecord() {
+        case .found(let current):
+            record = current
+        case .unavailable:
+            // Retry storage failures just like network failures. The same
+            // generation check runs again on the bytes successfully read.
+            recoverySchedule.attemptStarted(nowMs: MonotonicClock.nowMs())
+            stateLock.lock()
+            replayInFlight = false
+            let retry = replayPending && !stopping
+            stateLock.unlock()
+            if retry { scheduleRecovery(afterMs: recoverySchedule.delayAfterFailure()) }
+            return
+        case .invalid, .missing:
             endReplay()
             return
         }
         recoverySchedule.attemptStarted(nowMs: MonotonicClock.nowMs())
-        localTrace.record(area: "broker", event: "restore_started")
         var failure: TunnelError?
         processSerial(RestorePolicy.replay(of: record, protection: options.current.arguments),
                       acceptedBefore: true) { reply in
@@ -695,7 +766,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
 
     /// providerConfiguration as the application saved it last. Read when
     /// needed: NE updates protocolConfiguration when the application saves.
-    private var savedConfiguration: [String: Any]? {
+    var savedConfiguration: [String: Any]? {
         (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
     }
 
@@ -793,8 +864,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
             domainRoutes.clear()
             domainRoutes.forget()
             pathObserver.stop()
-            // Nothing written since the seal; a release keeps no record.
-            if released { restoreRecord.delete() }
+            // A worker can report a rejected push while stopping. Its
+            // cleanup on workQueue may still be behind a settings wait.
+            // Finish it before macOS can start another provider.
+            restoreRecord.finishStop(released: released)
             localTrace.stage("shutdown_complete")
             completionHandler()
         }

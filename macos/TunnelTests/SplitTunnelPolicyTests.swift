@@ -197,6 +197,25 @@ final class SplitTunnelPolicyTests: XCTestCase {
         XCTAssertEqual(full.learned, learned)
     }
 
+    func testOnlySteerableAddressesOfAMixedBatchNeedRoom() throws {
+        var context = try excluding()
+        context.policy = try XCTUnwrap(SplitTunnelPolicy.decode(
+            mode: "exclude", ranges: ["198.51.100.0/24"], domains: ["example.org"], allowLan: false))
+        let learned = (0..<SplitDomainRoutes.maximumTotal).map { IpPrefix.make("203.0.\($0 / 256).\($0 % 256)") }
+        let candidates = learned.prefix(32).map { $0.addressText }
+        let covered = (1...31).map { "198.51.100.\($0)" }
+        let fresh = IpPrefix.make("203.0.113.1")
+        for spare in [0, 1] {
+            let current = Array(learned.dropLast(spare))
+            let change = SplitDomainRoutes.change(
+                current, adding: covered + [fresh.addressText],
+                dropping: Array(candidates.dropLast(spare)), context: context)
+            XCTAssertEqual(change.added, [fresh])
+            XCTAssertEqual(change.learned, Array(current.dropFirst(1 - spare)) + [fresh])
+            XCTAssertFalse(change.full)
+        }
+    }
+
     /// A reconnection starts with the excluded addresses of the previous
     /// tunnel: finding them again would change the settings once more.
     func testTheNextTunnelOfTheSessionKeepsTheExcludedAddresses() throws {
@@ -285,6 +304,34 @@ final class SplitTunnelPolicyTests: XCTestCase {
         XCTAssertEqual(resolvers.asked.count, 3)
     }
 
+    /// The provider announced 1024 different routes before four refused
+    /// settings. A new IPv4 address must still fit in the engine's table.
+    func testFailedIncludeApplicationsReleaseReservations() throws {
+        let names = (1...16).map { "n\($0).example.org" }
+        let resolvers = Resolvers { number, _, query in
+            let round = (number - 1) / 16 + 1
+            let domain = (number - 1) % 16 + 1
+            let addresses = (1...16).map { "203.\(round).\(domain).\($0)" }
+            return DnsReply.make(query, addresses)
+        }
+        let context = try including(names, resolvers, ipv4Only: true)
+        let routes = SplitDomainRoutes()
+        XCTAssertTrue(routes.open(context.policy, resolvers: context.vpnDns))
+        defer { routes.clear() }
+        var calls = 0
+        for round in 1...5 {
+            let applied = routes.resolve(context, deadline: MonotonicClock.nowMs() + 10_000) {
+                calls += 1
+                XCTAssertEqual(routes.prefixes.count, 256)
+                return round == 5
+            }
+            XCTAssertEqual(applied, round == 5)
+            XCTAssertEqual(routes.prefixes.count, applied ? 256 : 0)
+        }
+        XCTAssertEqual(calls, 5)
+        XCTAssertTrue(routes.prefixes.contains(IpPrefix.make("203.5.1.1")))
+    }
+
     func testANameWithoutAnAnswerCostsTheOthersNothing() throws {
         let resolvers = Resolvers { _, _, query in
             DnsReply.name(query) == "silent.example.org" ? nil : DnsReply.make(query, ["198.51.100.9"])
@@ -308,6 +355,35 @@ final class SplitTunnelPolicyTests: XCTestCase {
         // Only the questions asked before the first one failed.
         XCTAssertLessThanOrEqual(
             resolvers.asked.filter { $0.resolver == "10.8.0.1" }.count, SplitDomainRoutes.maximumWorkers)
+    }
+
+    func testAnUnfinishedAliasChainGoesToTheNextResolver() throws {
+        for attempts in [1, 2, 8] {
+            let resolvers = Resolvers { number, resolver, query in
+                if resolver == "10.8.0.2" { return DnsReply.make(query, ["198.51.100.9"]) }
+                // A self-reference, a cycle across two replies, then an
+                // incomplete chain that reaches the query limit.
+                let target = attempts < 8 && number == attempts ? "example.org" : "n\(number).example.net"
+                return DnsReply.alias(query, to: target)
+            }
+            let context = try including(["example.org"], resolvers, vpnDns: ["10.8.0.1", "10.8.0.2"],
+                                        ipv4Only: true)
+            XCTAssertEqual(resolve(context), ["198.51.100.9"])
+            let expected = Array(repeating: "10.8.0.1", count: attempts) + ["10.8.0.2"]
+            XCTAssertEqual(resolvers.asked.map { $0.resolver }, expected)
+        }
+    }
+
+    func testATerminalAliasDoesNotAskAnotherResolver() throws {
+        for code: UInt8 in [0, 3] {
+            let resolvers = Resolvers { number, _, query in
+                number == 1 ? DnsReply.alias(query, to: "other.example.net") : DnsReply.make(query, [], code: code)
+            }
+            let context = try including(["example.org"], resolvers, vpnDns: ["10.8.0.1", "10.8.0.2"],
+                                        ipv4Only: true)
+            XCTAssertEqual(resolve(context), [])
+            XCTAssertEqual(resolvers.asked.map { $0.resolver }, ["10.8.0.1", "10.8.0.1"])
+        }
     }
 
     func testANameThatDoesNotExistIsAnAnswer() throws {
@@ -343,6 +419,151 @@ final class SplitTunnelPolicyTests: XCTestCase {
         })
         wait(for: [applied], timeout: 10)
         XCTAssertEqual(resolvers.asked.count, 2 * SplitDomainRoutes.maximumAttempts + 1)
+    }
+
+    func testIncludedNameContinuesAcrossAllEightResolvers() throws {
+        let servers = (1...8).map { "10.8.0.\($0)" }
+        for (answerAt, cutAfter) in [(8, 0), (8, 2), (11, 0)] {
+            let expected = (0..<answerAt).map { servers[$0 % servers.count] }
+            var now: UInt64 = 0
+            let resolvers = Resolvers { number, server, query in
+                if number == cutAfter { now = 6000 }
+                if number >= answerAt && server == expected.last {
+                    return DnsReply.make(query, ["198.51.100.9"])
+                }
+                return cutAfter == 0 ? DnsReply.make(query, [], code: 2) : nil
+            }
+            var context = try including(["example.org"], resolvers, vpnDns: servers, ipv4Only: true)
+            context.nowMs = { now }
+            var budgets: [UInt64] = []
+            context.exchange = { server, query, deadline in
+                budgets.append(deadline - now)
+                return resolvers.exchange(server, query, deadline)
+            }
+            let routes = SplitDomainRoutes()
+            routes.laterDelaysMs = [1, 1, 60_000]
+            XCTAssertTrue(routes.open(context.policy, resolvers: servers))
+            defer { routes.clear() }
+            routes.resolve(context, deadline: 6000, apply: {
+                XCTFail("the first round cannot reach the last resolver")
+                return false
+            })
+            let firstCount = cutAfter == 0 ? SplitDomainRoutes.maximumAttempts : cutAfter
+            XCTAssertEqual(resolvers.asked.map { $0.resolver }, Array(servers.prefix(firstCount)))
+            let applied = expectation(description: "address after \(answerAt) questions")
+            routes.follow(context, apply: {
+                applied.fulfill()
+                return true
+            })
+            wait(for: [applied], timeout: 10)
+            XCTAssertEqual(routes.prefixes, [IpPrefix.make("198.51.100.9")])
+            XCTAssertEqual(resolvers.asked.map { $0.resolver }, expected)
+            XCTAssertEqual(budgets.dropFirst(firstCount).first, SplitDomainRoutes.firstAttemptMs)
+        }
+    }
+
+    func testDeadlineBeforeExchangeDoesNotSkipAResolver() throws {
+        let servers = (1...8).map { "10.8.0.\($0)" }
+        var now: UInt64 = 0
+        var stopAfterDequeue = false
+        let resolvers = Resolvers { number, server, query in
+            if number == 1 { stopAfterDequeue = true }
+            return server == servers[1] ? DnsReply.make(query, ["198.51.100.9"]) : nil
+        }
+        var context = try including(["example.org"], resolvers, vpnDns: servers, ipv4Only: true)
+        context.nowMs = {
+            // Enough time to claim a second turn, none left to send its query.
+            let observed = now
+            if stopAfterDequeue {
+                now = 6000
+                stopAfterDequeue = false
+            }
+            return observed
+        }
+        let routes = SplitDomainRoutes()
+        routes.laterDelaysMs = [1, 60_000]
+        XCTAssertTrue(routes.open(context.policy, resolvers: servers))
+        defer { routes.clear() }
+        routes.resolve(context, deadline: 6000, apply: { false })
+        XCTAssertEqual(resolvers.asked.map { $0.resolver }, [servers[0]])
+        let applied = expectation(description: "second resolver")
+        routes.follow(context, apply: {
+            applied.fulfill()
+            return true
+        })
+        wait(for: [applied], timeout: 10)
+        XCTAssertEqual(resolvers.asked.map { $0.resolver }, Array(servers.prefix(2)))
+        XCTAssertEqual(routes.prefixes, [IpPrefix.make("198.51.100.9")])
+    }
+
+    func testRefusedRouteKeepsIndependentResolverPositionsForAAndAAAA() throws {
+        let servers = (1...8).map { "10.8.0.\($0)" }
+        var counts: [Bool: Int] = [:]
+        let resolvers = Resolvers { _, _, query in
+            let ipv6 = DnsReply.asksIpv6(query)
+            counts[ipv6, default: 0] += 1
+            guard counts[ipv6, default: 0] >= (ipv6 ? 9 : 5) else { return nil }
+            return DnsReply.make(query, ["198.51.100.9", "2001:db8::9"])
+        }
+        let context = try including(["example.org"], resolvers, vpnDns: servers)
+        let routes = SplitDomainRoutes()
+        routes.laterDelaysMs = [1, 1, 60_000]
+        XCTAssertTrue(routes.open(context.policy, resolvers: servers))
+        defer { routes.clear() }
+        routes.resolve(context, deadline: MonotonicClock.nowMs() + 10_000, apply: { false })
+        XCTAssertEqual(resolvers.asked.count, 8)
+        let applied = expectation(description: "routes applied after one refusal")
+        var applications = 0
+        routes.follow(context, apply: { [weak routes] in
+            applications += 1
+            if applications == 1 {
+                XCTAssertEqual(routes?.prefixes, [IpPrefix.make("198.51.100.9")])
+                return false
+            }
+            applied.fulfill()
+            return true
+        })
+        wait(for: [applied], timeout: 10)
+        XCTAssertEqual(applications, 2)
+        XCTAssertEqual(routes.prefixes.map { $0.addressText }.sorted(), ["198.51.100.9", "2001:db8::9"])
+        let a = resolvers.asked.filter { !$0.ipv6 }.map { $0.resolver }
+        let aaaa = resolvers.asked.filter { $0.ipv6 }.map { $0.resolver }
+        XCTAssertEqual(a, Array(servers.prefix(5)) + [servers[4]])
+        let first = try XCTUnwrap(aaaa.first)
+        let offset = try XCTUnwrap(servers.firstIndex(of: first))
+        XCTAssertEqual(aaaa, (0..<9).map { servers[(offset + $0) % servers.count] })
+    }
+
+    func testEachConcurrentNameAndFamilyReachesTheOnlyAnsweringResolver() throws {
+        let servers = (1...8).map { "10.8.0.\($0)" }
+        let names = (1...SplitTunnelPolicy.maximumDomains).map { "n\($0).example.org" }
+        let resolvers = Resolvers { _, server, query in
+            guard server == servers.last, let index = names.firstIndex(of: DnsReply.name(query)) else { return nil }
+            return DnsReply.make(query, ["198.51.100.\(index + 1)", "2001:db8::\(index + 1)"])
+        }
+        let context = try including(names, resolvers, vpnDns: servers)
+        let routes = SplitDomainRoutes()
+        routes.laterDelaysMs = [1, 60_000]
+        XCTAssertTrue(routes.open(context.policy, resolvers: servers))
+        defer { routes.clear() }
+        routes.resolve(context, deadline: MonotonicClock.nowMs() + 10_000, apply: { true })
+        let applied = expectation(description: "all remaining addresses applied in the second round")
+        routes.follow(context, apply: {
+            applied.fulfill()
+            return true
+        })
+        wait(for: [applied], timeout: 10)
+        XCTAssertEqual(routes.prefixes.count, names.count * 2)
+        let questions = resolvers.asked
+        for name in names {
+            for ipv6 in [false, true] {
+                let asked = questions.filter { $0.name == name && $0.ipv6 == ipv6 }.map { $0.resolver }
+                let first = try XCTUnwrap(asked.first)
+                // A question not yet started can skip a resolver that failed
+                // for others. Once started it must visit every following one.
+                XCTAssertEqual(asked, Array(servers.drop { $0 != first }), name)
+            }
+        }
     }
 
     /// The settings that hold all the traffic are replaced whatever the

@@ -7,6 +7,7 @@
 import Darwin
 import Foundation
 import Network
+import NetworkExtension
 import XCTest
 
 final class ApiRelayTests: XCTestCase {
@@ -136,6 +137,52 @@ final class ApiRelayTests: XCTestCase {
         XCTAssertEqual(targets.ordered, [])
     }
 
+    func testTheLastWorkingIpv4DoesNotOverrideAnIpv6OnlyPath() {
+        var targets = ApiRelayTargets()
+        let v4 = "198.51.100.1"
+        let v6 = "2001:db8::1"
+        let other = "2001:db8::2"
+        targets.replace(with: [v4, v6, other])
+        targets.failed(v6)
+        targets.answered(v4)
+        XCTAssertEqual(targets.ordered, [v4, other, v6])
+        targets.replace(with: [v6, v4, other])
+        XCTAssertEqual(targets.ordered, [other, v6, v4])
+        // An older stream can still answer after the refresh.
+        targets.answered(v4)
+        XCTAssertEqual(targets.ordered, [other, v6, v4])
+        targets.answered(v6)
+        XCTAssertEqual(targets.ordered, [v6, other, v4])
+        targets.replace(with: [v4, v6, other])
+        XCTAssertEqual(targets.ordered, [v6, v4, other])
+    }
+
+    func testIdleTimeoutFollowsElapsedTimeAcrossWallClockCorrections() {
+        for correction in [-600.0, 600.0] {
+            let start = Date(timeIntervalSinceReferenceDate: 43_200)
+            var clock = (wall: start, uptimeMs: UInt64(5_000))
+            var activity = ApiRelayActivity(nowMs: { clock.uptimeMs })
+            let silent = activity
+            func advance(_ ms: UInt64) {
+                clock.uptimeMs += ms
+                clock.wall.addTimeInterval(Double(ms) / 1000)
+            }
+            advance(1000)
+            clock.wall.addTimeInterval(correction)
+            advance(1000)
+            XCTAssertFalse(activity.idle, "request in flight at \(clock.wall)")
+            advance(3000)
+            activity.record()  // First reply at five seconds resets the timeout.
+            advance(55_000)
+            XCTAssertTrue(silent.idle, "a minute without a reply at \(clock.wall)")
+            XCTAssertFalse(activity.idle)
+            advance(4999)
+            XCTAssertFalse(activity.idle)
+            advance(1)
+            XCTAssertTrue(activity.idle, "a minute since the reply at \(clock.wall)")
+        }
+    }
+
     func testOnlyNumericAddressesStartTheRelay() {
         let relay = ApiRelay(physicalInterface: { nil })
         XCTAssertNil(relay.activePort)
@@ -216,6 +263,31 @@ final class ApiRelayTests: XCTestCase {
         XCTAssertEqual(api.dialed, ["192.0.2.1", "192.0.2.2", "192.0.2.2"])
     }
 
+    func testClosingAfterTheGreetingChangesOnlyTheNextConnection() throws {
+        let closes = try Server(closeAfterRead: true)
+        let answers = try Server()
+        let relay = ApiRelay(physicalInterface: { nil }, dial: { host in
+            "\(host)" == "192.0.2.1" ? closes.dial(host) : answers.dial(host)
+        })
+        defer { relay.deactivate(release: true) }
+        let addresses = ["192.0.2.1", "192.0.2.2"]
+        let (port, secret) = try activate(relay, addresses)
+        let first = try Client(port: port)
+        first.send(secret + apiHello + Array("request-one".utf8))
+        XCTAssertTrue(first.isClosed())
+        XCTAssertEqual(closes.dialed, ["192.0.2.1"])
+        XCTAssertEqual(answers.dialed, [], "the first stream must never be replayed")
+
+        // Dart refreshes the relay after a failure, even with the same DNS.
+        let (again, token) = try activate(relay, addresses)
+        let next = try Client(port: again)
+        let payload = apiHello + Array("request-two".utf8)
+        next.send(token + payload)
+        XCTAssertEqual(next.receive(payload.count), payload)
+        XCTAssertEqual(closes.dialed, ["192.0.2.1"])
+        XCTAssertEqual(answers.dialed, ["192.0.2.2"])
+    }
+
     /// Starts the relay as the application sees it: its port and its token.
     private func activate(_ relay: ApiRelay, _ addresses: [String]) throws -> (port: UInt16, token: [UInt8]) {
         let endpoint = try XCTUnwrap(relay.activate(addresses: addresses))
@@ -242,7 +314,7 @@ final class ApiRelayTests: XCTestCase {
         /// The address of the API that never answers.
         var silent: String?
 
-        init() throws {
+        init(closeAfterRead: Bool = false) throws {
             let parameters = NWParameters.tcp
             parameters.requiredLocalEndpoint = Network.NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
             listener = try NWListener(using: parameters)
@@ -254,7 +326,15 @@ final class ApiRelayTests: XCTestCase {
                 guard let self = self else { return }
                 self.connections.append(connection)
                 connection.start(queue: self.queue)
-                self.echo(connection)
+                if closeAfterRead {
+                    // Closing only after a read ensures TCP was already
+                    // ready and the relay has committed to this stream.
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { _, _, _, _ in
+                        connection.cancel()
+                    }
+                } else {
+                    self.echo(connection)
+                }
             }
             listener.start(queue: queue)
             guard ready.wait(timeout: .now() + 10) == .success else { throw SocketError(code: ETIMEDOUT) }
@@ -345,5 +425,132 @@ final class ApiRelayTests: XCTestCase {
             let size = recv(descriptor, &byte, 1, 0)
             return size == 0 || (size < 0 && errno == ECONNRESET)
         }
+    }
+}
+
+/// A stopped Stealth handle is detached before its old relay finishes
+/// closing. No system extension, interface or network socket is needed.
+private final class InterruptedWireGuardHost: TunnelHost {
+    var owner = TunnelOwner.stealth
+    var phase = TunnelPhase.tunnel
+    var running = true
+    var healthy: Bool? = true
+    var unrouted = false
+    var serial: UInt64 = 1
+    var interruption = EngineHandoff.Interruption()
+
+    func engineReleasedTunnel(owner stopped: TunnelOwner) {
+        interruption.withdraw(stopped: stopped, owner: owner, serial: &serial, phase: &phase,
+                              running: &running, healthy: &healthy, unrouted: &unrouted)
+    }
+
+    func updateSession(owner: TunnelOwner, phase: TunnelPhase, engineRunning: Bool) {
+        serial += 1
+        self.owner = owner
+        self.phase = phase
+        running = engineRunning
+    }
+
+    func engineDidStopUnexpectedly(owner: TunnelOwner, error: TunnelError,
+                                   ifCurrent isCurrent: @escaping () -> Bool) {
+        XCTAssertFalse(isCurrent(), "a successor owns the tunnel")
+    }
+
+    var packetFlow: NEPacketTunnelFlow { preconditionFailure("no system interface in this test") }
+    var protection: TunnelProtectionSettings { .failClosed }
+    func utunFileDescriptor() -> Int32? { nil }
+    func utunInterfaceName() -> String? { nil }
+    func physicalInterfaceIndex() -> UInt32 { 0 }
+    func isPhysicalNetworkAvailable() -> Bool { true }
+    func trace(area: String, event: String, code: String?) {}
+    func updatePeerHealth(_ healthy: Bool?) { self.healthy = healthy }
+    func updateUnroutedRanges(_ unrouted: Bool) { self.unrouted = unrouted }
+    func enterStandby(completion: @escaping (TunnelError?) -> Void) { XCTFail("premature drain") }
+    func applyNetworkSettings(_ plan: RoutePlan, ifCurrent: @escaping () -> Bool,
+                              completion: @escaping (Error?) -> Void) { XCTFail("unexpected settings") }
+}
+
+extension ApiRelayTests {
+    private func interruptedController(_ host: InterruptedWireGuardHost) -> WireGuardController {
+        WireGuardController(host: host, services: WireGuardServices(
+            trace: LocalTrace(directory: nil), resolver: DirectResolver(currentPath: { nil }),
+            domainRoutes: SplitDomainRoutes(), options: SessionOptionsStore(.failClosed),
+            cancellation: ConnectCancellation(), sessionOwner: { host.owner }, sessionPhase: { host.phase },
+            isOpenVpnRunning: { false }, stopOpenVpn: { true }))
+    }
+
+    func testStatusWithdrawsStoppedHealthAndHandshakeBeforeTheNextTimerTick() {
+        for owner in [TunnelOwner.stealth, .wireguard, .amneziawg] {
+            let host = InterruptedWireGuardHost()
+            host.owner = owner
+            let controller = interruptedController(host)
+            controller.tunnelHandle = 10
+            controller.activeKind = owner
+            controller.activePeer.activate(publicKey: "test", stats: WireGuardPeerStats(handshake: 1), nowMs: 1)
+            let healthy = EngineStatus(lastHandshakeUnixSeconds: Int64(Date().timeIntervalSince1970) - 1,
+                                       rxBytes: 120, txBytes: 80, probePassed: true,
+                                       stoppedCode: FuzeCode.ok, refusedSends: 0, lastHandshakeNanoseconds: 123)
+            XCTAssertEqual(controller.observePeerHealth(read: { _ in healthy }), true)
+            XCTAssertNotNil(controller.diagnosticSnapshot()["handshake_age_ms"])
+            XCTAssertEqual(SessionCheck.connection(owner: owner, tunnel: host.running, peerHealthy: host.healthy),
+                           .passed)
+            var stopped = healthy
+            stopped.stoppedCode = FuzeCode.engineStopped
+            stopped.rxBytes = 180
+            XCTAssertEqual(controller.observePeerHealth(read: { _ in stopped }), false)
+            let report = controller.diagnosticSnapshot()
+            XCTAssertEqual(SessionCheck.connection(owner: owner, tunnel: host.running, peerHealthy: host.healthy),
+                           .failed)
+            XCTAssertNil(report["handshake_age_ms"])
+            XCTAssertNil(report["checks"])
+            XCTAssertEqual(report["bytes_received"], .int(180))
+            XCTAssertEqual(controller.peerHealthy, false)
+            XCTAssertEqual(controller.lastStatus?.lastHandshakeNanoseconds, 0)
+            XCTAssertNil(controller.runtimeTimer)
+            XCTAssertEqual(controller.tunnelHandle, 10)
+            XCTAssertEqual(controller.generation, 0)
+            XCTAssertEqual(controller.observePeerHealth(read: { _ in nil }), false)
+            XCTAssertNil(controller.diagnosticSnapshot()["handshake_age_ms"])
+        }
+    }
+
+    func testSpontaneousStealthStopKeepsTheApiAvailableWhileClosingTheRelay() {
+        let host = InterruptedWireGuardHost()
+        let controller = interruptedController(host)
+        controller.tunnelHandle = 10
+        controller.stealthHandle = 11
+        controller.activeKind = .stealth
+        controller.activePeer.activate(publicKey: "test", stats: WireGuardPeerStats(handshake: 1), nowMs: 1)
+        let closing = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let done = expectation(description: "stale stop callback finished")
+        DispatchQueue.global().async {
+            defer { done.fulfill() }
+            let left = controller.stopEngines(ifGeneration: 0, closeTunnel: { handle in
+                XCTAssertEqual(handle, 10)
+                XCTAssertEqual(host.phase, .tunnel)
+            }, closeRelay: { handle in
+                XCTAssertEqual(handle, 11)
+                closing.signal()
+                XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+            })
+            guard let generation = left else { return XCTFail("generation 0 still owned the tunnel") }
+            host.engineDidStopUnexpectedly(owner: .stealth, error: TunnelError("tunnel_failure")) {
+                controller.isGeneration(generation)
+            }
+        }
+        guard closing.wait(timeout: .now() + 5) == .success else { return XCTFail("relay never closed") }
+        XCTAssertNil(controller.observePeerHealth() ?? host.healthy)
+        XCTAssertFalse(host.running)
+        XCTAssertEqual(host.phase, .connecting)
+        XCTAssertTrue(EngineHandoff.canOfferRelay(in: host.phase))
+        // A successor of the same kind advances the generation and phase.
+        controller.stopEngines()
+        host.updateSession(owner: .stealth, phase: .tunnel, engineRunning: true)
+        host.updatePeerHealth(true)
+        resume.signal()
+        wait(for: [done], timeout: 10)
+        XCTAssertTrue(host.running)
+        XCTAssertEqual(host.healthy, true)
     }
 }

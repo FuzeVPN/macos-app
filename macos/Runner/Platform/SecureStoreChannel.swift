@@ -15,6 +15,7 @@ enum SecureStore {
     /// Keys the Dart side may use (`IsAllowedKey` on Windows).
     static let allowedKeys: Set<String> = [
         "access_token", "renewable_session", "pending_session_revocations",
+        "pending_session_revocations_recovery",
         "selected_location", "theme_mode", "vpn_protocol", "automatic_network_memory",
         "app_language", "kill_switch", "dns_protection", "ipv6_protection",
         "automatic_reconnect", "security_settings", "ipv4_only", "split_tunnel_settings",

@@ -8,6 +8,7 @@ import 'package:tray_manager/tray_manager.dart' as tray;
 
 import '../app_controller.dart';
 import '../l10n/app_localizations.dart';
+import '../l10n/location_names.dart';
 import 'models.dart';
 import 'native_tunnel_errors.dart'
     show connectionCancelledBlockedMessage, otherAccountSessionMessage;
@@ -17,6 +18,21 @@ import 'window_bridge.dart';
 
 /// What the menu's connection item does, as decided when that menu was built.
 enum _ConnectionItemIntent { connect, stop, retryVerification, verifyAccount }
+
+// Compare the facts in a connection notice independently of the language
+// and the generation of an otherwise identical set of routes.
+typedef _ConnectionNotice = ({String message, LocationName? location});
+
+// Only notices that make a claim about a current state need to be retired
+// when an observation changes it without announcing a new event.
+enum _NoticeKind {
+  connected,
+  blocked,
+  partial,
+  stopFailed,
+  sessionExpiry,
+  other,
+}
 
 class TrayController with tray.TrayListener, WidgetsBindingObserver {
   TrayController(
@@ -42,6 +58,9 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
   bool _hadProfile = false;
   // The end of the account session under a running VPN was notified.
   bool _expiredSessionNotified = false;
+  // macOS replaces even a notification awaiting permission. Keep the
+  // connection facts only while that notice is the last one requested.
+  ({_NoticeKind kind, _ConnectionNotice? connected})? _lastNotification;
   // The badge the plugin last accepted; null to send it again.
   TrayIconBadge? _appliedBadge;
   // The intent of the connection item in the menu Windows currently holds.
@@ -177,10 +196,10 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
 
   /// The VPN outlives the account session, and the window may be closed.
   void _notifyForExpiredSession() {
-    if (_controller.profile != null) _expiredSessionNotified = false;
     if (_expiredSessionNotified || !_controller.accountSessionExpired) return;
     _expiredSessionNotified = true;
     if (!_controller.windowsNotificationsEnabled) return;
+    _lastNotification = (kind: _NoticeKind.sessionExpiry, connected: null);
     final strings = AppStrings.forLanguage(_controller.language.resolved);
     unawaited(
       _window.showNotification(
@@ -190,6 +209,59 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
         ),
       ),
     );
+  }
+
+  _ConnectionNotice get _connectionNotice {
+    if (_controller.usesAnotherAccountsVpn) {
+      return (message: otherAccountSessionMessage, location: null);
+    }
+    if (_controller.tunnelScopeUnknown) {
+      return (message: 'Portée de la protection inconnue', location: null);
+    }
+    if (_controller.tunnelHasExceptions) {
+      return (message: _controller.partialTunnelDescription, location: null);
+    }
+    final location = _controller.tunnelLocationId == null
+        ? null
+        : _controller.tunnelLocation;
+    return (
+      message: location == null
+          ? 'Votre connexion VPN est maintenant protégée.'
+          : 'Connexion établie sur {location}.',
+      location: location == null
+          ? null
+          : _controller.locationNames.name(location),
+    );
+  }
+
+  bool _noticeIsStale(VpnStatus current) {
+    final last = _lastNotification;
+    if (last == null) return false;
+    if (!_controller.windowsNotificationsEnabled) return true;
+    if (last.kind == _NoticeKind.sessionExpiry) {
+      return _controller.profile != null;
+    }
+    if (!PlatformFeatures.notificationCenter) return false;
+    return switch (last.kind) {
+      _NoticeKind.connected =>
+        current == VpnStatus.connected &&
+            (_controller.runtimeVerificationPending ||
+                last.connected != _connectionNotice),
+      // The extension can lose or change its standby routes without a
+      // Disconnect. A reconnect in progress alone says nothing about them.
+      _NoticeKind.blocked || _NoticeKind.partial =>
+        _controller.runtimeVerificationPending ||
+            switch (current) {
+              VpnStatus.disconnected || VpnStatus.connected => true,
+              VpnStatus.blocked => last.kind != _NoticeKind.blocked,
+              VpnStatus.error =>
+                last.kind != _NoticeKind.partial ||
+                    !_controller.retainedProtectionIsPartial,
+              _ => false,
+            },
+      _NoticeKind.stopFailed => current == VpnStatus.disconnected,
+      _ => false,
+    };
   }
 
   void _notifyForImportantStatusChange() {
@@ -203,8 +275,8 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
     // A missing profile alone is not a stop on purpose: automatic
     // reconnection deliberately runs without one while a protection is
     // retained (a saved session not verified yet), and its failures must be
-    // reported. Only the end of the account session is: the profile that
-    // goes away.
+    // reported. An expired session under a running tunnel also leaves the
+    // VPN alone. Its next interruption must still be reported.
     final hasProfile = _controller.profile != null;
     final profileLost = _hadProfile && !hasProfile;
     _hadProfile = hasProfile;
@@ -216,7 +288,7 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
         _controller.isInstallingUpdate ||
         _controller.isRevokingCurrentDevice ||
         _controller.stoppedOutsideApp ||
-        profileLost;
+        (profileLost && !_controller.accountSessionExpired);
     if (stoppingOnPurpose) _intentionalStop = true;
     final intentional = _intentionalStop;
     if (!stoppingOnPurpose && current != VpnStatus.disconnecting) {
@@ -239,11 +311,15 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
       return;
     }
     _startupAttempt = null;
-    if (vpnNotificationIsOver(
-      previous: previous,
-      current: current,
-      intentional: intentional,
-    )) {
+    if (hasProfile) _expiredSessionNotified = false;
+    // Retire outdated claims even if the status did not change.
+    if (_noticeIsStale(current) ||
+        vpnNotificationIsOver(
+          previous: previous,
+          current: current,
+          intentional: intentional,
+        )) {
+      _lastNotification = null;
       unawaited(_window.clearNotification());
     }
     if (PlatformFeatures.notificationsNeedTrayIcon && !_isReady) return;
@@ -268,25 +344,31 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
     }
     final strings = AppStrings.forLanguage(_controller.language.resolved);
     if (event == VpnNotificationEvent.connected) {
-      final location = _controller.tunnelLocation?.displayName;
+      final notice = _connectionNotice;
+      _lastNotification = (kind: _NoticeKind.connected, connected: notice);
+      final message = strings.text(notice.message);
+      final location = notice.location;
       unawaited(
         _window.showNotification(
           title: strings.text('VPN connecté'),
-          message: _controller.usesAnotherAccountsVpn
-              ? strings.text(otherAccountSessionMessage)
-              : location == null
-              ? strings.text(
-                  _controller.tunnelCoversListOnly
-                      ? 'Seules les adresses de votre liste passent par le VPN.'
-                      : 'Votre connexion VPN est maintenant protégée.',
-                )
-              : strings
-                    .text('Connexion établie sur {location}.')
-                    .replaceAll('{location}', location),
+          message: location == null
+              ? message
+              : message.replaceAll('{location}', location.label(strings)),
         ),
       );
       return;
     }
+    final kind = switch (event) {
+      VpnNotificationEvent.failedWhileBlocked ||
+      VpnNotificationEvent.cancelledWhileBlocked ||
+      VpnNotificationEvent.stopFailedWhileBlocked => _NoticeKind.blocked,
+      VpnNotificationEvent.importantError
+          when _controller.retainedProtectionIsPartial =>
+        _NoticeKind.partial,
+      VpnNotificationEvent.stopFailed => _NoticeKind.stopFailed,
+      _ => _NoticeKind.other,
+    };
+    _lastNotification = (kind: kind, connected: null);
     if (event == VpnNotificationEvent.unexpectedDisconnection) {
       unawaited(
         _window.showNotification(
@@ -350,9 +432,13 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
       unawaited(
         _window.showNotification(
           title: strings.text('Connexion VPN impossible'),
-          message: strings.text(
-            'FuzeVPN n’a pas pu établir ou rétablir la protection.',
-          ),
+          message: kind == _NoticeKind.partial
+              ? strings.text(
+                  'Le VPN est interrompu. Des protections partielles restent actives, mais le trafic réseau n’est pas entièrement bloqué.',
+                )
+              : strings.text(
+                  'FuzeVPN n’a pas pu établir ou rétablir la protection.',
+                ),
         ),
       );
     }
@@ -413,7 +499,9 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
         : switch (_controller.vpnStatus) {
             VpnStatus.connected when _controller.usesAnotherAccountsVpn =>
               strings.text('VPN connecté'),
-            VpnStatus.connected when _controller.tunnelCoversListOnly =>
+            VpnStatus.connected when _controller.tunnelScopeUnknown =>
+              strings.text('Portée de la protection inconnue'),
+            VpnStatus.connected when _controller.tunnelHasExceptions =>
               strings.text('VPN : protection partielle'),
             VpnStatus.connected => strings.text('VPN : protégé'),
             VpnStatus.preparing => strings.text('VPN : préparation'),
@@ -422,6 +510,8 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
               'VPN : déconnexion en cours',
             ),
             VpnStatus.blocked => strings.text('VPN : trafic bloqué'),
+            VpnStatus.error when _controller.retainedProtectionIsPartial =>
+              strings.text('VPN : protection partielle'),
             VpnStatus.error => strings.text('VPN : connexion impossible'),
             VpnStatus.disconnected => strings.text('VPN : non protégé'),
           };
@@ -435,6 +525,8 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
       verificationPending: verificationPending,
       initialized: _controller.showsLiveState,
       ofAnotherAccount: _controller.usesAnotherAccountsVpn,
+      limitedCoverage: PlatformFeatures.sharedVpnConfiguration &&
+          (_controller.tunnelScopeUnknown || _controller.tunnelHasExceptions),
     );
     if (badge != _appliedBadge) {
       try {

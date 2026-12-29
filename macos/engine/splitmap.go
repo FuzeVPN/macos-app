@@ -33,7 +33,10 @@ const (
 	splitMaxPoolBits = 16
 	splitMaxRouted   = 1024
 	splitMaxFlows    = 4096 // connections to addresses of route
-	splitMaxCut      = 64   // datagrams of these connections, in fragments
+	splitMaxCut      = 64   // IPv4 datagrams awaiting fragments
+	splitMaxPieces   = 128
+	splitPieceBytes  = 256 << 10
+	splitPieceLife   = 2 * time.Second
 
 	// Longest life of a substitute in the caches of the system, which may
 	// outlive the tunnel.
@@ -57,11 +60,13 @@ type splitMap struct {
 	forward  map[[4]byte]uint32 // real address -> its place in given
 	given    []splitPlace       // in the order of the substitutes
 	reuse    uint32             // place to look at first once the pool is used up
-	routed   map[[4]byte]struct{}
+	routed   map[[4]byte]bool   // false during settings application, true once committed
 	flows    map[splitFlow]*splitUse
-	cut      [splitMaxCut]splitDatagram // the last ones of flows that came in fragments
-	nextCut  int                        // place of the next one
-	reported bool                       // split_table_full was logged
+	cut      map[splitDatagram]*splitFragments
+	pieces   int      // packets awaiting their first fragment or take
+	bytes    int      // combined size of those packets
+	released [][]byte // ready for the OpenVPN bridge
+	reported bool     // split_table_full was logged
 	splitStreams
 }
 
@@ -85,11 +90,29 @@ type splitDatagram struct {
 	protocol            byte
 }
 
+// The first fragment decides the source of every piece. Remember which
+// eight-byte blocks arrived so a late middle fragment still gets that source
+// and a completed datagram's identifier can be used again immediately.
+type splitFragments struct {
+	timer   *time.Timer
+	waiting [][]byte
+	source  [4]byte
+	ready   bool
+	seen    [128]uint64
+	blocks  int
+	end     int
+}
+
 // splitUse tells which connection can be forgotten first.
 type splitUse struct {
 	last  uint64 // splitStreams.uses at its last packet
 	ended bool   // it carried a FIN or a RST
+	reset bool   // the gate must reset any further payload on this stream
 }
+
+// A local reset makes a stream disposable, but the resolver may still be
+// retransmitting until the receiver gets that reset.
+func (u *splitUse) inactive() bool { return u.ended || u.reset }
 
 func newSplitMap(names splitNames, resolvers []netip.Addr, pool string, direct []string) (splitGate, error) {
 	prefix, err := netip.ParsePrefix(pool)
@@ -100,7 +123,8 @@ func newSplitMap(names splitNames, resolvers []netip.Addr, pool string, direct [
 	base := prefix.Addr().As4()
 	m := &splitMap{
 		resolvers: resolvers, names: names, pool: binary.BigEndian.Uint32(base[:]), size: 1 << (32 - prefix.Bits()),
-		opened: time.Now(), forward: map[[4]byte]uint32{}, routed: map[[4]byte]struct{}{}, flows: map[splitFlow]*splitUse{},
+		opened: time.Now(), forward: map[[4]byte]uint32{}, routed: map[[4]byte]bool{}, flows: map[splitFlow]*splitUse{},
+		cut:          map[splitDatagram]*splitFragments{},
 		splitStreams: splitStreams{streams: map[splitStreamKey]*splitStream{}},
 	}
 	for _, text := range direct {
@@ -116,18 +140,57 @@ func newSplitMap(names splitNames, resolvers []netip.Addr, pool string, direct [
 	return m, nil
 }
 
-func (m *splitMap) route(address netip.Addr) {
+func (m *splitMap) route(address netip.Addr) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if address = address.Unmap(); address.Is4() && len(m.routed) < splitMaxRouted {
-		m.routed[address.As4()] = struct{}{}
+	address = address.Unmap()
+	if !address.Is4() {
+		return true // only IPv4 uses substitutes
+	}
+	key := address.As4()
+	if _, known := m.routed[key]; known {
+		return true
+	}
+	if len(m.routed) == splitMaxRouted {
+		return false
+	}
+	m.routed[key] = false
+	return true
+}
+
+// Reservations precede the settings: the first packet of a direct flow
+// must already see its real address. A failed apply gives back every new
+// slot without forgetting earlier routes or connections already tracked.
+func (m *splitMap) done(result int32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for address, committed := range m.routed {
+		if !committed {
+			if result == splitRouted {
+				m.routed[address] = true
+			} else {
+				delete(m.routed, address)
+			}
+		}
 	}
 }
 
-// The routes never change in include mode.
+// Only exclude mode asks the provider for more routes.
 func (m *splitMap) next(time.Duration) (string, int32) { return "", codeInvalidConfig }
-func (m *splitMap) done(int32)                         {}
-func (m *splitMap) take() []byte                       { return nil }
+
+func (m *splitMap) take() []byte {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.released) == 0 {
+		return nil
+	}
+	packet := m.released[0]
+	m.released[0] = nil
+	m.released = m.released[1:]
+	m.pieces--
+	m.bytes -= len(packet)
+	return packet
+}
 
 // close changes nothing: a tunnel that still runs goes on translating.
 func (m *splitMap) close() {}
@@ -138,6 +201,11 @@ func (m *splitMap) reopen() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	clear(m.routed)
+	for _, parts := range m.cut {
+		parts.timer.Stop()
+	}
+	clear(m.cut)
+	m.released, m.pieces, m.bytes = nil, 0, 0
 }
 
 // keeps reports whether an answer gives this address as it is: it leads
@@ -238,15 +306,21 @@ func (m *splitMap) outbound(packet []byte) int {
 
 // inbound replaces the real address by its substitute, and rewrites the
 // answers of the resolvers.
-func (m *splitMap) inbound(packet []byte, _ func(packet []byte)) int {
+func (m *splitMap) inbound(packet []byte, deliver func(packet []byte)) int {
 	p, ok := parseIPPacket(packet)
 	if !ok {
 		return len(packet)
 	}
 	source, _ := p.addresses()
 	from, _ := netip.AddrFromSlice(source)
+	var ready [][]byte
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer func() {
+		m.mu.Unlock()
+		for _, part := range ready {
+			deliver(part)
+		}
+	}()
 	if p.protocol != protocolICMP && slices.Contains(m.resolvers, from) {
 		return m.answerLocked(p, from)
 	}
@@ -254,10 +328,15 @@ func (m *splitMap) inbound(packet []byte, _ func(packet []byte)) int {
 		return len(packet)
 	}
 	real := [4]byte(source)
-	if m.fragmentLocked(p, m.translatesLocked(flowOf(p.protocol, p.transportStart(), real, false), p.tcpFlags())) {
-		if !p.replaceAddress(source, m.substituteLocked(real)) {
+	translate := m.translatesLocked(flowOf(p.protocol, p.transportStart(), real, false), p.tcpFlags())
+	if p.fragment {
+		var pass bool
+		ready, pass = m.fragmentLocked(p, translate, deliver != nil)
+		if !pass {
 			return 0
 		}
+	} else if translate && !p.replaceAddress(source, m.substituteLocked(real)) {
+		return 0
 	}
 	// An ICMP error quotes the packet as it left the tunnel.
 	if quoted := p.quoted(); quoted != nil {
@@ -282,29 +361,103 @@ func (m *splitMap) translatesLocked(flow splitFlow, flags byte) bool {
 	return !direct
 }
 
-// fragmentLocked gives the fragments of a datagram the treatment of the first
-// one, which alone names its connection: with two source addresses, the
-// system could not join them. translated is what the packet would get alone.
-func (m *splitMap) fragmentLocked(p ipPacket, translated bool) bool {
-	if !p.fragment {
-		return translated
-	}
+// fragmentLocked buffers only pieces that could belong to either a direct
+// flow or a translated one, and only until their first fragment arrives.
+// The caller delivers released pieces after unlocking, or takes them via
+// the OpenVPN bridge. A missing first piece cannot be guessed from the rest.
+func (m *splitMap) fragmentLocked(p ipPacket, translated, deliver bool) ([][]byte, bool) {
 	source, destination := p.addresses()
 	datagram := splitDatagram{source: [4]byte(source), destination: [4]byte(destination),
 		id: binary.BigEndian.Uint16(p.data[4:]), protocol: p.protocol}
-	index := slices.Index(m.cut[:], datagram)
-	switch {
-	case !p.first:
-		return translated && index < 0
-	case translated && index >= 0: // the identifier serves again
-		m.cut[index] = splitDatagram{}
-	case !translated && index < 0:
-		if _, given := m.forward[datagram.source]; given {
-			m.cut[m.nextCut] = datagram
-			m.nextCut = (m.nextCut + 1) % splitMaxCut
+	parts := m.cut[datagram]
+	if parts == nil {
+		if _, given := m.forward[datagram.source]; !given {
+			return nil, true
+		}
+		if len(m.cut) >= splitMaxCut {
+			return nil, false
+		}
+		parts = &splitFragments{}
+		m.cut[datagram] = parts
+		parts.timer = time.AfterFunc(splitPieceLife, func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.cut[datagram] == parts {
+				m.discardLocked(datagram, parts)
+			}
+		})
+	}
+	flags := binary.BigEndian.Uint16(p.data[6:])
+	start, length := int(flags&0x1fff), len(p.transport())
+	end := start + (length+7)/8
+	last := flags&0x2000 == 0
+	if length == 0 || !last && length%8 != 0 || end > len(parts.seen)*64 {
+		return nil, false
+	}
+	if !p.first && !parts.ready && (m.pieces >= splitMaxPieces || m.bytes+len(p.data) > splitPieceBytes) {
+		return nil, false
+	}
+	for block := start; block < end; block++ {
+		if parts.seen[block/64]&(1<<(block%64)) != 0 {
+			return nil, false // duplicate or overlapping fragment
 		}
 	}
-	return translated
+	for block := start; block < end; block++ {
+		parts.seen[block/64] |= 1 << (block % 64)
+	}
+	parts.blocks += end - start
+	if last {
+		parts.end = end
+	}
+	if p.first {
+		parts.ready = true
+		parts.source = datagram.source
+		if translated {
+			parts.source = m.substituteLocked(datagram.source)
+		}
+	}
+	if !parts.ready {
+		parts.waiting = append(parts.waiting, slices.Clone(p.data))
+		m.pieces++
+		m.bytes += len(p.data)
+		return nil, false
+	}
+	if parts.source != datagram.source {
+		if !p.replaceAddress(source, parts.source) {
+			m.discardLocked(datagram, parts)
+			return nil, false
+		}
+		for _, packet := range parts.waiting {
+			part, _ := parseIPPacket(packet)
+			field, _ := part.addresses()
+			part.replaceAddress(field, parts.source) // no transport checksum in later pieces
+		}
+	}
+	ready := parts.waiting
+	parts.waiting = nil
+	if deliver {
+		m.removePiecesLocked(ready)
+	} else {
+		m.released = append(m.released, ready...)
+		ready = nil
+	}
+	if parts.blocks == parts.end {
+		m.discardLocked(datagram, parts)
+	}
+	return ready, true
+}
+
+func (m *splitMap) removePiecesLocked(packets [][]byte) {
+	m.pieces -= len(packets)
+	for _, packet := range packets {
+		m.bytes -= len(packet)
+	}
+}
+
+func (m *splitMap) discardLocked(datagram splitDatagram, parts *splitFragments) {
+	parts.timer.Stop()
+	delete(m.cut, datagram)
+	m.removePiecesLocked(parts.waiting)
 }
 
 func (m *splitMap) openFlowLocked(flow splitFlow, flags byte) {
@@ -319,18 +472,19 @@ func (m *splitMap) openFlowLocked(flow splitFlow, flags byte) {
 	m.useLocked(use, flags)
 }
 
-// forgetOne removes the connection that has been silent the longest, among
-// those that ended if there are any.
-func forgetOne[K comparable, V any](connections map[K]V, use func(V) *splitUse) {
+// forgetOne removes and returns the key of the connection that has been
+// silent the longest, among those that ended if there are any.
+func forgetOne[K comparable, V any](connections map[K]V, use func(V) *splitUse) K {
 	var key K
 	var first *splitUse
 	for other, connection := range connections {
-		if next := use(connection); first == nil || next.ended && !first.ended ||
-			next.ended == first.ended && next.last < first.last {
+		if next := use(connection); first == nil || next.inactive() && !first.inactive() ||
+			next.inactive() == first.inactive() && next.last < first.last {
 			key, first = other, next
 		}
 	}
 	delete(connections, key)
+	return key
 }
 
 // flowOf names the connection of a packet: transport is the start of its
@@ -457,8 +611,23 @@ func (p ipPacket) answerInPieces() int {
 // was, and computes every length and checksum again.
 func (p ipPacket) resize(size int) int {
 	length := udpHeaderLength + size
-	p.data = p.data[:p.header+length]
 	binary.BigEndian.PutUint16(p.transport()[4:], uint16(length))
+	return p.resizeTransport(length)
+}
+
+// resetTCP ends the local side of a DNS connection at the first undelivered
+// byte. Forwarding a suffix after changing a prefix already delivered would
+// give the resolver a mixture of two messages. The next query can reconnect.
+func (p ipPacket) resetTCP(sequence uint32) int {
+	tcp := p.transport()
+	clear(tcp[4:tcpHeaderLength])
+	binary.BigEndian.PutUint32(tcp[4:], sequence)
+	tcp[12], tcp[13] = tcpHeaderLength/4<<4, tcpRST
+	return p.resizeTransport(tcpHeaderLength)
+}
+
+func (p ipPacket) resizeTransport(length int) int {
+	p.data = p.data[:p.header+length]
 	if p.ipv4() {
 		header := p.data[:p.header]
 		binary.BigEndian.PutUint16(header[2:], uint16(len(p.data)))
@@ -527,12 +696,15 @@ func (m *splitMap) messageLocked(wire []byte, udp, begun bool) (size int, change
 func (m *splitMap) addressesLocked(message *dnsMessage, udp bool) int {
 	var addresses [][4]byte
 	ttl, full := uint32(splitMaxTTL), false
+	alias, negative := false, false
 	for _, record := range message.records {
 		if !record.answer {
+			negative = negative || record.kind == dnsTypeSOA
 			continue
 		}
 		if record.kind == dnsTypeA || record.kind == dnsTypeCNAME {
 			ttl = min(ttl, binary.BigEndian.Uint32(message.wire[record.start+4:]))
+			alias = alias || record.kind == dnsTypeCNAME
 		}
 		if record.kind != dnsTypeA {
 			continue
@@ -552,6 +724,14 @@ func (m *splitMap) addressesLocked(message *dnsMessage, udp bool) int {
 		return message.strip(dnsCodeServerFailure)
 	case udp && message.wire[2]&dnsTruncated != 0:
 		return message.truncate()
+	case alias && !negative && message.wire[3]&dnsCode == 0:
+		// An incomplete chain is not a negative answer. Ask for the same
+		// covered name over TCP, then permit a retry with another resolver.
+		// The system must never learn or resolve the target on its own.
+		if udp {
+			return message.truncate()
+		}
+		return message.strip(dnsCodeServerFailure)
 	}
 	return message.strip(message.wire[3] & dnsCode)
 }
@@ -630,31 +810,27 @@ func (m *splitMap) segmentLocked(p ipPacket, resolver netip.Addr) int {
 	if len(segment.payload) == 0 {
 		return len(p.data)
 	}
-	if stream == nil {
-		return 0
+	// A busy resolver can evict a partially delivered stream. Unknown
+	// payloads cannot be parsed safely and must trigger a new connection.
+	if stream == nil || stream.reset {
+		return p.resetTCP(segment.sequence)
 	}
 	if segment.sequence != stream.next {
-		// Sent again after its delivery, unless the first copy was rewritten;
-		// anything else comes again in order.
-		if stream.passed(segment) && !stream.changed {
-			return len(p.data)
-		}
-		return 0
+		return stream.replay(p, segment)
 	}
 	changed := false
 	for begin, message := range stream.messages(segment.payload) {
 		size, altered := m.messageLocked(message, false, begin < 0)
 		if size == 0 && len(message) > 0 || altered && begin < 0 {
-			delete(m.streams, segment.key)
-			return 0
+			return stream.abort(p)
 		}
 		if altered {
 			copy(segment.payload[begin:], message)
 			changed = true
 		}
 	}
+	stream.remember(segment, changed)
 	if changed {
-		stream.changed = true
 		p.seal()
 	}
 	return len(p.data)

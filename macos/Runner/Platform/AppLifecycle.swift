@@ -41,7 +41,6 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
     private(set) var presentation = WindowPresentation()
     private var presentationFollowed = false
     private var quitConfirmed = false
-    private var sessionEnding = false
     /// System uptime of the last willPowerOffNotification.
     private var sessionEndingSince: TimeInterval?
     /// The user session is switched out (fast user switch).
@@ -115,7 +114,6 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
         observers.append(workspaceCenter.addObserver(
             forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.sessionEnding = true
             self?.sessionEndingSince = ProcessInfo.processInfo.systemUptime
         })
         // Posted before the user session is switched out, and when it is
@@ -329,15 +327,16 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
     }
 
     func shouldTerminate() -> NSApplication.TerminateReply {
-        if quitConfirmed || sessionEnding || Self.quitForSessionEnd() || window == nil ||
-            WindowChannel.shared == nil {
-            return .terminateNow
+        SessionEndWindow.shouldTerminate(
+            since: sessionEndingSince, now: ProcessInfo.processInfo.systemUptime,
+            confirmed: quitConfirmed, systemQuit: Self.quitForSessionEnd(),
+            canAsk: window != nil && WindowChannel.shared != nil
+        ) {
+            // Cmd+Q, Dock Quit: the same confirmation as closing without a
+            // status item. Dart calls `quit` once the user agrees.
+            show()
+            WindowChannel.shared?.notify("closeRequested")
         }
-        // Cmd+Q, Dock Quit: the same confirmation as closing without a
-        // status item. Dart calls `quit` once the user agrees.
-        show()
-        WindowChannel.shared?.notify("closeRequested")
-        return .terminateCancel
     }
 
     func willTerminate() {
@@ -537,6 +536,19 @@ enum SessionEndWindow {
     static func contains(since: TimeInterval?, now: TimeInterval) -> Bool {
         guard let since = since else { return false }
         return now >= since && now - since < duration
+    }
+
+    /// After a cancelled logout a later Quit needs Dart's confirmation
+    /// again, including its wait for a Disconnect that is still in progress.
+    static func shouldTerminate(
+        since: TimeInterval?, now: TimeInterval, confirmed: Bool, systemQuit: Bool,
+        canAsk: Bool, requestConfirmation: () -> Void
+    ) -> NSApplication.TerminateReply {
+        if confirmed || systemQuit || !canAsk || contains(since: since, now: now) {
+            return .terminateNow
+        }
+        requestConfirmation()
+        return .terminateCancel
     }
 }
 

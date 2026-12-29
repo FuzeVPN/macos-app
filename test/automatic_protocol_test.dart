@@ -13,6 +13,8 @@ import 'package:fuzevpn_macos/core/secure_store.dart';
 import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/wireguard_bridge.dart';
 
+import 'support/device_store.dart';
+
 void main() {
   const dualLocation = Location(
     id: 'frankfurt-01',
@@ -568,7 +570,7 @@ class AutomaticApi extends ApiClient {
   );
 }
 
-class AutomaticStore extends SecureStore {
+class AutomaticStore extends SecureStore with FakeDeviceStore {
   String? removedDeviceAccountValue;
   @override
   Future<String?> removedDeviceAccount() async => removedDeviceAccountValue;

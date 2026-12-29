@@ -90,6 +90,9 @@ class DeviceServer extends ProbeApi {
 
   /// The servers that left the public list and keep their devices.
   final hidden = <String>{};
+  final catalogueOverrides = <String, Location>{};
+  final deviceOverrides = <String, Location>{};
+  List<String> stealthLocations = [serverA.id, serverB.id];
 
   /// The servers that refuse OpenVPN, to their own devices as well.
   final full = <String>{};
@@ -185,10 +188,12 @@ class DeviceServer extends ProbeApi {
 
   @override
   Future<List<Location>> locations() async {
+    if (beforeRequest.remove('locations') case final hook?) await hook();
     if (offline) throw const SocketException('Simulated offline');
     return [
       for (final location in const [serverA, serverB])
-        if (!hidden.contains(location.id)) location,
+        if (!hidden.contains(location.id))
+          catalogueOverrides[location.id] ?? location,
     ];
   }
 
@@ -220,7 +225,8 @@ class DeviceServer extends ProbeApi {
           VpnDevice(
             deviceId: device.id,
             name: 'Computer',
-            location: device.location == serverA.id ? serverA : serverB,
+            location: deviceOverrides[device.location] ??
+                (device.location == serverA.id ? serverA : serverB),
             hasWireGuardProfile: device.wireGuardKey != null,
             hasAmneziaWgProfile: device.amneziaKey != null,
             createdAt: null,
@@ -422,10 +428,11 @@ class DeviceServer extends ProbeApi {
 
   @override
   Future<StealthAvailability> getStealth(String token) async {
+    if (beforeRequest.remove('stealth') case final hook?) await hook();
     if (offline) throw const SocketException('Simulated offline');
     return StealthAvailability.fromJson({
       'available': true,
-      'location_ids': [serverA.id, serverB.id],
+      'location_ids': stealthLocations,
       'transports': ['vless-reality-raw'],
       'engine': {'name': 'xray-core', 'min_version': stealthEngine},
     });
@@ -481,8 +488,38 @@ class DeviceStore extends ProbeStore {
   String? deviceId;
   String preference = 'auto';
   String? location = serverA.id;
+  Future<String?> Function()? readLocation;
   StealthCache? cache;
   bool automaticReconnectSetting = true;
+  bool failRemovalRead = false;
+  bool failRemovalWrite = false;
+  bool failEnrollmentClear = false;
+  bool failDeviceRead = false;
+  bool failOwnerRead = false;
+
+  @override
+  Future<String?> removedDeviceAccount() async {
+    if (failRemovalRead) throw PlatformException(code: 'storage_error');
+    return super.removedDeviceAccount();
+  }
+
+  @override
+  Future<void> saveRemovedDeviceAccount(String value) async {
+    if (failRemovalWrite) throw PlatformException(code: 'storage_error');
+    await super.saveRemovedDeviceAccount(value);
+  }
+
+  @override
+  Future<void> clearDeviceEnrollment(String accountId) async {
+    if (failEnrollmentClear) throw PlatformException(code: 'storage_error');
+    await super.clearDeviceEnrollment(accountId);
+  }
+
+  @override
+  Future<({String accountId, String deviceId})?> deviceOwner() async {
+    if (failOwnerRead) throw PlatformException(code: 'storage_error');
+    return super.deviceOwner();
+  }
 
   /// Holds a security setting being saved until it completes.
   Completer<void>? settingGate;
@@ -506,7 +543,7 @@ class DeviceStore extends ProbeStore {
   @override
   Future<void> clearToken() async => savedToken = null;
   @override
-  Future<String?> selectedLocation() async => location;
+  Future<String?> selectedLocation() async => readLocation?.call() ?? location;
   @override
   Future<void> saveSelectedLocation(String value) async => location = value;
   @override
@@ -514,9 +551,19 @@ class DeviceStore extends ProbeStore {
   @override
   Future<void> saveAutomaticNetworkMemory(String? value) async {}
   @override
-  Future<String?> currentDeviceId() async => deviceId;
+  Future<String?> currentDeviceId() async {
+    if (failDeviceRead) throw PlatformException(code: 'storage_error');
+    return deviceId;
+  }
+
+  bool failDeviceIdWrite = false;
+  int deviceIdWrites = 0;
   @override
-  Future<void> saveCurrentDeviceId(String value) async => deviceId = value;
+  Future<void> saveCurrentDeviceId(String value) async {
+    deviceIdWrites++;
+    if (failDeviceIdWrite) throw PlatformException(code: 'storage_error');
+    deviceId = value;
+  }
   @override
   Future<void> clearCurrentDeviceId() async => deviceId = null;
   @override
@@ -585,11 +632,12 @@ class DeviceBridge extends ProbeWireGuard {
 
   /// Null in a build without the Stealth engine.
   String? stealthVersion = stealthEngine;
+  bool awgAvailable = true;
 
   @override
   Future<String?> stealthEngineVersion() async => stealthVersion;
   @override
-  Future<bool> isAmneziaWgAvailable() async => true;
+  Future<bool> isAmneziaWgAvailable() async => awgAvailable;
   @override
   Future<VpnProtocol?> activeProtocol() async => connected ? _backend : null;
   @override
@@ -597,6 +645,10 @@ class DeviceBridge extends ProbeWireGuard {
       NetworkProtectionStatus(
         active: connected || protectionActive,
         killSwitch: appliedKillSwitch,
+        killSwitchVerified: (connected || protectionActive) && appliedKillSwitch,
+        sessionGeneration: 'session',
+        appliedSplitMode: 'off',
+        hasRouteExceptions: false,
         phase: connected
             ? 'tunnel'
             : protectionActive
@@ -621,6 +673,7 @@ class DeviceBridge extends ProbeWireGuard {
 
   @override
   Future<String> getOrCreatePublicKey({required String accountId}) async {
+    if (server.beforeRequest.remove('identity') case final hook?) await hook();
     await prepareIdentityForAccount(accountId);
     // Replacing the identity stops the tunnels of the WireGuard family.
     if (_wireGuardKey == null) connected = false;

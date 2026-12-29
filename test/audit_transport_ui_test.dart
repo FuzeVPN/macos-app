@@ -16,17 +16,19 @@ void main() {
         isNotNull,
         reason: 'Use the isolated project test runner.',
       );
-      // Other test files run in parallel processes and write to the shared
-      // profile log, which can rotate twice during this test; use a private
-      // log file so the assertion only sees this test's writes.
+      // Isolate this assertion from previous writes in the same suite.
       await DiagnosticLog.flush();
       final directory = await Directory.systemTemp.createTemp('fuzevpn-log-');
       final path = '${directory.path}${Platform.pathSeparator}diagnostic.log';
+      final previous = DiagnosticLog.debugFilePathOverride;
       DiagnosticLog.debugFilePathOverride = path;
       addTearDown(() async {
-        await DiagnosticLog.flush();
-        DiagnosticLog.debugFilePathOverride = null;
-        await directory.delete(recursive: true);
+        try {
+          await DiagnosticLog.flush();
+        } finally {
+          DiagnosticLog.debugFilePathOverride = previous;
+          await directory.delete(recursive: true);
+        }
       });
       final file = File(path);
       final writes = <Future<void>>[];

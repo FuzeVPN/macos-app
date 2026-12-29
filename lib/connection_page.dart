@@ -169,7 +169,7 @@ class _ConnectionPage extends StatelessWidget {
                   ? 'Réessayer'
                   : null,
               onAction:
-                  controller.locationMigration != null &&
+                  controller.canPollLocationMigration &&
                       controller.locationMigrationError != null &&
                       !controller.isConnectionBusy
                   ? controller.pollLocationMigrationNow
@@ -185,9 +185,11 @@ class _ConnectionPage extends StatelessWidget {
               title: 'Session expirée',
               message: 'Votre session a expiré. Connectez-vous de nouveau.',
               detail: context.tr(
-                controller.signInKeepsVpn
-                    ? 'La protection du VPN reste en place pendant ce temps.'
-                    : 'Déconnectez le VPN avant de vous connecter à votre compte.',
+                !controller.signInKeepsVpn
+                    ? 'Déconnectez le VPN avant de vous connecter à votre compte.'
+                    : controller.tunnelHasExceptions
+                    ? 'Protection partielle'
+                    : 'La protection du VPN reste en place pendant ce temps.',
               ),
               actionLabel: controller.signInKeepsVpn ? 'Se connecter' : null,
               onAction: controller.signInKeepsVpn
@@ -297,6 +299,15 @@ class _ConnectionPage extends StatelessWidget {
                   ? controller.retryConnection
                   : () => controller.selectSection(AppSection.help),
             ),
+          ] else if (!subscriptionRequired &&
+              controller.vpnStatus == VpnStatus.disconnected &&
+              controller.connectionPreferenceNotice != null) ...[
+            const SizedBox(height: 12),
+            _NoticeCard(
+              icon: Icons.error_outline,
+              title: 'À vérifier',
+              message: controller.connectionPreferenceNotice!,
+            ),
           ],
         ],
       ),
@@ -367,6 +378,58 @@ bool _isConnectionProgressMessage(AppController controller) => const {
 bool _isInformationalNotice(AppController controller) =>
     _isConnectionProgressMessage(controller) ||
     controller.errorMessage == connectionCancelledBlockedMessage;
+
+enum _ConnectionIntent {
+  verifyRuntime,
+  cancel,
+  disconnect,
+  account,
+  verifySession,
+  connect;
+
+  static _ConnectionIntent current(AppController controller) {
+    if (controller.runtimeVerificationPending) return verifyRuntime;
+    if (controller.canCancelConnection &&
+        !controller.requiresExplicitDisconnect &&
+        (controller.vpnStatus == VpnStatus.preparing ||
+            controller.vpnStatus == VpnStatus.connecting)) {
+      return cancel;
+    }
+    if (controller.canCancelConnection || controller.requiresExplicitDisconnect) {
+      return disconnect;
+    }
+    if (_showsSubscriptionRequiredHero(controller)) return account;
+    if (controller.savedSessionVerificationPending &&
+        !controller.canResumeOffline) {
+      return verifySession;
+    }
+    return connect;
+  }
+
+  Future<void> run(BuildContext context, AppController controller) async {
+    // The native state can change before Flutter paints the next frame.
+    // Never let an outdated Connect button release a new protection.
+    if (!context.mounted || current(controller) != this) return;
+    switch (this) {
+      case verifyRuntime:
+        await controller.retryRuntimeVerification();
+      case cancel:
+      case disconnect:
+        await controller.disconnectVpn();
+      case account:
+        await _openAccountDestination(context, controller);
+      case verifySession:
+        await controller.retrySavedSessionVerification();
+      case connect:
+        if (controller.profile == null &&
+            !controller.savedSessionVerificationPending) {
+          await _showSignInDialog(context, controller, resumeConnection: true);
+        } else {
+          await controller.quickConnect();
+        }
+    }
+  }
+}
 
 class _ConnectionHero extends StatelessWidget {
   const _ConnectionHero({
@@ -466,16 +529,16 @@ class _ConnectionHero extends StatelessWidget {
       // or connecting with nothing armed, that only cancels it; in any other
       // case (a location change that begins by disconnecting, a renewal of a
       // tunnel that is up, a retained protection) it disconnects.
-      final stopsOperation = controller.canCancelConnection;
-      final retrySession =
-          controller.savedSessionVerificationPending &&
-          !controller.canResumeOffline;
-      final cancelsBeforeProtection =
-          stopsOperation &&
-          !controller.requiresExplicitDisconnect &&
-          (controller.vpnStatus == VpnStatus.preparing ||
-              controller.vpnStatus == VpnStatus.connecting);
-      final action = FilledButton.icon(
+      final intent = _ConnectionIntent.current(controller);
+      final (icon, label) = switch (intent) {
+        _ConnectionIntent.verifyRuntime || _ConnectionIntent.verifySession =>
+          (Icons.refresh, 'Réessayer'),
+        _ConnectionIntent.cancel => (Icons.close, 'Annuler'),
+        _ConnectionIntent.disconnect => (Icons.lock_open_outlined, 'Déconnecter'),
+        _ConnectionIntent.account => (Icons.account_circle_outlined, 'Mon compte'),
+        _ConnectionIntent.connect => (Icons.power_settings_new, 'Connexion rapide'),
+      };
+      final button = FilledButton.icon(
         key: const ValueKey('connection-primary-action'),
         style: FilledButton.styleFrom(
           backgroundColor: AppTheme.signal,
@@ -491,48 +554,18 @@ class _ConnectionHero extends StatelessWidget {
         // A running connection, reconnection or renewal can always be
         // stopped, also before the controller is initialized. Any other busy
         // cause (a disconnect in progress included) keeps the button off.
-        onPressed: stopsOperation
-            ? () => controller.disconnectVpn()
-            : !(enabled || canStop) ||
-                  controller.isConnectionBusy ||
-                  // The controller ignores Connect while an account sign-in
-                  // runs; a Disconnect stays available.
-                  (controller.isSigningIn &&
-                      !controller.requiresExplicitDisconnect)
-            ? null
-            : subscriptionRequired
-            ? () => _openAccountDestination(context, controller)
-            : () => _requestConnection(context, controller),
-        icon: Icon(
-          controller.runtimeVerificationPending
-              ? Icons.refresh
-              : cancelsBeforeProtection
-              ? Icons.close
-              : subscriptionRequired
-              ? Icons.account_circle_outlined
-              : stopsOperation || controller.requiresExplicitDisconnect
-              ? Icons.lock_open_outlined
-              : retrySession
-              ? Icons.refresh
-              : Icons.power_settings_new,
-        ),
-        label: Text(
-          context.tr(
-            controller.runtimeVerificationPending
-                ? 'Réessayer'
-                : cancelsBeforeProtection
-                ? 'Annuler'
-                : subscriptionRequired
-                ? 'Mon compte'
-                : stopsOperation || controller.requiresExplicitDisconnect
-                ? 'Déconnecter'
-                : retrySession
-                ? 'Réessayer'
-                : 'Connexion rapide',
-          ),
-          textAlign: TextAlign.center,
-        ),
+        onPressed: controller.canCancelConnection ||
+                ((enabled || canStop) &&
+                    !controller.isConnectionBusy &&
+                    (!controller.isSigningIn ||
+                        controller.requiresExplicitDisconnect))
+            ? () => intent.run(context, controller)
+            : null,
+        icon: Icon(icon),
+        label: Text(context.tr(label), textAlign: TextAlign.center),
       );
+      // Discard any gesture in progress when the action changes under it.
+      final action = KeyedSubtree(key: ValueKey(intent), child: button);
       // The runtime state is unknown: retrying stays passive, and this is
       // the explicit stop of whatever may still be running or blocking.
       final forceDisconnect =
@@ -727,12 +760,8 @@ class _ConnectionSummary extends StatefulWidget {
 
 class _ConnectionSummaryState extends State<_ConnectionSummary> {
   Timer? _timer;
-  // Counters read for the connection that started at [_trafficSession]. A
-  // tunnel found already running when the window opened has no known start:
-  // its counters are still the engine's own, so they are shown as well.
   TrafficStatistics? _traffic;
-  DateTime? _trafficSession;
-  bool _trafficRead = false;
+  TrafficSampleKey? _trafficKey;
   bool _trafficReading = false;
 
   @override
@@ -750,7 +779,7 @@ class _ConnectionSummaryState extends State<_ConnectionSummary> {
     if (!visible) {
       _timer?.cancel();
       _timer = null;
-      _trafficRead = false;
+      _trafficKey = null;
       return;
     }
     _startTimer();
@@ -762,7 +791,7 @@ class _ConnectionSummaryState extends State<_ConnectionSummary> {
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (!mounted) return;
       if (widget.controller.vpnStatus != VpnStatus.connected) {
-        _trafficRead = false;
+        _trafficKey = null;
       }
       if (widget.controller.connectedAt != null) setState(() {});
       // Counters are read every 2 seconds, only while this page shows a
@@ -773,22 +802,24 @@ class _ConnectionSummaryState extends State<_ConnectionSummary> {
 
   Future<void> _refreshTraffic() async {
     final controller = widget.controller;
-    final session = controller.connectedAt;
     if (_trafficReading || controller.vpnStatus != VpnStatus.connected) {
       return;
     }
+    final key = controller.trafficSampleKey;
+    final timer = _timer;
     _trafficReading = true;
     try {
       final traffic = await controller.trafficStatistics();
       if (!mounted ||
-          controller.connectedAt != session ||
+          _timer != timer ||
+          widget.controller != controller ||
+          controller.trafficSampleKey != key ||
           controller.vpnStatus != VpnStatus.connected) {
         return;
       }
       setState(() {
         _traffic = traffic;
-        _trafficSession = session;
-        _trafficRead = true;
+        _trafficKey = key;
       });
     } finally {
       _trafficReading = false;
@@ -823,8 +854,7 @@ class _ConnectionSummaryState extends State<_ConnectionSummary> {
             controller.vpnStatus == VpnStatus.error ||
             controller.vpnStatus == VpnStatus.blocked) &&
         controller.protocolPreference == VpnProtocolPreference.automatic;
-    final traffic =
-        connected && _trafficRead && _trafficSession == controller.connectedAt
+    final traffic = connected && _trafficKey == controller.trafficSampleKey
         ? _traffic
         : null;
     final locationInfo = Row(
@@ -862,12 +892,15 @@ class _ConnectionSummaryState extends State<_ConnectionSummary> {
               ),
               const SizedBox(height: 5),
               Text(
-                location?.displayName ??
-                    context.tr(
-                      connected
-                          ? 'Emplacement du tunnel non confirmé'
-                          : 'Aucun emplacement disponible',
-                    ),
+                location == null
+                    ? context.tr(
+                        connected
+                            ? 'Emplacement du tunnel non confirmé'
+                            : 'Aucun emplacement disponible',
+                      )
+                    : controller.locationNames
+                          .name(location)
+                          .label(AppLocalizations.of(context).strings),
                 style: theme.textTheme.titleMedium?.copyWith(
                   fontWeight: FontWeight.w700,
                   fontSize: 19,
@@ -931,7 +964,9 @@ class _ConnectionSummaryState extends State<_ConnectionSummary> {
               _ConnectionDetail(
                 icon: Icons.vpn_key_outlined,
                 label: context.tr('Protocole VPN'),
-                value: showAutomatic
+                value: !connected && controller.protocolPreferenceUnreadable
+                    ? context.tr('Statut indisponible')
+                    : showAutomatic
                     ? context.tr('Automatique')
                     : switch (protocol) {
                         VpnProtocol.wireGuard => 'WireGuard',

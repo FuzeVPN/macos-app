@@ -86,9 +86,8 @@ Future<DeviceLab> _lostUnderDialog(
 /// Confirms the change to [serverB], as the window does.
 Future<void> _confirm(AppController app) async {
   final outcome = await app.confirmLocationChange(serverB);
-  if (outcome == LocationChangePreparation.selectedLocally &&
-      app.canRetryWhileBlocked) {
-    await app.retryConnection();
+  if (outcome == LocationChangePreparation.selectedLocally) {
+    await app.retrySelectedLocationWhileBlocked(serverB);
   }
 }
 
@@ -334,8 +333,10 @@ void main() {
     ]) {
       testWidgets('so does one that comes back while the attempt prepares '
           '(${preference.name})', (tester) async {
-        // Only the macOS extension resumes a session meanwhile.
-        if (!PlatformFeatures.systemVpnControls) return;
+        if (PlatformFeatures.isWindows) {
+          markTestSkipped('Only the macOS extension resumes a session here.');
+          return;
+        }
         final lab = await _lost(tester, preference);
         await lab.app.prepareLocationChange(serverB);
         lab.bridge.onPrepare = () => lab.bridge.connected = true;
@@ -350,8 +351,10 @@ void main() {
 
     testWidgets('the attempts go to the server chosen after the account was '
         'refused and signed in again', (tester) async {
-      // Windows signs in once disconnected.
-      if (!PlatformFeatures.apiUnderKillSwitch) return;
+      if (PlatformFeatures.isWindows) {
+        markTestSkipped('Windows signs in once disconnected.');
+        return;
+      }
       final lab = await _lost(tester, VpnProtocolPreference.wireGuard);
       lab.server.silent.add(serverB.id);
       await lab.app.prepareLocationChange(serverB);
@@ -389,8 +392,10 @@ void main() {
       testWidgets('a tunnel that came up as the account session ended is the '
           'one restored later (${another ? 'another' : 'same'} server, '
           '${asked ? 'retry' : 'automatic attempt'})', (tester) async {
-        // The automatic attempts of Windows only resume the tunnel it had.
-        if (!asked && !PlatformFeatures.apiUnderKillSwitch) return;
+        if (!asked && PlatformFeatures.isWindows) {
+          markTestSkipped('Windows only resumes its previous tunnel.');
+          return;
+        }
         final lab = await _lost(tester, VpnProtocolPreference.wireGuard);
         if (another) await lab.app.prepareLocationChange(serverB);
         lab.server.silent.clear();

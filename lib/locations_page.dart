@@ -20,15 +20,78 @@ class _LocationsPage extends StatefulWidget {
 /// One list filter at a time; a server can still match several of them.
 enum _LocationFilter { all, favorites, p2p }
 
+class _ServerKey extends ValueKey<String> {
+  const _ServerKey(super.value);
+}
+
+/// One snapshot for the current ordered catalogue and display language.
+/// Search terms and city ordering are computed only when first used.
+class _LocationDirectory {
+  _LocationDirectory(List<Location> locations, this.strings, this.names)
+    : ordered = List.unmodifiable(locations);
+
+  final List<Location> ordered;
+  final AppStrings strings;
+  final LocationNames names;
+  late final p2pCount = ordered.where((item) => item.p2pAllowed).length;
+  late final countries = [...buildLocationDirectory(ordered)]
+    ..sort(
+      (a, b) => strings.compareNames(
+        strings.countryName(a.countryCode),
+        strings.countryName(b.countryCode),
+      ),
+    );
+  final _cities = <String, List<CityLocationGroup>>{};
+
+  List<CityLocationGroup> cities(CountryLocationGroup country) =>
+      _cities[country.countryCode] ??= [...country.cities]
+        ..sort((a, b) => strings.compareNames(a.city, b.city));
+
+  late final _terms = [
+    for (final item in ordered)
+      (
+        name: foldForSearch(names.name(item).title),
+        city: foldForSearch(item.city),
+      ),
+  ];
+
+  List<Location> filter(
+    _LocationFilter filter,
+    String query,
+    bool Function(Location) isFavorite,
+  ) {
+    final countryMatches = <String, bool>{};
+    bool matchesCountry(String code) =>
+        countryMatches[code] ??= strings.countryMatches(code, query);
+
+    final results = <Location>[];
+    for (var index = 0; index < ordered.length; index++) {
+      final item = ordered[index];
+      if (filter == _LocationFilter.p2p && !item.p2pAllowed) continue;
+      if (filter == _LocationFilter.favorites && !isFavorite(item)) continue;
+      if (query.isEmpty ||
+          _terms[index].name.contains(query) ||
+          _terms[index].city.contains(query) ||
+          matchesCountry(item.countryCode)) {
+        results.add(item);
+      }
+    }
+    return results;
+  }
+}
+
 class _LocationsPageState extends State<_LocationsPage> {
   final _searchController = TextEditingController();
   final _searchFocus = FocusNode();
   Object? _handledSearchRequest;
   final _scrollController = ScrollController();
+  Key? _listKey;
   String _query = '';
   _LocationFilter _filter = _LocationFilter.all;
   String? _countryCode;
   String? _city;
+  _LocationDirectory? _directory;
+  bool _catalogueDirty = true;
 
   List<Location> get _offeredLocations {
     final controller = widget.controller;
@@ -42,17 +105,41 @@ class _LocationsPageState extends State<_LocationsPage> {
   @override
   void didUpdateWidget(covariant _LocationsPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _catalogueDirty = true;
+  }
+
+  _LocationDirectory _directoryFor(AppStrings strings) {
+    final previous = _directory;
+    // A cached Stealth grant may expire between controller notifications.
+    final controller = widget.controller;
+    final timeSensitive =
+        !controller.apiReachable ||
+        controller.protocolPreference == VpnProtocolPreference.stealth;
+    final refresh = _catalogueDirty || previous == null || timeSensitive;
+    final offered = refresh ? _offeredLocations : previous.ordered;
+    final names = refresh ? controller.locationNames : previous.names;
+    _catalogueDirty = false;
+    if (previous != null &&
+        previous.names == names &&
+        previous.strings.language == strings.language &&
+        listEquals(previous.ordered, offered)) {
+      return previous;
+    }
+    return _directory = _LocationDirectory(offered, strings, names);
+  }
+
+  CountryLocationGroup? _currentCountry(_LocationDirectory directory) {
+    if (_countryCode == null) return null;
     // A refreshed catalogue may remove the last available server in a city
     // or country. Return to the closest remaining level, never a stale row.
-    final country = buildLocationDirectory(_offeredLocations)
+    final country = directory.countries
         .where((group) => group.countryCode == _countryCode)
         .firstOrNull;
     if (country == null) {
       _countryCode = null;
       _city = null;
-    } else if (!country.cities.any((group) => _cityKey(group) == _city)) {
-      _city = null;
     }
+    return country;
   }
 
   @override
@@ -74,7 +161,14 @@ class _LocationsPageState extends State<_LocationsPage> {
   }
 
   void _scrollToTop() {
-    if (_scrollController.hasClients) _scrollController.jumpTo(0);
+    if (!_scrollController.hasClients) return;
+    final position = _scrollController.position;
+    if (position.pixels > position.viewportDimension) {
+      // Start a fresh variable-height list on a distant jump (e.g. Ctrl+F).
+      // Otherwise SliverList measures every intervening row on the way up.
+      setState(() => _listKey = UniqueKey());
+    }
+    position.jumpTo(0);
   }
 
   void _focusSearchIfRequested() {
@@ -107,12 +201,18 @@ class _LocationsPageState extends State<_LocationsPage> {
       ? null
       : () => _requestLocationChange(context, widget.controller, location);
 
-  Widget _server(Location location, {String? cityTitle, Key? key}) {
+  Widget _server(
+    _LocationDirectory directory,
+    Location location, {
+    String? cityTitle,
+    Key? key,
+  }) {
     final controller = widget.controller;
     final candidate = _candidate([location]);
     return _LocationRow(
       key: key ?? ValueKey('location-server-${location.id}'),
       location: location,
+      name: directory.names.name(location),
       title: cityTitle,
       unavailableReason: candidate == null
           ? _unavailableReason([location])
@@ -125,7 +225,8 @@ class _LocationsPageState extends State<_LocationsPage> {
     );
   }
 
-  Widget _group({
+  Widget _group(
+    _LocationDirectory directory, {
     required String keySuffix,
     required String name,
     required String countryCode,
@@ -149,7 +250,10 @@ class _LocationsPageState extends State<_LocationsPage> {
           ? _unavailableReason(locations)
           : context
                 .tr(selected ? 'Sélectionné : {server}' : 'Choisir : {server}')
-                .replaceAll('{server}', candidate.displayName),
+                .replaceAll(
+                  '{server}',
+                  directory.names.name(candidate).label(directory.strings),
+                ),
       selected: selected,
       p2pAllowed: candidate?.p2pAllowed ?? false,
       onSelect: _select(candidate),
@@ -165,7 +269,9 @@ class _LocationsPageState extends State<_LocationsPage> {
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
-    final ordered = _offeredLocations;
+    final strings = AppLocalizations.of(context).strings;
+    final directory = _directoryFor(strings);
+    final ordered = directory.ordered;
     final noCompatibleLocation = _NoticeCard(
       icon: Icons.tune_outlined,
       title: 'Protocole VPN',
@@ -174,95 +280,82 @@ class _LocationsPageState extends State<_LocationsPage> {
       actionLabel: 'Réglages',
       onAction: widget.onChooseProtocol,
     );
-    final strings = AppLocalizations.of(context).strings;
-    final countries = [...buildLocationDirectory(ordered)]
-      ..sort(
-        (a, b) => strings.compareNames(
-          strings.countryName(a.countryCode),
-          strings.countryName(b.countryCode),
-        ),
-      );
-    final country = countries
-        .where((group) => group.countryCode == _countryCode)
-        .firstOrNull;
-    final city = country?.cities
-        .where((group) => _cityKey(group) == _city)
-        .firstOrNull;
+    final country = _currentCountry(directory);
+    final city = _city == null
+        ? null
+        : country?.cities
+              .where((group) => _cityKey(group) == _city)
+              .firstOrNull;
+    if (city == null) _city = null;
     final query = foldForSearch(_query.trim());
     final searching = query.isNotEmpty;
     final filtering = searching || _filter != _LocationFilter.all;
     final favoriteCount = ordered.where(controller.isFavoriteLocation).length;
-    final p2pCount = ordered.where((location) => location.p2pAllowed).length;
+    final p2pCount = directory.p2pCount;
     final matches = filtering
-        ? ordered
-              .where(
-                (location) =>
-                    switch (_filter) {
-                      _LocationFilter.all => true,
-                      _LocationFilter.favorites =>
-                        controller.isFavoriteLocation(location),
-                      _LocationFilter.p2p => location.p2pAllowed,
-                    } &&
-                    (foldForSearch(location.displayName).contains(query) ||
-                        foldForSearch(location.city).contains(query) ||
-                        strings.countryMatches(location.countryCode, query)),
-              )
-              .toList(growable: false)
+        ? directory.filter(_filter, query, controller.isFavoriteLocation)
         : const <Location>[];
-    final cities = [...?country?.cities]
-      ..sort((a, b) => strings.compareNames(a.city, b.city));
-    final rows = filtering
-        ? matches.map((location) => _server(location)).toList()
-        : city != null
-        ? city.locations.map((location) => _server(location)).toList()
-        : country != null
-        ? cities.map((group) {
-            final keySuffix = 'city-${country.countryCode}-${_cityKey(group)}';
-            if (group.locations.length == 1) {
-              return _server(
-                group.locations.single,
-                cityTitle: group.city,
-                key: ValueKey('location-select-$keySuffix'),
-              );
-            }
-            return _group(
-              keySuffix: keySuffix,
-              name: group.city,
-              countryCode: country.countryCode,
-              locations: group.locations,
-              count: AppLocalizations.of(
-                context,
-              ).strings.serverCount(group.locations.length),
-              openLabel: 'Serveurs',
-              openTooltip: context
-                  .tr('Serveurs à {name}')
-                  .replaceAll('{name}', group.city),
-              onOpen: () => _navigate(
-                countryCode: country.countryCode,
-                city: _cityKey(group),
-              ),
-            );
-          }).toList()
-        : countries.map((group) {
-            final name = _countryName(context, group.countryCode);
-            return _group(
-              keySuffix: 'country-${group.countryCode}',
-              name: name,
-              countryCode: group.countryCode,
-              locations: group.locations,
-              count:
-                  '${AppLocalizations.of(context).strings.cityCount(group.cities.length)} · ${AppLocalizations.of(context).strings.serverCount(group.locations.length)}',
-              openLabel: 'Villes',
-              openTooltip: context
-                  .tr('Villes de {name}')
-                  .replaceAll('{name}', name),
-              onOpen: () => _navigate(countryCode: group.countryCode),
-            );
-          }).toList();
-
     final visibleLocations = filtering
         ? matches
         : city?.locations ?? country?.locations ?? ordered;
+    final showServers = filtering || city != null;
+    final rowCount = showServers
+        ? visibleLocations.length
+        : country?.cities.length ?? directory.countries.length;
+
+    // Let Flutter move the focused star with its server when a favorite
+    // changes rank. Do not request focus again after an asynchronous save.
+    late final serverIndices = {
+      for (var i = 0; i < visibleLocations.length; i++)
+        visibleLocations[i].id: i,
+    };
+
+    Widget rowAt(int index) {
+      if (showServers) return _server(directory, visibleLocations[index]);
+      if (country != null) {
+        final group = directory.cities(country)[index];
+        final keySuffix = 'city-${country.countryCode}-${_cityKey(group)}';
+        if (group.locations.length == 1) {
+          return _server(
+            directory,
+            group.locations.single,
+            cityTitle: group.city,
+            key: ValueKey('location-select-$keySuffix'),
+          );
+        }
+        return _group(
+          directory,
+          keySuffix: keySuffix,
+          name: group.city,
+          countryCode: country.countryCode,
+          locations: group.locations,
+          count: strings.serverCount(group.locations.length),
+          openLabel: 'Serveurs',
+          openTooltip: context
+              .tr('Serveurs à {name}')
+              .replaceAll('{name}', group.city),
+          onOpen: () => _navigate(
+            countryCode: country.countryCode,
+            city: _cityKey(group),
+          ),
+        );
+      }
+      final group = directory.countries[index];
+      final name = _countryName(context, group.countryCode);
+      return _group(
+        directory,
+        keySuffix: 'country-${group.countryCode}',
+        name: name,
+        countryCode: group.countryCode,
+        locations: group.locations,
+        count:
+            '${strings.cityCount(group.cities.length)} · ${strings.serverCount(group.locations.length)}',
+        openLabel: 'Villes',
+        openTooltip: context.tr('Villes de {name}').replaceAll('{name}', name),
+        onOpen: () => _navigate(countryCode: group.countryCode),
+      );
+    }
+
     // The title names what the list shows: the chosen filter (a search with
     // Tous covers every country) or the current level of the country > city >
     // server directory.
@@ -312,6 +405,45 @@ class _LocationsPageState extends State<_LocationsPage> {
             : controller.refreshLocations,
         icon: const Icon(Icons.refresh),
       ),
+      trailingSliver: controller.isLoadingLocations || rowCount == 0
+          ? const SliverToBoxAdapter()
+          : DecoratedSliver(
+              decoration: BoxDecoration(
+                color: scheme.surface,
+                border: Border.all(color: scheme.outlineVariant),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              sliver: SliverPadding(
+                padding: const EdgeInsets.all(1),
+                sliver: SliverList.separated(
+                  key: _listKey,
+                  itemCount: rowCount,
+                  findItemIndexCallback: showServers
+                      ? (key) =>
+                            key is _ServerKey ? serverIndices[key.value] : null
+                      : null,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (_, index) {
+                    final row = rowAt(index);
+                    const corner = Radius.circular(9);
+                    return ClipRRect(
+                      key: showServers
+                          ? _ServerKey(visibleLocations[index].id)
+                          : null,
+                      clipBehavior: index > 0 && index < rowCount - 1
+                          ? Clip.none
+                          : Clip.antiAlias,
+                      borderRadius: BorderRadius.vertical(
+                        top: index == 0 ? corner : Radius.zero,
+                        bottom: index == rowCount - 1 ? corner : Radius.zero,
+                      ),
+                      child: row,
+                    );
+                  },
+                ),
+              ),
+            ),
+      semanticChildCount: controller.isLoadingLocations ? 0 : rowCount,
       child: controller.isLoadingLocations
           ? const Center(
               child: Padding(
@@ -438,7 +570,7 @@ class _LocationsPageState extends State<_LocationsPage> {
                   ),
                 ),
                 const SizedBox(height: 24),
-                if (controller.locationSettingsError case final error?) ...[
+                for (final error in controller.locationSettingsErrors) ...[
                   _NoticeCard(
                     icon: Icons.error_outline,
                     title: 'À vérifier',
@@ -494,9 +626,7 @@ class _LocationsPageState extends State<_LocationsPage> {
                         ),
                       ),
                       Text(
-                        AppLocalizations.of(
-                          context,
-                        ).strings.serverCount(visibleLocations.length),
+                        strings.serverCount(visibleLocations.length),
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: scheme.onSurfaceVariant,
                         ),
@@ -505,7 +635,7 @@ class _LocationsPageState extends State<_LocationsPage> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                if (rows.isEmpty)
+                if (rowCount == 0)
                   _NoticeCard(
                     icon: Icons.search_off_outlined,
                     title: 'Aucun emplacement trouvé',
@@ -518,22 +648,6 @@ class _LocationsPageState extends State<_LocationsPage> {
                             setState(() => _filter = _LocationFilter.all);
                             _scrollToTop();
                           },
-                  )
-                else
-                  Container(
-                    decoration: BoxDecoration(
-                      color: scheme.surface,
-                      border: Border.all(color: scheme.outlineVariant),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: ListView.separated(
-                      shrinkWrap: true,
-                      physics: const NeverScrollableScrollPhysics(),
-                      itemCount: rows.length,
-                      separatorBuilder: (_, _) => const Divider(height: 1),
-                      itemBuilder: (_, index) => rows[index],
-                    ),
                   ),
               ],
             ),

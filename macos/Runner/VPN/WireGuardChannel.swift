@@ -90,7 +90,7 @@ final class WireGuardChannel {
         case "connect": connect(arguments, stealth: false, reply: reply)
         case "connectAmneziaWg": connectAmneziaWg(arguments, reply: reply)
         case "connectStealth": connect(arguments, stealth: true, reply: reply)
-        case "disconnect": disconnect(reply)
+        case "disconnect": disconnect(arguments, reply: reply)
         case "getOrCreateAmneziaWgPublicKey": getOrCreateAmneziaWgPublicKey(arguments, reply: reply)
         case "getOrCreatePublicKey": getOrCreatePublicKey(arguments, reply: reply)
         case "isAmneziaWgAvailable": reply.success(SystemExtensionActivator.shared.isExtensionBundlePresent)
@@ -157,13 +157,12 @@ final class WireGuardChannel {
     /// Tells a running session that a local identity changed, so that it
     /// drops its reconnect caches and its restore record (DESIGN §2.6).
     /// Without a session that answers, the record is given up through the
-    /// configuration, for the next start (TunnelController). Best effort:
-    /// every reconnect secret carries the current binding, so a cache bound
-    /// to the previous key can no longer reconnect anyway.
+    /// configuration, for the next start (TunnelController). Report a
+    /// partial cleanup even when the local Keychain operation succeeded.
     private func notifyIdentityChange(
         _ method: String,
         arguments: JSONValue? = nil,
-        completion: @escaping () -> Void
+        completion: @escaping (TunnelError?) -> Void
     ) {
         guard controller.isSessionRunning else {
             controller.forgetRestoreRecord(completion: completion)
@@ -174,7 +173,15 @@ final class WireGuardChannel {
             timeout: TunnelController.Timeout.cancel
         ) { result in
             guard case .failure(let error) = result else {
-                completion()
+                completion(nil)
+                return
+            }
+            if error.code == "runtime_owned_by_another_user" {
+                completion(nil)
+                return
+            }
+            if error.code == "connection_cancelled" {
+                completion(error)
                 return
             }
             self.log.info("identity change notice not delivered: \(error.code, privacy: .public)")
@@ -192,7 +199,7 @@ final class WireGuardChannel {
     // MARK: 1. activeProtocol
 
     private func activeProtocol(_ reply: OnceResult) {
-        controller.currentStatus { status in
+        controller.currentStatus(unavailable: { reply.failure(TunnelError("runtime_status_unavailable")) }) { status in
             guard TunnelController.isRunning(status) else {
                 reply.success(nil)
                 return
@@ -304,14 +311,16 @@ final class WireGuardChannel {
                 finish(.failure(TunnelError("key_unavailable")))
                 return
             }
-            let secret: JSONValue = .object([
+            let transaction = configuration.protection.killSwitch ? UUID().uuidString : nil
+            var secret: [String: JSONValue] = [
                 "privateKey": .string(keys.privateKey),
                 "binding": .object([
                     "user": .string(IdentityKeychain.userBinding),
                     "account": .string(configuration.accountId),
                     "publicKey": .string(keys.publicKey),
                 ]),
-            ])
+            ]
+            if let transaction = transaction { secret[TunnelIPC.restoreTransaction] = .string(transaction) }
             let request = ConnectRequest(
                 plan: SessionPlan(owner: .amneziawg, protection: configuration.protection),
                 prepare: TunnelRequest(
@@ -320,7 +329,7 @@ final class WireGuardChannel {
                 ),
                 method: TunnelMethod.wireguard("connectAmneziaWg"),
                 arguments: .object(object),
-                secret: secret
+                secret: .object(secret)
             )
             self.controller.connect(request, automaticResume: automaticResume, attempt: attempt) { result in
                 guard case .success(let value) = result else {
@@ -328,29 +337,35 @@ final class WireGuardChannel {
                     return
                 }
                 if IdentityStore.saveAmneziaWgProfile(arguments: .object(object), publicKey: keys.publicKey) {
-                    finish(.success(value))
+                    self.controller.commitRestore(transaction) { finish(.success(value)) }
                     return
                 }
                 // RememberAmneziaWgProfile failing fails the connection
                 // (WT:1578): stop the engine, then the usual failure cleanup.
                 let error = TunnelError.stage("storage_failure", "amneziawg_profile")
-                self.controller.suspendForMigration(family: .wireguard) { _ in
-                    self.controller.endFailedConnect(
-                        error,
-                        retainsProtection: configuration.protection.retainsProtectionAfterFailure,
-                        startedNow: false,
-                        completion: finish
-                    )
-                }
+                self.controller.endFailedLocalCommit(
+                    error,
+                    retainsProtection: configuration.protection.retainsProtectionAfterFailure,
+                    attempt: attempt,
+                    completion: finish
+                )
             }
         }
     }
 
     // MARK: 6. disconnect
 
-    private func disconnect(_ reply: OnceResult) {
+    private func disconnect(_ arguments: ChannelArguments?, reply: OnceResult) {
+        guard let arguments = arguments, let scope = DisconnectScope(arguments.value) else {
+            reply.failure(TunnelError("invalid_argument"))
+            return
+        }
         serialized(reply) { done in
-            self.controller.disconnect(family: .wireguard, stopTimeoutCode: "tunnel_failure") { error in
+            self.controller.disconnect(
+                family: .wireguard, stopTimeoutCode: "tunnel_failure",
+                onlyCurrentUser: scope.onlyCurrentUser, sharedSession: scope.sharedSession,
+                expectedSessionGeneration: scope.expectedSessionGeneration
+            ) { error in
                 WireGuardChannel.complete(reply, error)
                 done()
             }
@@ -433,7 +448,9 @@ final class WireGuardChannel {
                     return
                 }
                 let ready = IdentityStore.wireGuard(for: account).map { $0.publicKey }
-                self.notifyIdentityChange("recreateIdentityForAccount") { completion(ready) }
+                self.notifyIdentityChange("recreateIdentityForAccount") { error in
+                    if let error = error { completion(.failure(error)) } else { completion(ready) }
+                }
             }
             switch running {
             case .some(false):
@@ -458,7 +475,11 @@ final class WireGuardChannel {
     /// IsWireGuardSessionActive: a running session of the WireGuard family,
     /// an on-demand rule armed for it, or a state that cannot be read.
     private func wireGuardSessionActive(completion: @escaping (Bool) -> Void) {
-        controller.currentStatus { status in
+        controller.currentStatus(unavailable: { completion(true) }) { status in
+            if self.controller.sessionOfAnotherUser {
+                completion(false)
+                return
+            }
             let savedOwner = self.controller.savedOwner ?? TunnelOwner.none
             if self.controller.isOnDemandEnabled && TunnelFamily.wireguard.reports(savedOwner) {
                 completion(true)
@@ -489,14 +510,20 @@ final class WireGuardChannel {
     }
 
     private func isNetworkProtectionActive(_ reply: OnceResult) {
-        controller.networkProtectionStatus(family: .wireguard) { status in
-            reply.success(status["active"]?.boolValue ?? false)
+        controller.networkProtectionStatus(family: .wireguard) { result in
+            switch result {
+            case .success(let status): reply.success(status["active"]?.boolValue ?? false)
+            case .failure(let error): reply.failure(error)
+            }
         }
     }
 
     private func networkProtectionStatus(_ reply: OnceResult) {
-        controller.networkProtectionStatus(family: .wireguard) { status in
-            reply.success(JSONValue.object(status).anyValue)
+        controller.networkProtectionStatus(family: .wireguard) { result in
+            switch result {
+            case .success(let status): reply.success(JSONValue.object(status).anyValue)
+            case .failure(let error): reply.failure(error)
+            }
         }
     }
 
@@ -587,10 +614,10 @@ final class WireGuardChannel {
                     return
                 }
                 let ready = IdentityStore.wireGuard(for: account)
-                self.notifyIdentityChange("recreateIdentityForAccount") {
+                self.notifyIdentityChange("recreateIdentityForAccount") { invalidationError in
                     switch ready {
                     case .failure(let error): complete(error)
-                    case .success: complete(nil)
+                    case .success: complete(invalidationError)
                     }
                 }
             }
@@ -659,8 +686,8 @@ final class WireGuardChannel {
                     reply.failure(WireGuardChannel.failure("tunnel_active"))
                     done()
                 } else if IdentityStore.resetAmneziaWg(account: account) {
-                    self.notifyIdentityChange("resetAmneziaWgIdentity", arguments: forwarded) {
-                        reply.success(nil)
+                    self.notifyIdentityChange("resetAmneziaWgIdentity", arguments: forwarded) { error in
+                        WireGuardChannel.complete(reply, error)
                         done()
                     }
                 } else {
@@ -685,8 +712,8 @@ final class WireGuardChannel {
                     WireGuardChannel.complete(reply, error)
                     done()
                 } else {
-                    self.notifyIdentityChange("resetIdentity") {
-                        WireGuardChannel.complete(reply, nil)
+                    self.notifyIdentityChange("resetIdentity") { error in
+                        WireGuardChannel.complete(reply, error)
                         done()
                     }
                 }
@@ -697,7 +724,7 @@ final class WireGuardChannel {
     // MARK: 21. resolveApiAddresses
 
     private func resolveApiAddresses(_ reply: OnceResult) {
-        controller.currentStatus { status in
+        controller.currentStatus(unavailable: { reply.failure(TunnelError("runtime_status_unavailable")) }) { status in
             // No session, or no kill switch: the system DNS works. With the
             // kill switch the standby blocks everything but the split
             // exclusions, whatever the split mode.

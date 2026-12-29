@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
@@ -25,6 +26,7 @@ class _DeviceController extends AppController {
       emailVerified: true,
     );
     deviceLimit = 4;
+    currentDeviceId = 'device-0';
     devices = List.generate(
       4,
       (index) => VpnDevice(
@@ -48,9 +50,6 @@ class _DeviceController extends AppController {
 
   @override
   Future<void> refreshDevices() async {}
-
-  @override
-  bool isCurrentDevice(VpnDevice device) => device.deviceId == 'device-0';
 
   @override
   Future<DeviceRevocationResult> revokeDevice(VpnDevice device) async {
@@ -149,6 +148,67 @@ void main() {
     );
   }
 
+  testWidgets('same-name devices have stable, distinct keyboard actions', (
+    tester,
+  ) async {
+    withHostPlatform(HostPlatform.macos);
+    _setSize(tester, const Size(1080, 640));
+    const name = 'FuzeVPN 1.4.7 -- macOS 15.3';
+    const ids = ['remote-synthetic-1', 'remote-synthetic-2'];
+    final controller = _DeviceController()
+      ..devices = [
+        for (final id in ids)
+          VpnDevice(
+            deviceId: id,
+            name: name,
+            location: null,
+            createdAt: DateTime(2026, 9, 10, 15, 42),
+          ),
+      ];
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(FuzeVpnApp(controller: controller));
+    await tester.pumpAndSettle();
+    final references = <String>{};
+    for (final id in ids) {
+      final row = find.byKey(ValueKey('device-row-$id'));
+      final action = find.byKey(ValueKey('device-remove-$id'));
+      final details = tester.widget<Text>(
+        find.descendant(of: row, matching: find.textContaining('#')),
+      ).data!;
+      expect(details, contains('15:42'));
+      expect(details, isNot(contains(id)));
+      expect(references.add(details), isTrue);
+      final label = tester.getSemantics(action).label;
+      expect(label, contains(name));
+      expect(label, contains(details));
+      final text = find.descendant(of: action, matching: find.byType(Text));
+      Focus.of(tester.element(text)).requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.textContaining(details),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.widgetWithText(FilledButton, 'Retirer'));
+      await tester.pumpAndSettle();
+      expect(controller.revoked.last, id);
+      controller
+        ..devices = controller.devices.reversed.toList()
+        ..notifyListeners();
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: row, matching: find.text(details)),
+        findsOneWidget,
+      );
+    }
+    expect(controller.revoked, ids);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'compact removal actions still require the correct confirmation',
     (tester) async {
@@ -203,9 +263,12 @@ void main() {
           );
         }
         controller.selectSection(AppSection.connection);
-        await tester.pumpAndSettle();
+        // A changed account removes the dialog on the next frame. A tap
+        // that was already on its way still cannot revoke the old device.
+        if (sameAccount) await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(FilledButton, 'Retirer'));
         await tester.pumpAndSettle();
+        expect(find.text('Retirer cet appareil ?'), findsNothing);
         expect(controller.revoked, sameAccount ? ['device-1'] : isEmpty);
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox.shrink());
@@ -213,4 +276,30 @@ void main() {
       },
     );
   }
+
+  testWidgets('A07 a device that became local needs a second confirmation', (
+    tester,
+  ) async {
+    _setSize(tester, const Size(1080, 640));
+    final controller = _DeviceController();
+    await tester.pumpWidget(FuzeVpnApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('device-remove-device-1')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('« Téléphone »'), findsOneWidget);
+
+    controller.currentDeviceId = 'device-1';
+    await tester.tap(find.widgetWithText(FilledButton, 'Retirer'));
+    await tester.pumpAndSettle();
+    expect(controller.revoked, isEmpty);
+    expect(
+      find.textContaining('Cet appareil est utilisé ici.'),
+      findsOneWidget,
+    );
+    await tester.tap(find.widgetWithText(FilledButton, 'Retirer'));
+    await tester.pumpAndSettle();
+    expect(controller.revoked, ['device-1']);
+    await tester.pumpWidget(const SizedBox.shrink());
+    controller.dispose();
+  });
 }

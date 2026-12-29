@@ -18,6 +18,7 @@
 #                 assessment of "Notarized Developer ID"
 
 source "$(dirname "$0")/lib/common.sh"
+source "$FUZE_ROOT/tools/lib/signing.sh"
 
 app=""
 signed=0
@@ -69,20 +70,10 @@ done
 mach_service="$(/usr/libexec/PlistBuddy -c 'Print :NetworkExtension:NEMachServiceName' "$extension/Contents/Info.plist" 2>/dev/null || true)"
 [[ "$mach_service" == *".$bundle_id.tunnel" ]] || fuze_die "unexpected NEMachServiceName of the extension: $mach_service"
 
-binaries=("$app/Contents/MacOS/$(plist_value "$app" CFBundleExecutable)"
-          "$extension/Contents/MacOS/$(plist_value "$extension" CFBundleExecutable)")
 expected_archs="$(fuze_pin macos.archs | /usr/bin/python3 -I -c 'import json,sys;print(" ".join(sorted(json.load(sys.stdin))))')"
-for binary in "${binaries[@]}"; do
-  [[ -f "$binary" ]] || fuze_die "missing executable $binary"
-  archs="$(lipo -archs "$binary" | tr ' ' '\n' | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ $//')"
-  [[ "$archs" == "$expected_archs" ]] || fuze_die "$binary has architectures '$archs', expected '$expected_archs'"
-  # Each slice has its own deployment target.
-  for arch in $expected_archs; do
-    minos="$(otool -arch "$arch" -l "$binary" | awk '/LC_BUILD_VERSION/{found=1} found && $1=="minos"{print $2; found=0}')"
-    [[ "$minos" == "$deployment_target" ]] \
-      || fuze_die "the $arch slice of $binary has deployment target '$minos', expected $deployment_target"
-  done
-done
+runner="$app/Contents/MacOS/$(plist_value "$app" CFBundleExecutable)"
+tunnel="$extension/Contents/MacOS/$(plist_value "$extension" CFBundleExecutable)"
+/usr/bin/python3 -I "$FUZE_ROOT/tools/check-mach-o.py" "$app" "$runner" "$tunnel" "$deployment_target" "$expected_archs"
 fuze_log "Bundle layout, architectures ($expected_archs) and deployment target $deployment_target verified"
 
 if [[ "$signed" != "1" ]]; then
@@ -99,18 +90,40 @@ fi
   || fuze_die "signed builds include OpenVPN: remove FUZE_OPENVPN from macos/Configs/Signing.local.xcconfig and build again"
 
 codesign --verify --deep --strict --verbose=2 "$app" || fuze_die "the application signature is invalid"
+fuze_require security shasum
+work="$(mktemp -d "${TMPDIR:-/tmp}/fuzevpn-check.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
 for bundle in "$app" "$extension"; do
   details="$(codesign --display --verbose=4 "$bundle" 2>&1)"
   grep -q '^Authority=Developer ID Application: ' <<<"$details" || fuze_die "$bundle is not signed with a Developer ID Application certificate"
   grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]*\(.*runtime.*\)' <<<"$details" || fuze_die "$bundle is not signed with the hardened runtime"
   grep -q '^Timestamp=' <<<"$details" || fuze_die "$bundle has no secure timestamp"
   actual_team="$(sed -n 's/^TeamIdentifier=//p' <<<"$details")"
-  if [[ -n "$team" && "$actual_team" != "$team" ]]; then
+  [[ "$actual_team" =~ ^[A-Z0-9]{10}$ ]] || fuze_die "$bundle has no valid team identifier"
+  if [[ -z "$team" ]]; then
+    team="$actual_team"
+  elif [[ "$actual_team" != "$team" ]]; then
     fuze_die "$bundle is signed by team $actual_team, expected $team"
   fi
-  [[ -f "$bundle/Contents/embedded.provisionprofile" ]] || fuze_die "$bundle has no embedded provisioning profile"
+  if [[ "$bundle" == "$app" ]]; then
+    identifier="$bundle_id"
+    source_plist="$FUZE_ROOT/macos/Runner/Release.entitlements"
+  else
+    identifier="$tunnel_id"
+    source_plist="$FUZE_ROOT/macos/PacketTunnel/PacketTunnel.entitlements"
+  fi
+  profile="$bundle/Contents/embedded.provisionprofile"
+  [[ -f "$profile" ]] || fuze_die "$bundle has no embedded provisioning profile"
+  security cms -D -i "$profile" > "$work/profile.plist" || fuze_die "cannot decode $profile"
+  codesign --display --entitlements - --xml "$bundle" > "$work/signed.plist" 2>/dev/null \
+    || fuze_die "cannot read the signed entitlements of $bundle"
+  certificate="$(signing_certificate_of "$bundle")"
+  /usr/bin/python3 -I "$FUZE_ROOT/tools/signing-profile.py" --profile "$work/profile.plist" \
+    --name "$profile" --team "$team" --bundle "$identifier" --certificate "$certificate" \
+    --entitlements "$source_plist" --verify "$work/signed.plist" "$bundle_id"
 done
-app_team="$(codesign --display --verbose=2 "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+[[ "$mach_service" == "$team.$bundle_id.tunnel" ]] \
+  || fuze_die "the extension Mach service does not match team $team"
 
 # Nested code copied by the Flutter embedding (frameworks, libraries): the
 # same Developer ID team and a secure timestamp, or notarization fails.
@@ -119,32 +132,10 @@ if [[ -d "$app/Contents/Frameworks" ]]; then
     details="$(codesign --display --verbose=4 "$nested" 2>&1)" || fuze_die "$nested is not signed"
     grep -q '^Authority=Developer ID Application: ' <<<"$details" || fuze_die "$nested is not signed with a Developer ID Application certificate"
     grep -q '^Timestamp=' <<<"$details" || fuze_die "$nested has no secure timestamp"
-    [[ "$(sed -n 's/^TeamIdentifier=//p' <<<"$details")" == "$app_team" ]] || fuze_die "$nested is signed by another team"
+    [[ "$(sed -n 's/^TeamIdentifier=//p' <<<"$details")" == "$team" ]] || fuze_die "$nested is signed by another team"
   done < <(find "$app/Contents/Frameworks" \( -name '*.framework' -o -name '*.dylib' \) -print0)
 fi
 
-app_entitlements="$(codesign --display --entitlements - --xml "$app" 2>/dev/null)"
-extension_entitlements="$(codesign --display --entitlements - --xml "$extension" 2>/dev/null)"
-grep -q 'com.apple.developer.system-extension.install' <<<"$app_entitlements" || fuze_die "the application lacks the system extension install entitlement"
-for entitlements in "$app_entitlements" "$extension_entitlements"; do
-  grep -q 'packet-tunnel-provider-systemextension' <<<"$entitlements" || fuze_die "a bundle lacks the packet-tunnel-provider-systemextension entitlement"
-  grep -q 'com.apple.security.application-groups' <<<"$entitlements" || fuze_die "a bundle lacks its application group"
-  if grep -q 'com.apple.security.get-task-allow' <<<"$entitlements"; then
-    fuze_die "a release bundle must not carry get-task-allow"
-  fi
-done
-# The extension's Mach service name must lie in an application group that
-# both bundles hold: <Team ID>.com.fuzevpn.mac.
-for entitlements in "$app_entitlements" "$extension_entitlements"; do
-  /usr/bin/python3 -I -c '
-import plistlib, sys
-groups = plistlib.loads(sys.stdin.buffer.read()).get("com.apple.security.application-groups", [])
-team, bundle_id, service = sys.argv[1:4]
-expected = team + "." + bundle_id
-sys.exit(0 if expected in groups and service == expected + ".tunnel" else 1)
-' "$app_team" "$bundle_id" "$mach_service" <<<"$entitlements" \
-    || fuze_die "the application group or the extension Mach service does not match team $app_team"
-done
 fuze_log "Developer ID signatures, hardened runtime and entitlements verified"
 
 if [[ "$notarized" == "1" ]]; then

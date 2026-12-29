@@ -14,12 +14,19 @@ import 'secure_store.dart';
 enum _Answer { renewed, refused, upgradeConflict, upgradeUnknown, unavailable }
 
 typedef _Outcome = ({String? token, Object? failure});
+typedef _RevocationId = (String, String?, bool);
+typedef _RevocationSnapshot = ({
+  List<PendingRevocation> entries,
+  bool readable,
+  bool canRecover,
+  bool hasRecovery,
+});
 
 /// A sign-out the server has not confirmed yet: the request that ends the
 /// session, sent again until the server answers it.
 class PendingRevocation {
   /// Ends a renewable session with its refresh token.
-  const PendingRevocation.refresh(this.token)
+  const PendingRevocation.refresh(this.token, {this.replacesRequestId})
     : requestId = null,
       renewsFirst = false;
 
@@ -29,7 +36,8 @@ class PendingRevocation {
   /// stored before it is first sent: only that same request may be
   /// presented again, as for any session request.
   const PendingRevocation.classic(this.token, String this.requestId)
-    : renewsFirst = false;
+    : replacesRequestId = null,
+      renewsFirst = false;
 
   /// Ends a renewable session whose renewal was stored but never answered:
   /// the server may have committed it, which retires [token]. That same
@@ -37,16 +45,23 @@ class PendingRevocation {
   /// token, which is then ended. A renewal the server refuses otherwise than
   /// with 401 leaves [token] current: it is ended directly.
   const PendingRevocation.renewal(this.token, String this.requestId)
-    : renewsFirst = true;
+    : replacesRequestId = null,
+      renewsFirst = true;
 
   final String token;
   final String? requestId;
+
+  // If only the recovery queue could be updated, the primary may still
+  // contain the already-answered request that produced this refresh token.
+  final String? replacesRequestId;
 
   /// The pending renewal is presented again before the logout.
   final bool renewsFirst;
 
   /// The classic token is converted before the logout.
   bool get convertsFirst => requestId != null && !renewsFirst;
+
+  _RevocationId get _id => (token, requestId, renewsFirst);
 
   Map<String, String> toJson() => {
     'kind': renewsFirst
@@ -56,6 +71,7 @@ class PendingRevocation {
         : 'refresh',
     'token': token,
     if (requestId case final id?) 'request_id': id,
+    if (replacesRequestId case final id?) 'replaces_request_id': id,
   };
 
   static PendingRevocation? tryParse(Object? value) {
@@ -67,7 +83,14 @@ class PendingRevocation {
     }
     switch (value['kind']) {
       case 'refresh':
-        return PendingRevocation.refresh(token);
+        final replaced = value['replaces_request_id'];
+        return PendingRevocation.refresh(
+          token,
+          replacesRequestId: replaced is String &&
+                  RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(replaced)
+              ? replaced
+              : null,
+        );
       case 'classic':
         final requestId = value['request_id'];
         if (!SessionRenewal.isApiToken(token) ||
@@ -91,41 +114,47 @@ class PendingRevocation {
 /// Where unconfirmed sign-outs wait, protected like the session itself
 /// (the same native protected store, DPAPI or Keychain, its own record).
 class SessionRevocationStore {
-  const SessionRevocationStore();
+  const SessionRevocationStore() : _key = key;
+
+  // A failure can be specific to the primary item. A second Keychain item
+  // lets us preserve new sign-outs without overwriting an unreadable queue.
+  const SessionRevocationStore._recovery() : _key = recoveryKey;
+  final String _key;
 
   // Resolved per call: the name depends on the host (PlatformFeatures).
   static MethodChannel get _channel =>
       MethodChannel(PlatformFeatures.nativeChannel('secure_store'));
   static const key = 'pending_session_revocations';
+  static const recoveryKey = 'pending_session_revocations_recovery';
 
-  /// An unreadable record holds nothing that could still be sent safely.
+  /// Only a recognized record can be edited. A newer client may have
+  /// stored a format that this version cannot replay.
   Future<List<PendingRevocation>> read() async {
-    final value = await _channel.invokeMethod<String>('read', {'key': key});
+    final value = await _channel.invokeMethod<String>('read', {'key': _key});
     if (value == null) return const [];
-    var entries = const <PendingRevocation>[];
-    var valid = false;
+    final Object? json;
     try {
-      final json = jsonDecode(value);
-      if (json is Map && json['version'] == 1 && json['entries'] is List) {
-        final stored = json['entries'] as List;
-        entries = stored
-            .map(PendingRevocation.tryParse)
-            .whereType<PendingRevocation>()
-            .toList(growable: false);
-        valid = entries.length == stored.length;
-      }
+      json = jsonDecode(value);
     } on FormatException {
-      // Falls through: never repeats the stored value.
+      // Do not propagate the decoder exception containing the stored bytes.
+      throw const FormatException('Invalid session revocation record.');
     }
-    // An unreadable part is dropped at once: the readable entries are kept.
-    if (!valid) await write(entries);
+    if (json is! Map || json['version'] != 1 || json['entries'] is! List) {
+      throw const FormatException('Unknown session revocation record.');
+    }
+    final stored = json['entries'] as List;
+    final entries = stored
+        .map(PendingRevocation.tryParse)
+        .whereType<PendingRevocation>()
+        .toList(growable: false);
+    if (entries.length != stored.length) await write(entries);
     return entries;
   }
 
   Future<void> write(List<PendingRevocation> entries) => entries.isEmpty
-      ? _channel.invokeMethod<void>('delete', {'key': key})
+      ? _channel.invokeMethod<void>('delete', {'key': _key})
       : _channel.invokeMethod<void>('write', {
-          'key': key,
+          'key': _key,
           'value': jsonEncode({
             'version': 1,
             'entries': [for (final entry in entries) entry.toJson()],
@@ -147,10 +176,12 @@ class SessionRenewal {
     required this._api,
     required this._store,
     DateTime Function()? now,
+    Duration Function()? elapsed,
     Future<void> Function(Duration delay)? wait,
     Random? random,
     this._revocations = const SessionRevocationStore(),
   }) : _now = now ?? DateTime.now,
+       _elapsed = elapsed ?? startRetryClock(),
        _wait = wait ?? Future<void>.delayed,
        _random = random ?? Random.secure();
 
@@ -178,9 +209,11 @@ class SessionRenewal {
   final ApiClient _api;
   final SecureStore _store;
   final DateTime Function() _now;
+  final Duration Function() _elapsed;
   final Future<void> Function(Duration) _wait;
   final Random _random;
   final SessionRevocationStore _revocations;
+  static const _recovery = SessionRevocationStore._recovery();
   // Serialize the local record independently of the network. A slow replay
   // must not delay recording another sign-out before clearing its session.
   Future<void> _revocationQueue = Future.value();
@@ -190,6 +223,9 @@ class SessionRenewal {
   DateTime? _nextRevocationAttempt;
   // Entries the native store refused to keep: still sent again in this run.
   final _unstoredRevocations = <PendingRevocation>[];
+  // An answered rotation may have replaced a classic request with a refresh
+  // token while the queue could not be updated. Do not send both on replay.
+  final _supersededRevocations = <_RevocationId>{};
 
   Future<void> _queue = Future.value();
   int _running = 0;
@@ -207,7 +243,7 @@ class SessionRenewal {
   // the current one: a long command keeps its token over several rotations.
   final _retired = <String>[];
   static const _maxRetired = 16;
-  DateTime? _retryAt;
+  Duration? _retryAt;
   Object? _failure;
 
   /// The API gives every access token as 43 base64url characters (32 bytes)
@@ -219,15 +255,20 @@ class SessionRenewal {
 
   /// The access token for an authenticated call, renewed first when it
   /// expires within [renewalMargin]. Null when no session is stored.
-  Future<String?> accessToken() => _store.token().then<String?>((token) {
+  Future<String?> accessToken() async {
+    final generation = _generation;
+    if (_pendingSignOuts != 0) return null;
+    final token = await _store.token();
+    if (generation != _generation) return null;
     // An authenticated call means the API may be reachable again: a
     // sign-out it never confirmed is sent again, without delaying the call.
     if (token != null) unawaited(replayRevocations());
     // A classic token of another form is handed out as stored, without
     // delaying the caller.
     if (token == null || !isApiToken(token)) return token;
-    return current(token);
-  });
+    final settled = await current(token);
+    return generation == _generation ? settled : null;
+  }
 
   /// [token], as just read from storage, once a pending request has been
   /// answered, the access renewed when due and, with [upgrade], a classic
@@ -244,14 +285,18 @@ class SessionRenewal {
   /// Null leaves the 401 to the caller's usual handling.
   Future<String?> retryToken(String rejected) async {
     if (!isApiToken(rejected)) return null;
-    if (!_retired.contains(rejected) && rejected != await _store.token()) {
-      return null;
-    }
-    // The server refused this access: it is renewed without waiting for the
-    // local clock, which may run behind the server's, to call it due.
-    final outcome = await _serial(
-      () => _run(upgrade: false, expired: rejected),
-    );
+    final generation = _generation;
+    // Validate inside the rotation queue. Otherwise save(B) can run between
+    // validating A's rejected token and selecting the token for its retry.
+    final outcome = await _serial<_Outcome?>(() async {
+      if (generation != _generation || _pendingSignOuts != 0) return null;
+      if (!_retired.contains(rejected) && rejected != await _store.token()) {
+        return null;
+      }
+      if (generation != _generation) return null;
+      return _run(upgrade: false, expired: rejected);
+    });
+    if (outcome == null || generation != _generation) return null;
     // A failure first: a token restored by the request may itself have
     // expired, and presenting it would end the session.
     if (outcome.failure case final failure?) throw failure;
@@ -269,6 +314,36 @@ class SessionRenewal {
 
   /// Removes the stored session (expired or refused).
   Future<void> clear() => _replace(_store.clearToken);
+
+  /// Only errors about the record itself qualify for a local reset.
+  /// An inaccessible or locked store may contain a perfectly valid session.
+  static bool corruptSessionRead(Object error) =>
+      error is FormatException ||
+      (error is PlatformException &&
+          const {
+            'storage_corrupt',
+            'secure_storage_corrupt',
+            'storage_decryption_failed',
+          }.contains(error.code));
+
+  /// Called after explicit confirmation. Check again in the rotation queue
+  /// so a readable or newer session never gets deleted by a stale dialog.
+  Future<bool> clearIfCorrupt() {
+    final generation = _generation;
+    return _serial(() async {
+      try {
+        await _store.token();
+        return false;
+      } catch (error) {
+        if (!corruptSessionRead(error)) rethrow;
+      }
+      if (generation != _generation || _pendingSignOuts != 0) return false;
+      _generation++;
+      _forgetRotationState();
+      await _store.clearToken();
+      return true;
+    });
+  }
 
   /// Ends the session on the server, then removes the stored session
   /// whatever the answer. A renewable session is ended with its refresh
@@ -296,7 +371,7 @@ class SessionRenewal {
     }
     return _replace(() async {
       try {
-        final revocation = await _revocationForStoredSession();
+        final revocation = await _retryLocalIo(_revocationForStoredSession);
         if (revocation != null) {
           await _enqueueRevocation(revocation);
           if (!deadline.isCompleted) {
@@ -357,69 +432,142 @@ class SessionRenewal {
     return result;
   }
 
-  Future<List<PendingRevocation>> _readRevocations() async {
-    var stored = const <PendingRevocation>[];
-    try {
-      stored = await _revocations.read();
-    } catch (_) {
-      // Unreadable or unsupported: only this run's entries remain.
+  // Only for idempotent local I/O inside its serialization queue. Native
+  // writes report storage_error with a stage. Do not retry validation,
+  // decoding, a denied read, or errors the native store already retried.
+  static Future<T> _retryLocalIo<T>(Future<T> Function() operation) async {
+    for (var attempt = 1; ; attempt++) {
+      try {
+        return await operation();
+      } on PlatformException catch (error) {
+        final nativeWrite = switch ((error.code, error.details)) {
+          ('storage_error', {
+            'stage': 'secure_store_write' || 'secure_store_delete',
+            'attempts': 1,
+          }) => true,
+          _ => false,
+        };
+        if (attempt >= 3 || (error.code != 'storage_io_error' && !nativeWrite)) {
+          rethrow;
+        }
+      }
     }
+  }
+
+  Future<_RevocationSnapshot> _readRevocations() async {
+    List<PendingRevocation>? stored;
+    try {
+      stored = await _retryLocalIo(_revocations.read);
+    } catch (_) {
+      // Only a missing item is an empty list. Keep unreadable bytes intact.
+    }
+    List<PendingRevocation>? recovery;
+    if (PlatformFeatures.isMacOS) {
+      try {
+        recovery = await _retryLocalIo(_recovery.read);
+      } catch (_) {
+        // Preserve the second item too if it is temporarily unavailable.
+      }
+    }
+    final candidates = [...?stored, ...?recovery, ..._unstoredRevocations];
+    final replaced = candidates.map((e) => e.replacesRequestId).nonNulls.toSet();
     final entries = <PendingRevocation>[];
-    for (final entry in [...stored, ..._unstoredRevocations]) {
+    for (final entry in candidates) {
+      if (replaced.contains(entry.requestId)) continue;
+      if (_supersededRevocations.contains(entry._id)) continue;
       if (!entries.any((known) => known.token == entry.token)) {
         entries.add(entry);
       }
     }
-    return entries;
+    return (
+      entries: entries,
+      readable: stored != null,
+      canRecover: recovery != null,
+      hasRecovery: recovery?.isNotEmpty ?? false,
+    );
   }
 
-  Future<void> _writeRevocations(List<PendingRevocation> entries) async {
+  Future<void> _writeRevocations(_RevocationSnapshot snapshot) async {
+    final entries = snapshot.entries;
     final kept = entries.length > _maxPendingRevocations
         ? entries.sublist(entries.length - _maxPendingRevocations)
         : entries;
-    try {
-      await _revocations.write(kept);
-      _unstoredRevocations.clear();
-    } catch (_) {
-      // Kept in memory instead: sent again in this run only.
-      _unstoredRevocations
-        ..clear()
-        ..addAll(kept);
+    if (snapshot.readable) {
+      try {
+        await _retryLocalIo(() => _revocations.write(kept));
+        // Clear recovery only after committing its contents. A crash
+        // between the two writes is handled by deduplicating on read.
+        if (snapshot.hasRecovery) {
+          await _retryLocalIo(() => _recovery.write(const []));
+        }
+        _unstoredRevocations.clear();
+        _supersededRevocations.clear();
+        return;
+      } catch (_) {
+        // A macOS Keychain failure can be specific to one item.
+      }
     }
+    if (snapshot.canRecover && (kept.isNotEmpty || snapshot.hasRecovery)) {
+      try {
+        await _retryLocalIo(() => _recovery.write(kept));
+      } catch (_) {
+        // If both items are unavailable only this process can retry.
+      }
+    }
+    _unstoredRevocations
+      ..clear()
+      ..addAll(kept);
   }
 
   // Stored before it is first sent: a lost answer is recovered by sending
   // the same request again.
   Future<void> _enqueueRevocation(PendingRevocation entry) =>
       _serialRevocations(() async {
-        final entries = await _readRevocations()
-          ..removeWhere((known) => known.token == entry.token)
-          ..add(entry);
-        await _writeRevocations(entries);
+        final snapshot = await _readRevocations();
+        // Local deletion can fail after a conversion was sent. A second
+        // sign-out must replay its original idempotency key.
+        final previous = snapshot.entries.indexWhere(
+          (known) =>
+              known.token == entry.token &&
+              known.convertsFirst == entry.convertsFirst &&
+              known.renewsFirst == entry.renewsFirst,
+        );
+        if (previous < 0) {
+          snapshot.entries.add(entry);
+        }
+        await _writeRevocations(snapshot);
       });
 
   Future<void> _sendRevocations() {
     final sending = _revocationSends.then((_) async {
-      final entries = await _serialRevocations(_readRevocations);
+      final entries = await _serialRevocations(() async {
+        final snapshot = await _readRevocations();
+        if (snapshot.readable &&
+            (snapshot.hasRecovery ||
+                _unstoredRevocations.isNotEmpty ||
+                _supersededRevocations.isNotEmpty)) {
+          await _writeRevocations(snapshot);
+        }
+        return snapshot.entries;
+      });
       for (final entry in entries) {
         final next = await _revoke(entry);
         // Other sign-outs can be stored during the network call. Apply
         // only this answer to the corresponding request in the latest list.
         await _serialRevocations(() async {
-          final latest = await _readRevocations();
-          final index = latest.indexWhere(
-            (item) =>
-                item.token == entry.token &&
-                item.requestId == entry.requestId &&
-                item.renewsFirst == entry.renewsFirst,
-          );
-          if (index < 0) return;
-          if (next == null) {
-            latest.removeAt(index);
-          } else {
-            latest[index] = next;
+          final snapshot = await _readRevocations();
+          final latest = snapshot.entries;
+          final index = latest.indexWhere((item) => item._id == entry._id);
+          if (index < 0 && snapshot.readable) return;
+          if (next?._id != entry._id) {
+            _supersededRevocations.add(entry._id);
+            if (_supersededRevocations.length > _maxPendingRevocations) {
+              _supersededRevocations.remove(_supersededRevocations.first);
+            }
           }
-          await _writeRevocations(latest);
+          if (index >= 0) latest.removeAt(index);
+          if (next != null) latest.insert(index < 0 ? latest.length : index, next);
+          await _writeRevocations(snapshot);
         });
       }
     });
@@ -472,7 +620,10 @@ class SessionRenewal {
         return entry;
       }
     }
-    final ended = PendingRevocation.refresh(refreshToken);
+    final ended = PendingRevocation.refresh(
+      refreshToken,
+      replacesRequestId: entry.requestId ?? entry.replacesRequestId,
+    );
     try {
       await _api.logout(refreshToken);
       return null;
@@ -503,12 +654,16 @@ class SessionRenewal {
   Future<void> _replace(Future<void> Function() change) {
     _generation++;
     return _serial(() {
-      _refused = null;
-      _retired.clear();
-      _retryAt = null;
-      _failure = null;
+      _forgetRotationState();
       return change();
     });
+  }
+
+  void _forgetRotationState() {
+    _refused = null;
+    _retired.clear();
+    _retryAt = null;
+    _failure = null;
   }
 
   // Runs at once when nothing else runs, else after everything queued.
@@ -654,10 +809,10 @@ class SessionRenewal {
     PendingSessionRequest pending,
     int generation,
   ) async {
-    if (_retryAt case final retryAt? when _now().isBefore(retryAt)) {
+    if (_retryAt case final retryAt? when _elapsed() < retryAt) {
       return (_Answer.unavailable, null);
     }
-    final started = _now();
+    final started = _elapsed();
     for (var attempt = 0; generation == _generation; attempt++) {
       Duration? retryAfter;
       try {
@@ -700,11 +855,11 @@ class SessionRenewal {
           (attempt < _retryDelays.length ? _retryDelays[attempt] : _retryPause);
       // Callers queue behind this operation: past the budget (a slow
       // attempt, a long Retry-After), the request waits for a later use.
-      final spent = _now().difference(started);
+      final spent = _elapsed() - started;
       if (attempt == _retryDelays.length ||
           delay > _longestWait ||
           spent + delay > _retryBudget) {
-        _retryAt = _now().add(delay);
+        _retryAt = _elapsed() + delay;
         break;
       }
       if (generation == _generation) await _waitForRotation(_wait(delay));

@@ -21,6 +21,7 @@ import 'package:fuzevpn_macos/core/window_bridge.dart';
 import 'package:fuzevpn_macos/core/wireguard_bridge.dart';
 
 import 'support/desktop_platforms.dart';
+import 'support/device_store.dart';
 
 const location = Location(
   id: 'frankfurt-01',
@@ -548,15 +549,23 @@ void _tests() {
       await controller.initialize();
       expect(controller.activeProtocol, VpnProtocol.wireGuard);
 
-      // Reproduce an interrupted cross-protocol preparation: native WFP has
-      // already moved to OpenVPN while the UI still remembers WireGuard.
+      // The native policy has moved to OpenVPN while the UI still remembers
+      // WireGuard. On macOS the runner resolves that owner in one operation.
       wireGuard.protectionActive = false;
       openVpn.protectionActive = true;
+      if (PlatformFeatures.protocolsShareSession) {
+        wireGuard
+          ..connected = false
+          ..sharedOpenVpn = openVpn;
+      }
 
       await controller.toggleConnection();
 
       expect(wireGuard.disconnectCalls, 1);
-      expect(openVpn.disconnectCalls, 1);
+      expect(
+        openVpn.disconnectCalls,
+        PlatformFeatures.protocolsShareSession ? 0 : 1,
+      );
       expect(wireGuard.protectionActive, isFalse);
       expect(openVpn.protectionActive, isFalse);
       expect(controller.vpnStatus, VpnStatus.disconnected);
@@ -571,10 +580,7 @@ void _tests() {
     final wireGuard = _RecoveryWireGuard()
       ..connected = true
       ..protectionActive = true;
-    final openVpn = _RecoveryOpenVpn()
-      ..available = true
-      ..protectionActive = true
-      ..failProtectionReads = 1;
+    final openVpn = _RecoveryOpenVpn()..available = true;
     final controller = AppController(
       api: _RecoveryApi(),
       store: _RecoveryStore(protocol: 'wireguard'),
@@ -584,10 +590,23 @@ void _tests() {
     );
     await controller.initialize();
 
+    openVpn
+      ..protectionActive = true
+      ..failProtectionReads = 1;
+    if (PlatformFeatures.protocolsShareSession) {
+      wireGuard
+        ..connected = false
+        ..protectionActive = false
+        ..sharedOpenVpn = openVpn;
+    }
     await controller.toggleConnection();
 
     expect(wireGuard.disconnectCalls, 1);
-    expect(openVpn.disconnectCalls, 1);
+    expect(
+      openVpn.disconnectCalls,
+      PlatformFeatures.protocolsShareSession ? 0 : 1,
+    );
+    expect(openVpn.failProtectionReads, 0);
     expect(openVpn.protectionActive, isFalse);
     expect(controller.vpnStatus, VpnStatus.disconnected);
     controller.dispose();
@@ -812,6 +831,7 @@ void _tests() {
       _RecoveryStore? store,
     }) async {
       openVpn.server = api;
+      final started = clock.value;
       final controller = AppController(
         api: api,
         store:
@@ -821,6 +841,7 @@ void _tests() {
         openVpn: openVpn..available = true,
         window: window ?? _ConnectivityWindow(),
         now: clock.call,
+        elapsed: () => clock.value.difference(started),
       );
       await controller.initialize();
       await controller.toggleConnection();
@@ -1625,7 +1646,7 @@ class _ConnectivityWindow extends WindowBridge {
   }
 }
 
-class _RecoveryStore extends SecureStore {
+class _RecoveryStore extends SecureStore with FakeDeviceStore {
   String? removedDeviceAccountValue;
   @override
   Future<String?> removedDeviceAccount() async => removedDeviceAccountValue;
@@ -1971,6 +1992,7 @@ class _RecoveryWireGuard extends WireGuardBridge
   _RecoveryWireGuard({this.trace});
 
   final List<String>? trace;
+  _RecoveryOpenVpn? sharedOpenVpn;
   bool cacheAvailable = true;
   bool connected = false;
   bool protectionActive = false;
@@ -2032,6 +2054,7 @@ class _RecoveryWireGuard extends WireGuardBridge
     }
     connected = false;
     protectionActive = false;
+    sharedOpenVpn?.protectionActive = false;
   }
 }
 

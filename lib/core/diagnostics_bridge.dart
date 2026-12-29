@@ -14,6 +14,17 @@ class DiagnosticsBridge {
       MethodChannel(PlatformFeatures.nativeChannel('diagnostics'));
   static int _localCollection = 0;
 
+  /// The runner alone can compare the extension's private boot-relative
+  /// stamps. An older runner cannot establish this account boundary.
+  Future<bool> beginDiagnosticSession() async {
+    if (!PlatformFeatures.isMacOS) return false;
+    try {
+      return await _channel.invokeMethod<bool>('beginDiagnosticSession') == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Copies the diagnostic of the user. macOS offers an ordinary copy to the
   /// other devices of the same Apple account (Universal Clipboard): the runner
   /// keeps this one on the Mac.

@@ -10,6 +10,9 @@ import 'package:fuzevpn_macos/core/secure_store.dart';
 import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/wireguard_bridge.dart';
 
+import 'support/desktop_platforms.dart';
+import 'support/device_store.dart';
+
 SplitTunnelRange _range(String text) => SplitTunnelRange.tryParse(text)!;
 
 String? _error(String text) {
@@ -558,32 +561,19 @@ void main() {
     final settings = SplitTunnelSettings.disabled.copyWith(
       enabled: true,
       excludedRanges: [_range('203.0.113.0/24'), _range('2001:db8::/32')],
+      excludedDomains: [_domain('shop.example.org')],
       allowLocalNetwork: true,
     );
     const expected = {
       'splitTunnelMode': 'exclude',
       'splitTunnelRoutes': ['203.0.113.0/24', '2001:db8::/32'],
+      'splitTunnelDomains': ['shop.example.org'],
       'splitTunnelLan': true,
     };
 
-    List<MethodCall> capture(String name) {
-      final channel = MethodChannel(name);
-      final calls = <MethodCall>[];
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(channel, (call) async {
-            calls.add(call);
-            return null;
-          });
-      addTearDown(
-        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(channel, null),
-      );
-      return calls;
-    }
-
     test('WireGuard reçoit la même politique à la préparation et à la '
         'connexion', () async {
-      final calls = capture('com.fuzevpn/windows_wireguard');
+      final calls = captureChannelCalls('com.fuzevpn/windows_wireguard');
       final bridge = WireGuardBridge()..configureSplitTunnel(settings);
       await bridge.prepareNetworkProtection();
       await bridge.connect(
@@ -611,11 +601,15 @@ void main() {
     test(
       'OpenVPN reçoit la politique et rien quand elle est inactive',
       () async {
-        final calls = capture('com.fuzevpn/windows_openvpn');
+        final calls = captureChannelCalls('com.fuzevpn/windows_openvpn');
         final bridge = OpenVpnBridge()..configureSplitTunnel(settings);
         await bridge.prepareNetworkProtection();
         bridge.configureSplitTunnel(SplitTunnelSettings.disabled);
         await bridge.prepareNetworkProtection();
+        expect(calls.map((call) => call.method), [
+          'prepareConnection',
+          'prepareConnection',
+        ]);
         final active = calls.first.arguments as Map<Object?, Object?>;
         for (final entry in expected.entries) {
           expect(active[entry.key], entry.value);
@@ -632,35 +626,39 @@ void main() {
   group('contrôleur', () {
     test('enregistre puis configure les deux moteurs', () async {
       final store = _SplitStore();
-      final wireguardCalls = <MethodCall>[];
-      const channel = MethodChannel('com.fuzevpn/windows_wireguard');
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(channel, (call) async {
-            wireguardCalls.add(call);
-            return null;
-          });
-      addTearDown(
-        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(channel, null),
+      final wireguardCalls = captureChannelCalls(
+        'com.fuzevpn/windows_wireguard',
       );
+      final openVpnCalls = captureChannelCalls('com.fuzevpn/windows_openvpn');
       final wireguard = WireGuardBridge();
-      final controller = AppController(store: store, wireguard: wireguard);
+      final openVpn = OpenVpnBridge();
+      final controller = AppController(
+        store: store,
+        wireguard: wireguard,
+        openVpn: openVpn,
+      );
+      addTearDown(controller.dispose);
       final value = SplitTunnelSettings.disabled.copyWith(
         enabled: true,
         mode: SplitTunnelMode.include,
         includedRanges: [_range('198.51.100.0/24')],
+        includedDomains: [_domain('cafe.de')],
       );
 
       await controller.setSplitTunnel(value);
       await wireguard.prepareNetworkProtection();
+      await openVpn.prepareNetworkProtection();
 
       expect(store.saved.single.toStorageValue(), value.toStorageValue());
       expect(controller.splitTunnel.effectiveMode, 'include');
       expect(controller.splitTunnelSettingsError, isNull);
-      final arguments =
-          wireguardCalls.single.arguments as Map<Object?, Object?>;
-      expect(arguments['splitTunnelMode'], 'include');
-      expect(arguments['splitTunnelRoutes'], ['198.51.100.0/24']);
+      for (final call in [wireguardCalls.single, openVpnCalls.single]) {
+        expect(call.method, 'prepareConnection');
+        final arguments = call.arguments as Map<Object?, Object?>;
+        expect(arguments['splitTunnelMode'], 'include');
+        expect(arguments['splitTunnelRoutes'], ['198.51.100.0/24']);
+        expect(arguments['splitTunnelDomains'], ['cafe.de']);
+      }
     });
 
     test('garde la valeur précédente si l’enregistrement échoue', () async {
@@ -679,7 +677,7 @@ void main() {
   });
 }
 
-class _SplitStore extends SecureStore {
+class _SplitStore extends SecureStore with FakeDeviceStore {
   String? removedDeviceAccountValue;
   @override
   Future<String?> removedDeviceAccount() async => removedDeviceAccountValue;

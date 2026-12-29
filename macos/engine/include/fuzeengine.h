@@ -63,12 +63,14 @@ extern "C" {
 
 // Statistics of the running tunnel, filled by fuze_tunnel_status_get.
 typedef struct {
-  int64_t last_handshake_unix_sec;  // 0 = no handshake yet (Unix seconds)
+  int64_t last_handshake_unix_sec;  // 0 = no handshake, session expired, interface down or sockets unavailable
   uint64_t rx_bytes;                // received from the configured peer only
   uint64_t tx_bytes;                // sent to the configured peer only
-  int32_t probe_passed;             // AmneziaWG: 1 once the tunnel check passed (sticky); WireGuard: 0
+  int32_t probe_passed;             // AmneziaWG: 1 after the check passed, reset by Down or expiry. WireGuard: 0
   int32_t stopped_code;             // 0 while running, else FUZE_E_ENGINE_STOPPED
   uint64_t refused_sends;           // sends that failed since the start (no route, no socket), not in tx_bytes
+  uint32_t last_handshake_nsec;     // nanoseconds within that second, 0 when there is no handshake
+  uint64_t received_ip_packets;     // decrypted IP packets, including replies to tunnel solicitations
 } fuze_tunnel_status;
 
 // Log callback. `code` is a fixed ASCII code (see the list below), valid
@@ -133,12 +135,14 @@ int32_t fuze_wg_start(int32_t tun_fd, const uint8_t *profile, size_t len, uint32
 // Reads the configured peer's statistics into `*out` (written on FUZE_OK
 // only). Returns FUZE_OK, FUZE_E_ENGINE_STATS, FUZE_E_UNKNOWN_HANDLE, or
 // FUZE_E_INVALID_CONFIG when `out` is NULL. After the device closed itself
-// it returns FUZE_OK with the last counters and stopped_code set.
+// it returns FUZE_OK with the last counters and stopped_code set. A Down
+// event or explicit session expiry invalidates the handshake and AmneziaWG
+// check until renewed. The device stops if the interface stays down for 15 s.
 int32_t fuze_tunnel_status_get(int32_t handle, fuze_tunnel_status *out);
 
 // Sends one fixed DNS question to each profile resolver through the tunnel
 // itself, without waiting; before the first handshake it also starts one.
-// The replies are dropped: only the counters qualify the path.
+// Replies are taken out before the utun and counted in received_ip_packets.
 // Returns FUZE_OK or FUZE_E_UNKNOWN_HANDLE.
 int32_t fuze_tunnel_solicit(int32_t handle);
 
@@ -184,9 +188,10 @@ int32_t fuze_dns_packet_reply(const uint8_t *question, size_t question_len, cons
 // Returns FUZE_OK or FUZE_E_UNKNOWN_HANDLE.
 int32_t fuze_tunnel_path_changed(int32_t handle, uint32_t bound_if_index);
 
-// The same after a wake of the Mac, always with a new handshake: the clock of
-// the engine stops during sleep, and the server can have dropped a session
-// that the device still takes for a live one.
+// The same after a wake of the Mac. Always requests a new handshake, subject
+// to the device's five-second minimum between initiations. A session at or
+// beyond the rejection interval by the wall clock is expired first, since the
+// device's clock stops during sleep.
 int32_t fuze_tunnel_woke(int32_t handle, uint32_t bound_if_index);
 
 // Stops the tunnel (closes the engine's duplicate of the utun descriptor).
@@ -245,17 +250,19 @@ int32_t fuze_split_open(const uint8_t *config, size_t len);
 
 // Tells the gate that the provider routes `address` (numeric text) itself:
 // into the tunnel in include mode, where connections to the real address are
-// then left alone (call it before the settings that route it); outside it in
-// exclude mode, where fuze_split_next no longer gives it (call it once the
-// settings are in force). Returns FUZE_OK, FUZE_E_INVALID_CONFIG or
-// FUZE_E_UNKNOWN_HANDLE.
+// then left alone (call it before the settings that route it, and call
+// fuze_split_done with their result to commit or cancel the reservations);
+// outside it in exclude mode, where fuze_split_next no longer gives it
+// (call it once the settings are in force). Returns FUZE_OK, FUZE_E_INVALID_CONFIG,
+// FUZE_E_EXHAUSTED (full include table) or FUZE_E_UNKNOWN_HANDLE.
 int32_t fuze_split_route(int32_t handle, const char *address);
 
 // For a tunnel whose packets the engine does not carry: shows the gate a
 // packet (1 to 65535 bytes) on its way to the system, or to the tunnel. The
 // gate may rewrite it in place and returns the length to pass on, 0 when the
-// packet stops here, or a FUZE_E_* code: do not pass the packet on. An
-// exclude gate may hand a packet to the system over later (fuze_split_take).
+// packet stops here, or a FUZE_E_* code: do not pass the packet on. Use
+// fuze_split_take for delayed answers in exclude mode and after each IPv4
+// first fragment in include mode to drain out-of-order pieces.
 // Never retains the buffer.
 int32_t fuze_split_inbound(int32_t handle, uint8_t *packet, size_t len);
 int32_t fuze_split_outbound(int32_t handle, uint8_t *packet, size_t len);
@@ -263,16 +270,20 @@ int32_t fuze_split_outbound(int32_t handle, uint8_t *packet, size_t len);
 // Exclude mode: waits at most `timeout_ms` (up to 5000) for addresses to
 // route outside the tunnel and writes them to `out` (at least 10368 bytes),
 // one numeric address per line, not NUL-terminated. A line that starts with
-// "-" is an address of fuze_split_route whose route leaves with the same
-// settings: at most 1024 are kept, the last ones met. Returns the length, 0
-// when none came or when fuze_split_take has packets, FUZE_E_INVALID_CONFIG
+// "-" is a replacement candidate, oldest first. Remove only as many in
+// that order as needed to keep at most 1024 routes after filtering the new
+// addresses. Call fuze_split_route for each route added by the settings
+// before fuze_split_done, so both sides retire the same routes. Returns the
+// length, 0 if none came or fuze_split_take has packets, FUZE_E_INVALID_CONFIG
 // (also in include mode) or FUZE_E_UNKNOWN_HANDLE (closed: stop asking).
 // Apply the batch, then call fuze_split_done before the next call: a batch
-// without a result has failed. Until the first call, every answer passes.
+// without a result has failed. Until the first call, no answers are held.
 int32_t fuze_split_next(int32_t handle, uint8_t *out, size_t capacity, uint32_t timeout_ms);
 
-// Ends the last batch of fuze_split_next with a FUZE_SPLIT_* result and
-// delivers its answers. Returns FUZE_OK or FUZE_E_UNKNOWN_HANDLE.
+// In include mode FUZE_SPLIT_ROUTED commits the current reservations,
+// any other result cancels them. In exclude mode ends the last batch of
+// fuze_split_next and delivers its answers. Returns FUZE_OK or
+// FUZE_E_UNKNOWN_HANDLE.
 int32_t fuze_split_done(int32_t handle, int32_t result);
 
 // Copies the next packet the gate hands over after fuze_split_inbound to

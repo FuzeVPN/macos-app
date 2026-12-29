@@ -111,10 +111,12 @@ TrayIconBadge trayIconBadgeFor({
   required bool verificationPending,
   required bool initialized,
   bool ofAnotherAccount = false,
+  bool limitedCoverage = false,
 }) {
   if (verificationPending || !initialized) return TrayIconBadge.pending;
   return switch (status) {
-    VpnStatus.connected when ofAnotherAccount => TrayIconBadge.none,
+    VpnStatus.connected when ofAnotherAccount || limitedCoverage =>
+      TrayIconBadge.none,
     VpnStatus.connected => TrayIconBadge.protected,
     VpnStatus.preparing ||
     VpnStatus.connecting ||

@@ -4,6 +4,7 @@
 // reconnection and a reopened window. Synthetic values only.
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/native_tunnel_errors.dart';
 import 'package:fuzevpn_macos/core/platform_features.dart';
@@ -18,6 +19,13 @@ class _SplitWireGuard extends fixtures.ProbeWireGuard {
 
   /// The session was connected from another account of this Mac.
   bool ofAnotherAccount = false;
+  bool statusUnavailable = false;
+  bool ipv4Only = false;
+  String generation = 'session';
+  VpnProtocol backend = VpnProtocol.wireGuard;
+
+  @override
+  Future<VpnProtocol?> activeProtocol() async => connected ? backend : null;
 
   @override
   Future<void> connect(DeviceConfiguration configuration) async {
@@ -27,20 +35,39 @@ class _SplitWireGuard extends fixtures.ProbeWireGuard {
   }
 
   @override
-  Future<NetworkProtectionStatus> networkProtectionStatus() async =>
-      NetworkProtectionStatus(
-        active: connected || protectionActive,
-        killSwitch: true,
-        phase: connected
-            ? 'tunnel'
-            : protectionActive
-            ? 'prepared'
-            : 'inactive',
-        ownedByAnotherUser: ofAnotherAccount && connected,
-        // Only the macOS runner sends it.
-        splitTunnelRangesUnrouted:
-            PlatformFeatures.isMacOS && connected && rangesUnrouted,
-      );
+  Future<NetworkProtectionStatus> networkProtectionStatus() async {
+    if (connected && statusUnavailable) throw StateError('unavailable');
+    final split = backend != VpnProtocol.amneziaWg;
+    return NetworkProtectionStatus(
+      active: connected || protectionActive,
+      killSwitch: true,
+      killSwitchVerified: connected || protectionActive,
+      sessionOwner: connected ? backend.name.toLowerCase() : null,
+      sessionGeneration: generation,
+      appliedSplitMode: split ? 'include' : 'off',
+      appliedIpv4Only: ipv4Only,
+      hasRouteExceptions: split && connected,
+      phase: connected
+          ? 'tunnel'
+          : protectionActive
+          ? 'prepared'
+          : 'inactive',
+      ownedByAnotherUser: ofAnotherAccount && connected,
+      // Only the macOS runner sends it.
+      splitTunnelRangesUnrouted:
+          PlatformFeatures.isMacOS && connected && split && rangesUnrouted,
+    );
+  }
+}
+
+class _SplitOpenVpn extends fixtures.ProbeOpenVpn {
+  bool statusUnavailable = false;
+
+  @override
+  Future<NetworkProtectionStatus> networkProtectionStatus() async {
+    if (statusUnavailable) throw StateError('unavailable');
+    return super.networkProtectionStatus();
+  }
 }
 
 class _Store extends fixtures.ProbeStore {
@@ -141,6 +168,114 @@ void main() {
       await app.toggleConnection();
       await tester.pump(const Duration(seconds: 1));
       expect(find.text(splitTunnelRangesUnroutedMessage), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      app.dispose();
+    });
+  });
+
+  group('macOS split notice', () {
+    setUp(() => withHostPlatform(HostPlatform.macos));
+
+    for (final backend in [
+      VpnProtocol.wireGuard,
+      VpnProtocol.stealth,
+      VpnProtocol.amneziaWg,
+    ]) {
+      test('a missed status after replacement by ${backend.name} cannot '
+          'restore the previous WireGuard reply', () async {
+        final engine = _SplitWireGuard()..rangesUnrouted = true;
+        final app = fixtures.makeController(store: _Store(), wg: engine);
+        addTearDown(app.dispose);
+        await app.initialize();
+        await app.toggleConnection();
+        expect(app.splitTunnelNotice, splitTunnelRangesUnroutedMessage);
+
+        engine
+          ..generation = 'replacement'
+          ..backend = backend
+          ..rangesUnrouted = false;
+        await app.checkTunnelHealthNow();
+        expect(app.activeProtocol, backend);
+        expect(app.appliedTunnel?.sessionGeneration, 'replacement');
+        expect(app.splitTunnelNotice, isNull);
+        expect(engine.unroutedSplitTunnelRanges, isNotEmpty);
+
+        engine.statusUnavailable = true;
+        await app.checkTunnelHealthNow();
+        expect(app.vpnStatus, VpnStatus.connected);
+        expect(app.tunnelScopeUnknown, isTrue);
+        expect(app.splitTunnelNotice, isNull);
+
+        engine.statusUnavailable = false;
+        await app.checkTunnelHealthNow();
+        expect(app.tunnelScopeUnknown, isFalse);
+        expect(app.splitTunnelNotice, isNull);
+      });
+    }
+
+    test('a restored OpenVPN tunnel ignores a previous import reply', () async {
+      final engine = _SplitOpenVpn()
+        ..connected = true
+        ..protectionActive = true
+        ..unroutedSplitTunnelRanges = const ['2001:db8::/32'];
+      final app = AppController(
+        api: fixtures.ProbeApi(),
+        store: _Store(),
+        window: fixtures.ProbeWindow(),
+        wireguard: fixtures.ProbeWireGuard(),
+        openVpn: engine,
+      );
+      addTearDown(app.dispose);
+      await app.initialize();
+      expect(app.activeProtocol, VpnProtocol.openVpn);
+      expect(app.splitTunnelNotice, isNull);
+      engine.statusUnavailable = true;
+      await app.checkTunnelHealthNow();
+      expect(app.tunnelScopeUnknown, isTrue);
+      expect(app.splitTunnelNotice, isNull);
+    });
+
+    test(
+      'a fresh connect reply still counts if the first status is lost',
+      () async {
+        final engine = _SplitWireGuard()
+          ..rangesUnrouted = true
+          ..statusUnavailable = true;
+        final app = fixtures.makeController(store: _Store(), wg: engine);
+        addTearDown(app.dispose);
+        await app.initialize();
+        await app.toggleConnection();
+        expect(app.tunnelScopeUnknown, isTrue);
+        expect(app.splitTunnelNotice, splitTunnelRangesUnroutedMessage);
+
+        // A later poll can no longer vouch for the original session.
+        await app.checkTunnelHealthNow();
+        expect(app.splitTunnelNotice, isNull);
+        engine.statusUnavailable = false;
+        await app.checkTunnelHealthNow();
+        expect(app.splitTunnelNotice, splitTunnelRangesUnroutedMessage);
+      },
+    );
+
+    testWidgets('a restored IPv4-only connection reports the blocked ranges '
+        'without blaming the server', (tester) async {
+      final engine = _SplitWireGuard()
+        ..connected = true
+        ..protectionActive = true
+        ..ipv4Only = true
+        ..rangesUnrouted = true;
+      final app = fixtures.makeController(store: _Store(), wg: engine);
+      await app.initialize();
+      expect(app.appliedTunnel?.appliedIpv4Only, isTrue);
+      expect(app.ipv4OnlyEnabled, isFalse);
+      await tester.pumpWidget(FuzeVpnApp(controller: app));
+      await tester.pump();
+      expect(
+        find.text(
+          'Les plages IPv6 de la liste restent bloquées tant que le VPN est connecté.',
+        ),
+        findsOneWidget,
+      );
       await tester.pumpWidget(const SizedBox());
       app.dispose();
     });

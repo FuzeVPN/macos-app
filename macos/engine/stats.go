@@ -34,11 +34,12 @@ import (
 )
 
 // The engine's Get operation serializes its whole state, private key
-// included, in memory. Keep only the three counters of the configured
+// included, in memory. Keep only the timestamp and counters of the configured
 // server key; the state text never leaves this writer.
 type peerStats struct {
 	key                       string
 	handshake, received, sent uint64
+	handshakeNsec             uint64
 	fields                    uint8
 }
 
@@ -59,6 +60,8 @@ func (stats *peerStats) Write(data []byte) (int, error) {
 		switch string(key) {
 		case "last_handshake_time_sec":
 			stats.read(value, &stats.handshake, 1)
+		case "last_handshake_time_nsec":
+			stats.read(value, &stats.handshakeNsec, 8)
 		case "rx_bytes":
 			stats.read(value, &stats.received, 2)
 		case "tx_bytes":
@@ -76,5 +79,5 @@ func (stats *peerStats) read(value []byte, target *uint64, field uint8) {
 }
 
 func (stats *peerStats) complete() bool {
-	return stats.fields == 7
+	return stats.fields == 15 && stats.handshakeNsec < 1_000_000_000
 }

@@ -263,6 +263,10 @@ void main() {
     expect(_channels, isNotEmpty);
     for (final channel in _channels) {
       expect(_strings(channel['native']), isNotEmpty, reason: '$channel');
+      expect(channel['errorCodes'], isA<List>(), reason: '${channel['name']}');
+      if (channel['dartErrorMapping'] != null) {
+        expect(_strings(channel['errorCodes']), isNotEmpty, reason: '$channel');
+      }
     }
   });
 
@@ -324,7 +328,10 @@ void main() {
 
       test('produces every macOS-only error code', () {
         final codes = _strings(channel['errorCodes']);
-        if (codes.isEmpty) return;
+        if (codes.isEmpty) {
+          markTestSkipped('No macOS-only error codes on $name.');
+          return;
+        }
         final literals = {
           for (final file in _appSources) ..._literals(_source(file)),
           // Codes of Core's events, which only the extension sees.
@@ -393,7 +400,7 @@ void main() {
     );
   });
 
-  test('the documented stages are those the extension never reports', () {
+  test('the contract lists the stages the extension never reports', () {
     const failures = 'macos/PacketTunnel/WireGuard/WireGuardFailure.swift';
     final extension = [
       for (final file in _resolve('macos/PacketTunnel/WireGuard/*.swift'))
@@ -405,14 +412,7 @@ void main() {
       ).allMatches(_functionBody(failures, 'var amneziaWgStage: String?')))
         if (!RegExp('\\.${match[1]}\\b').hasMatch(extension)) match[2]!,
     };
-    final sentence = RegExp(
-      r'The Windows connection stages ([^.|]*) are never reported on macOS\.',
-    ).firstMatch(File('docs/network-protection.md').readAsStringSync());
-    expect(sentence, isNotNull);
-    expect({
-      for (final match in RegExp('`(\\w+)`').allMatches(sentence![1]!))
-        match[1]!,
-    }, never);
+    expect(_strings(_macOS['unreportedAmneziaWgStages']), never);
   });
 
   test('every layer takes as many AmneziaWG resolvers', () {
@@ -481,7 +481,11 @@ void main() {
         'private func saveConfiguration(',
       );
       final asked = save.indexOf('self.configurationRequestOpen = isNew\n');
-      final sent = save.indexOf('manager.saveToPreferences {');
+      final sent = save.indexOf('self.environment.save(manager) {');
+      expect(
+        _functionBody(contract['native']! as String, 'struct TunnelEnvironment'),
+        contains(r'var save: Save = { $0.saveToPreferences(completionHandler: $1) }'),
+      );
       final answered = save.indexOf('self.configurationRequestOpen = false\n');
       expect(asked, isNonNegative);
       expect(sent, greaterThan(asked));
@@ -581,7 +585,18 @@ void main() {
       ),
     );
     final created = _functionBody(channel, 'private func csr(');
-    expect(created, contains('IdentityStore.readOpenVpn(pending: renew)'));
+    expect(created, contains('IdentityStore.openVpnForCsr(renew: renew)'));
+    expect(
+      _functionBody(
+        'macos/Runner/VPN/IdentityStore.swift',
+        'static func openVpnForCsr(',
+      ),
+      allOf(
+        contains('readOpenVpn(pending: renew, items: items)'),
+        contains('active == pending'),
+        contains('eraseIdentity(openVpnPendingItem, items: items)'),
+      ),
+    );
     expect(
       RegExp(r'.*reconnectInvalidated.*').allMatches(created).map((m) => m[0]),
       [endsWith(' if !renew { self.reconnectInvalidated = true }')],
@@ -667,14 +682,18 @@ void main() {
         'ledger.seal(kind, released: released)',
         'cancellation.shutdown()',
         'controller.stopEngine',
+        'group.wait(',
         'FuzeEngine.stopAll()',
+        'restoreRecord.finishStop(released: released)',
+        'localTrace.stage("shutdown_complete")',
       ]) {
         expect(step.allMatches(body), hasLength(1), reason: step);
         expect(body.indexOf(step), greaterThan(previous), reason: step);
         previous = body.indexOf(step);
       }
-      // A restart stops with a user or session reason too: no reason
-      // deletes the record by itself, only the policy's release does.
+      expect(body.lastIndexOf('completionHandler()'), greaterThan(previous));
+      // A restart stops with a user or session reason too. Only a
+      // release unconditionally deletes the record.
       expect(
         body,
         contains(
@@ -889,9 +908,19 @@ void main() {
           contains(
             RegExp(
               r'endingMethods\.contains\((?:request\.)?method\) \{\s*'
-              r'clearRestoreRecord\(after: (?:request\.)?method\)',
+              r'let cleared = clearRestoreRecord\(after: (?:request\.)?method\)',
             ),
           ),
+          reason: signature,
+        );
+        expect(
+          _functionBody(_providerMessages, signature),
+          contains('TunnelError("storage_failure")'),
+          reason: signature,
+        );
+        expect(
+          _functionBody(_providerMessages, signature),
+          contains('obsoleteSessionReply(request)'),
           reason: signature,
         );
       }
@@ -985,6 +1014,8 @@ void main() {
       );
       final stopped = connect.indexOf('StopLocked(');
       expect(stopped, isNonNegative);
+      expect(connect.indexOf('will_stop()'), isNonNegative);
+      expect(connect.indexOf('will_stop()'), lessThan(stopped));
       expect(connect.indexOf('will_start()'), greaterThan(stopped));
       // Nor does it apply settings again while it is being stopped.
       expect(
@@ -998,12 +1029,53 @@ void main() {
         _functionBody(_openVpnCore, 'Outcome Engine::Impl::Connect('),
         contains('config.connTimeout = 0;'),
       );
+      final wake = _functionBody(
+        _openVpnController,
+        'private func scheduleTransportReconnect(',
+      );
+      expect(wake, contains('guard let generation = committedGeneration'));
       expect(
-        _functionBody(
-          _openVpnController,
-          'private func scheduleTransportReconnect(',
+        wake,
+        contains(
+          'if self.committedGeneration == generation { self.clientStorage?.reconnectTransport() }',
         ),
-        contains('if committed { client?.reconnectTransport() }'),
+      );
+    });
+
+    test('only the Core worker reads live counters and reconnects', () {
+      final request = _functionBody(
+        _openVpnCore,
+        'void Engine::ReconnectTransport(',
+      );
+      expect(request, contains('impl_->client->RequestReconnect()'));
+      expect(request, isNot(contains('->reconnect(')));
+      final status = _functionBody(
+        _openVpnCore,
+        'bool Engine::TrafficStatistics(',
+      );
+      expect(status, contains('impl_->client->TrafficStatistics('));
+      expect(status, isNot(contains('transport_stats(')));
+      expect(
+        _functionBody(_openVpnCore, 'Outcome Engine::Impl::Connect('),
+        contains(RegExp(r'config\.clockTickMS = [1-9]\d*;')),
+      );
+      final tick = _functionBody(_openVpnCore, 'void clock_tick(');
+      expect(tick, contains('if (mailbox_.TakeReconnect()) reconnect(0)'));
+      expect(tick, contains('PublishTraffic()'));
+      final event = _functionBody(_openVpnCore, 'void event(');
+      expect(event, contains('state->clock_tick->detach_from_parent()'));
+      final dispose = _functionBody(_openVpnCore, '~CoreClient() override');
+      expect(dispose, contains('state->clock_tick.reset()'));
+      final stop = _functionBody(_openVpnCore, 'bool Engine::Impl::StopLocked(');
+      expect(stop.indexOf('worker.join();'), isNonNegative);
+      expect(
+        stop.indexOf('finished.reset();'),
+        greaterThan(stop.indexOf('worker.join();')),
+      );
+      expect(event, contains('impl_.PeerHealth(attempt_, *health)'));
+      expect(
+        event,
+        contains('if (!protection_ready || connection_.rejected_option) stop()'),
       );
     });
 
@@ -1038,7 +1110,7 @@ void main() {
       // Those of a session that is over never enter the next one.
       for (final signature in [
         'bool Engine::Impl::StopLocked(std::string *code) {',
-        'void Engine::Impl::WorkerEnded(std::uint64_t attempt) noexcept {',
+        'void Engine::Impl::WorkerEnded(std::uint64_t attempt, const char *rejected_option) noexcept {',
       ]) {
         final text = _source(File(_openVpnCore));
         final start = text.indexOf(signature);
@@ -1050,9 +1122,28 @@ void main() {
         expect(body, contains('DetachPacketBridge(true)'), reason: signature);
         expect(body, isNot(contains('DetachPacketBridge(false)')));
       }
+      final deliver = _functionBody(_openVpnClient, 'bool DeliverToCore(');
+      expect(deliver, contains('switch (session_.CompleteRead(session))'));
       expect(
-        _functionBody(_openVpnClient, 'bool DeliverToCore('),
-        contains('if (session_)'),
+        deliver,
+        matches(
+          RegExp(
+            r'case OpenVpnBridgeSession::Batch::hold:\s*held_packets_ = packets;',
+          ),
+        ),
+      );
+      expect(
+        deliver,
+        matches(
+          RegExp(
+            r'case OpenVpnBridgeSession::Batch::discard:\s*return fd_ >= 0;',
+          ),
+        ),
+      );
+      final drain = _functionBody(_openVpnClient, 'void DrainCore(');
+      expect(
+        'if (!session_.CurrentSocket(socket)) return;'.allMatches(drain),
+        hasLength(2),
       );
     });
 

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
+import 'dart:convert';
+
 import '../core/models.dart';
 import '../core/window_bridge.dart';
 
@@ -13,6 +15,65 @@ enum DeviceServerEvidence {
   /// A request that can move the device was sent and nothing has confirmed
   /// its outcome: the device may be on either server.
   uncertain,
+}
+
+/// One protected record. A pending removal belongs to the account that
+/// requested it. An absent device on a later authenticated list confirms it,
+/// even if the DELETE answer was lost or the window was closed meanwhile.
+class DeviceRemovals {
+  final removed = <String>{};
+  final pending = <String, String>{};
+  // An unbound enrollment overlapped a removal. A response for another
+  // device can disprove the overlap in this window. After a restart a
+  // user request is required before that account can enroll again.
+  final provisional = <String>{};
+  bool unreadable = false;
+  bool needsWrite = false;
+  bool deferredReadable = false;
+  final deferred = <String>{};
+  Future<void> writes = Future.value();
+
+  bool blocksEnrollment(String account) =>
+      unreadable || removed.contains(account) || pending.containsKey(account);
+
+  void load(String? value) {
+    if (value == null) return;
+    if (value.isEmpty) throw const FormatException();
+    if (!value.startsWith('{')) {
+      // Earlier versions stored a single account identifier.
+      removed.add(value);
+      return;
+    }
+    final record = jsonDecode(value);
+    if (record is! Map ||
+        record['version'] != 1 ||
+        record['removed'] is! List ||
+        record['pending'] is! Map) {
+      throw const FormatException();
+    }
+    final accounts = List<String>.from(record['removed'] as List);
+    final devices = Map<String, String>.from(record['pending'] as Map);
+    if (accounts.any((s) => s.isEmpty) ||
+        devices.entries.any((e) => e.key.isEmpty || e.value.isEmpty)) {
+      throw const FormatException();
+    }
+    removed.addAll(accounts);
+    pending.addAll(devices);
+  }
+
+  String? encode() {
+    if (pending.isEmpty) {
+      if (removed.isEmpty) return null;
+      if (removed.length == 1 && !removed.single.startsWith('{')) {
+        return removed.single;
+      }
+    }
+    return jsonEncode({
+      'version': 1,
+      'removed': removed.toList(),
+      'pending': pending,
+    });
+  }
 }
 
 /// The account's devices as last read from the server, and this PC's own
@@ -49,16 +110,16 @@ class DeviceRegistry {
   /// How the server of this PC's device is known.
   DeviceServerEvidence serverEvidence = DeviceServerEvidence.recorded;
 
-  /// The account on which a first WireGuard enrollment of this PC was sent
-  /// without an answer: it may hold a device this PC does not know of.
-  String? unansweredEnrollmentFor;
+  final removals = DeviceRemovals();
 
-  /// The same for a first AmneziaWG enrollment, and the server it named.
-  ({String accountId, Location location})? unansweredAmneziaWg;
+  /// Failure to read an identifier is not evidence that none is stored.
+  bool bindingUnknown = false;
+  ({String account, String device})? legacyBinding;
+  Future<void>? cleanup;
 
-  /// This PC's device, when the user asked to remove it and the request got
-  /// no answer: the account may no longer hold it.
-  String? unansweredRemoval;
+  /// A delayed enrollment response cannot revive a confirmed revocation.
+  final revokedAt = <(String, String), int>{};
+  final uncertainRevocations = <(String, String), int>{};
 
   /// Ends with the requests in flight that can enroll or move this PC's
   /// device, whatever their outcome.
@@ -101,13 +162,8 @@ class DeviceRegistry {
   void bind(String? value) {
     invalidateSnapshots();
     if (value != unsavedDeviceId) unsavedDeviceId = null;
-    if (value != null) {
-      unansweredEnrollmentFor = null;
-      unansweredAmneziaWg = null;
-    }
     if (value != currentDeviceId) {
       serverEvidence = DeviceServerEvidence.recorded;
-      unansweredRemoval = null;
     }
     currentDeviceId = value;
   }

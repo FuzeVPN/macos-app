@@ -25,6 +25,7 @@ import 'package:fuzevpn_macos/main.dart';
 import 'device_enrollment_error_test.dart' as enrollment;
 import 'support/controller_source.dart';
 import 'support/desktop_platforms.dart';
+import 'support/device_store.dart';
 
 const _location = Location(
   id: 'frankfurt-01',
@@ -295,16 +296,18 @@ class _CancelApi extends ApiClient {
   }
 }
 
-class _CancelStore extends SecureStore {
+class _CancelStore extends SecureStore with FakeDeviceStore {
   // Read on macOS only. An unmocked channel never answers in fake time.
   @override
   Future<String?> menuBarIcon() async => null;
 
   String? removedDeviceAccountValue;
+  final removalWrite = _Gate();
   @override
   Future<String?> removedDeviceAccount() async => removedDeviceAccountValue;
   @override
   Future<void> saveRemovedDeviceAccount(String value) async {
+    await removalWrite.pass();
     removedDeviceAccountValue = value;
   }
 
@@ -443,12 +446,47 @@ class _Updates extends WindowsUpdateController {
 /// The state both native fakes keep: a tunnel, a WFP policy and, when no
 /// runtime process exists, the persisted policy the interface reads itself.
 mixin _NativeState {
+  Future<void> disconnect();
+  Future<void> disconnectOwnSession() => disconnect();
+  String? generation = 'session';
+  final sharedStops = <({bool local, String? generation})>[];
+  void Function()? afterRelease;
+
+  Future<void> disconnectSharedSession({
+    required bool onlyCurrentUser,
+    String? expectedSessionGeneration,
+  }) async {
+    sharedStops.add((
+      local: onlyCurrentUser,
+      generation: expectedSessionGeneration,
+    ));
+    if (onlyCurrentUser && ownedByAnotherUser) {
+      throw PlatformException(code: 'runtime_owned_by_another_user');
+    }
+    if (expectedSessionGeneration != null &&
+        generation != expectedSessionGeneration) {
+      throw PlatformException(code: 'connection_cancelled');
+    }
+    await disconnect();
+    afterRelease?.call();
+  }
+
+  void replaceTunnel({bool foreign = true}) {
+    connected = protectionActive = true;
+    ownedByAnotherUser = foreign;
+    generation = 'replacement';
+  }
+
+  Future<void> resetAmneziaWgIdentity({String? accountId}) async {}
+
   List<String> get log;
   String get tag;
   bool connected = false;
+  bool silentPeer = false;
   bool protectionActive = false;
   // What the applied policy does, whatever the saved preference says.
   bool appliedKillSwitch = true;
+  bool hasRouteExceptions = false;
   bool ownedByAnotherUser = false;
   // No privileged runtime process exists (see runtime_absent_policy.h).
   bool runtimeAbsent = false;
@@ -507,7 +545,7 @@ mixin _NativeState {
   Future<bool> nativeIsConnected() async {
     _readable();
     // Like the broker, the answer is the state when the read began.
-    final answer = connected;
+    final answer = connected && !silentPeer;
     await connectedReadGate.pass();
     return answer;
   }
@@ -525,10 +563,17 @@ mixin _NativeState {
     if (protectionUnreadable) {
       throw PlatformException(code: 'runtime_status_unavailable');
     }
+    final active = protectionActive || (PlatformFeatures.isMacOS && connected);
     return NetworkProtectionStatus.fromMap({
-      'active': protectionActive,
+      'active': active,
       'killSwitch': appliedKillSwitch,
-      'phase': !protectionActive
+      if (PlatformFeatures.isMacOS && active) ...{
+        'killSwitchVerified': appliedKillSwitch,
+        'sessionGeneration': generation,
+        'appliedSplitMode': hasRouteExceptions ? 'exclude' : 'off',
+        'hasRouteExceptions': hasRouteExceptions,
+      },
+      'phase': !active
           ? 'inactive'
           : connected
           ? 'tunnel'
@@ -780,7 +825,480 @@ Future<void> _settle(WidgetTester tester, AppController controller) async {
 String _label(bool killSwitch) =>
     killSwitch ? 'kill switch actif' : 'kill switch inactif';
 
-void main() => desktopPlatforms(_tests);
+// On macOS either channel stops the single session. Windows keeps separate
+// runtimes, both of which may have been touched by a cancelled operation.
+List<String> _stops(String family) => PlatformFeatures.protocolsShareSession
+    ? ['$family.disconnect']
+    : ['wg.disconnect', 'ovpn.disconnect'];
+
+void main() {
+  desktopPlatforms(_tests);
+  group('macOS shared stop', () {
+    setUp(() => withHostPlatform(HostPlatform.macos));
+    _sharedStopTests();
+  });
+}
+
+void _sharedStopTests() {
+  void scenario(
+    String name,
+    Future<void> Function(WidgetTester, _Harness) exercise, {
+    bool connected = true,
+    bool foreign = false,
+    String? generation = 'session',
+    String protocol = 'wireguard',
+  }) {
+    testWidgets(name, (tester) async {
+      final h = _Harness(killSwitch: true, protocol: protocol);
+      try {
+        if (connected) {
+          h.attachTunnel(VpnProtocol.wireGuard, killSwitch: true);
+          h.wireGuard
+            ..ownedByAnotherUser = foreign
+            ..generation = generation;
+        }
+        await h.start();
+        expect(h.controller.usesAnotherAccountsVpn, foreign);
+        await exercise(tester, h);
+        h.guard.expectResting(tester);
+      } finally {
+        h.controller.dispose();
+      }
+    });
+  }
+
+  void expectPreserved(_Harness h, {bool foreign = true, int requests = 1}) {
+    expect(h.wireGuard.connected, isTrue);
+    expect(h.wireGuard.protectionActive, isTrue);
+    expect(h.controller.vpnStatus, VpnStatus.connected);
+    expect(h.controller.usesAnotherAccountsVpn, foreign);
+    expect(h.controller.isStoppingVpn, isFalse);
+    expect(h.openVpn.disconnectCalls, 0);
+    expect(h.wireGuard.sharedStops, hasLength(requests));
+  }
+
+  for (final beforePrep in [true, false]) {
+    scenario('cancellation before preparation $beforePrep preserves '
+        'a replacement before the first send', (tester, h) async {
+      final gate = beforePrep ? h.api.subscriptionGate : h.api.registerGate;
+      gate.arm();
+      final connecting = h.controller.quickConnect();
+      await gate.reached;
+      expect(h.wireGuard.protectionActive, !beforePrep);
+      final stopping = h.controller.disconnectVpn();
+      await tester.pump(const Duration(seconds: 2));
+      expect(h.wireGuard.sharedStops, isEmpty);
+      h.wireGuard.replaceTunnel();
+      gate.open();
+      await connecting;
+      await stopping;
+      expect(h.wireGuard.connectCalls, 0);
+      expect(h.wireGuard.disconnectCalls, 0);
+      expect(h.wireGuard.sharedStops.single, (local: true, generation: null));
+      expectPreserved(h);
+    }, connected: false);
+  }
+
+  for (final forget in [false, true]) {
+    for (final foreign in [false, true]) {
+      for (final sameDesktop in [false, true]) {
+        scenario('removal (forget $forget, foreign $foreign) never follows '
+            'a replacement (same desktop $sameDesktop)', (tester, h) async {
+          h.api.revokeGate.arm();
+          final removal = forget
+              ? h.controller.signOutAndForgetDevice()
+              : h.controller.revokeDevice(_device);
+          await h.api.revokeGate.reached;
+          final nextForeign = sameDesktop ? foreign : !foreign;
+          h.wireGuard.replaceTunnel(foreign: nextForeign);
+          h.api.revokeGate.open();
+          expect(
+            await removal,
+            forget
+                ? DeviceForgetResult.forgottenWithLocalCleanupWarning
+                : DeviceRevocationResult.revokedWithLocalCleanupWarning,
+          );
+          expect(h.wireGuard.sharedStops.single, (
+            local: !forget || !foreign,
+            generation: 'session',
+          ));
+          expect(h.wireGuard.disconnectCalls, 0);
+          expectPreserved(h, foreign: nextForeign);
+        }, foreign: foreign);
+      }
+    }
+  }
+
+  for (final known in [true, false]) {
+    scenario(
+      'forget releases a displayed foreign tunnel only with '
+      'a generation (known $known)',
+      (tester, h) async {
+        expect(
+          await h.controller.signOutAndForgetDevice(),
+          known
+              ? DeviceForgetResult.forgotten
+              : DeviceForgetResult.forgottenWithLocalCleanupWarning,
+        );
+        expect(h.wireGuard.disconnectCalls, known ? 1 : 0);
+        if (known) {
+          expect(h.wireGuard.sharedStops.single, (
+            local: false,
+            generation: 'session',
+          ));
+          h.expectReleased();
+        } else {
+          expectPreserved(h, requests: 0);
+        }
+      },
+      foreign: true,
+      generation: known ? 'session' : null,
+    );
+  }
+
+  scenario(
+    'forget cannot retarget an unidentified foreign VPN to a local successor',
+    (tester, h) async {
+      h.api.revokeGate.arm();
+      final forgetting = h.controller.signOutAndForgetDevice();
+      await h.api.revokeGate.reached;
+      h.wireGuard.replaceTunnel(foreign: false);
+      h.api.revokeGate.open();
+      expect(
+        await forgetting,
+        DeviceForgetResult.forgottenWithLocalCleanupWarning,
+      );
+      expectPreserved(h, foreign: false, requests: 0);
+    },
+    foreign: true,
+    generation: null,
+  );
+
+  scenario(
+    'Disconnect can still release an unidentified foreign VPN',
+    (tester, h) async {
+      await h.controller.disconnectVpn();
+      expect(h.wireGuard.sharedStops.single, (local: false, generation: null));
+      expect(h.wireGuard.disconnectCalls, 1);
+      h.expectReleased();
+    },
+    foreign: true,
+    generation: null,
+  );
+
+  for (final delayPreference in [false, true]) {
+    scenario('removal shares its refusal even when it finishes before '
+        'the stop waits for it (preference $delayPreference)', (
+      tester,
+      h,
+    ) async {
+      h.wireGuard.connectGate.arm();
+      final connecting = h.controller.quickConnect();
+      await h.wireGuard.connectGate.reached;
+      Future<void>? preference;
+      if (delayPreference) {
+        h.store.themeGate.arm();
+        preference = h.controller.setTheme(ThemeMode.dark);
+        await h.store.themeGate.reached;
+      }
+      final stopping = h.controller.disconnectVpn();
+      h.api.revokeGate.arm();
+      final removal = h.controller.revokeDevice(_device);
+      await h.api.revokeGate.reached;
+      h.wireGuard.connectGate.open();
+      await connecting;
+      await tester.pump();
+      h.wireGuard.afterRelease = () {
+        h.wireGuard.replaceTunnel();
+        throw PlatformException(code: 'runtime_owned_by_another_user');
+      };
+      h.api.revokeGate.open();
+      expect(
+        await removal,
+        DeviceRevocationResult.revokedWithLocalCleanupWarning,
+      );
+      if (delayPreference) {
+        expect(h.controller.isStoppingVpn, isTrue);
+        h.store.themeGate.open();
+        await preference;
+      }
+      await stopping;
+      expect(h.wireGuard.disconnectCalls, 1);
+      expectPreserved(h);
+    }, connected: false);
+  }
+
+  for (final foreign in [true, false]) {
+    scenario(
+      'forget without a binding keeps its original scope (foreign $foreign)',
+      (tester, h) async {
+        h.controller.currentDeviceId = null;
+        h.store.removalWrite.arm(once: true);
+        final forgetting = h.controller.signOutAndForgetDevice();
+        await h.store.removalWrite.reached;
+        h.wireGuard.replaceTunnel(foreign: foreign);
+        h.store.removalWrite.open();
+        expect(
+          await forgetting,
+          DeviceForgetResult.forgottenWithLocalCleanupWarning,
+        );
+        expect(h.wireGuard.sharedStops.single, (
+          local: !foreign,
+          generation: 'session',
+        ));
+        expect(h.wireGuard.disconnectCalls, 0);
+        expectPreserved(h, foreign: foreign);
+      },
+      foreign: foreign,
+    );
+  }
+
+  for (final protocol in ['wireguard', 'openvpn']) {
+    for (final replacement in ['none', 'before stop', 'during stop']) {
+      scenario(
+        'a silent $protocol peer keeps only its own server '
+        '(replacement $replacement)',
+        (tester, h) async {
+          final app = h.controller;
+          final _NativeState native = protocol == 'wireguard'
+              ? h.wireGuard
+              : h.openVpn;
+          await app.quickConnect();
+          expect(app.tunnelLocationId, _location.id);
+          final replaced = replacement != 'none';
+          if (replacement == 'during stop') {
+            native.afterRelease = () {
+              native.replaceTunnel(foreign: false);
+              native.silentPeer = true;
+              throw PlatformException(code: 'connection_cancelled');
+            };
+          } else {
+            if (replaced) native.replaceTunnel(foreign: false);
+            native
+              ..failDisconnect = true
+              ..silentPeer = true;
+          }
+          final stopping = app.disconnectVpn();
+          await _settle(tester, app);
+          await stopping;
+          expect(native.disconnectCalls, replacement == 'before stop' ? 0 : 1);
+          expect(app.vpnStatus, isNot(VpnStatus.connected));
+          expect(app.tunnelLocationId, isNull);
+          native.silentPeer = false;
+          await app.checkTunnelHealthNow();
+          await app.checkTunnelHealthNow();
+          expect(app.vpnStatus, VpnStatus.connected);
+          expect(
+            app.trafficSampleKey.generation,
+            replaced ? 'replacement' : 'session',
+          );
+          expect(app.tunnelLocationId, replaced ? null : _location.id);
+          expect(app.connectedAt, isNull);
+          expect(
+            await app.prepareLocationChange(_location),
+            replaced
+                ? LocationChangePreparation.confirmationRequired
+                : LocationChangePreparation.alreadyOnTarget,
+          );
+        },
+        connected: false,
+        protocol: protocol,
+      );
+    }
+
+    for (final action in ['remove', 'forget', 'forget locally', 'sign out']) {
+      scenario(
+        '$action discards the previous $protocol server on a new activation',
+        (tester, h) async {
+          final app = h.controller;
+          final _NativeState native = protocol == 'wireguard'
+              ? h.wireGuard
+              : h.openVpn;
+          await app.quickConnect();
+          expect(app.tunnelLocationId, _location.id);
+          expect(app.connectedAt, isNotNull);
+          expect(app.trafficSampleKey.generation, 'session');
+          // Same channel and desktop, but a different connection. The
+          // native stop refuses the old generation before any release.
+          native.replaceTunnel(foreign: false);
+          if (action == 'remove') {
+            expect(
+              await app.revokeDevice(_device),
+              DeviceRevocationResult.revokedWithLocalCleanupWarning,
+            );
+          } else if (action == 'sign out') {
+            await app.signOut();
+          } else {
+            if (action == 'forget locally') app.currentDeviceId = null;
+            expect(
+              await app.signOutAndForgetDevice(),
+              DeviceForgetResult.forgottenWithLocalCleanupWarning,
+            );
+          }
+          expect(native.sharedStops.single, (
+            local: true,
+            generation: 'session',
+          ));
+          expect(native.disconnectCalls, 0);
+          await app.checkTunnelHealthNow();
+          expect(app.vpnStatus, VpnStatus.connected);
+          expect(app.trafficSampleKey.generation, 'replacement');
+          expect(app.tunnelLocationId, isNull);
+          expect(app.connectedAt, isNull);
+          expect(
+            await app.prepareLocationChange(_location),
+            isNot(LocationChangePreparation.alreadyOnTarget),
+          );
+        },
+        connected: false,
+        protocol: protocol,
+      );
+    }
+  }
+
+  scenario('a queued local removal retains its target across another DELETE', (
+    tester,
+    h,
+  ) async {
+    const other = VpnDevice(
+      deviceId: 'other',
+      name: 'Other desktop',
+      location: _location,
+      createdAt: null,
+    );
+    await h.controller.quickConnect();
+    expect(h.controller.tunnelLocationId, _location.id);
+    h.api.revokeGate.arm(once: true);
+    final first = h.controller.revokeDevice(other);
+    await h.api.revokeGate.reached;
+    final second = h.controller.revokeDevice(_device);
+    h.wireGuard.replaceTunnel(foreign: false);
+    await h.controller.checkTunnelHealthNow();
+    h.api.revokeGate.open();
+    expect(await first, DeviceRevocationResult.revoked);
+    expect(await second, DeviceRevocationResult.revokedWithLocalCleanupWarning);
+    expect(h.wireGuard.sharedStops.single, (
+      local: true,
+      generation: 'session',
+    ));
+    expect(h.wireGuard.disconnectCalls, 0);
+    expectPreserved(h, foreign: false);
+    expect(h.controller.tunnelLocationId, isNull);
+    expect(h.controller.connectedAt, isNull);
+  }, connected: false);
+
+  scenario('a passive read cannot cover a late sign-out stop', (
+    tester,
+    h,
+  ) async {
+    h.attachTunnel(VpnProtocol.wireGuard, killSwitch: true);
+    h.openVpn.connectedReadGate.arm(once: true);
+    h.wireGuard.disconnectGate.arm();
+    final leaving = h.controller.signOut();
+    await h.openVpn.connectedReadGate.reached;
+    // A monitor tick can fall between the idle state at the start of
+    // sign-out and its discovery of a local VPN.
+    h.wireGuard.connectedReadGate.arm(once: true);
+    final observation = h.controller.checkTunnelHealthNow();
+    await tester.pump();
+    h.openVpn.connectedReadGate.open();
+    await h.wireGuard.disconnectGate.reached;
+    h.wireGuard.connectedReadGate.open();
+    await observation;
+    expect(h.controller.vpnStatus, VpnStatus.disconnecting);
+    expect(h.controller.isConnectionBusy, isTrue);
+    h.wireGuard.disconnectGate.open();
+    await leaving;
+    expect(h.wireGuard.disconnectCalls, 1);
+    h.expectReleased();
+  }, connected: false);
+
+  scenario('sign-out joins a cancellation even before the first send', (
+    tester,
+    h,
+  ) async {
+    h.wireGuard.connectGate.arm();
+    final connecting = h.controller.quickConnect();
+    await h.wireGuard.connectGate.reached;
+    final stopping = h.controller.disconnectVpn();
+    final leaving = h.controller.signOut();
+    h.wireGuard.connectGate.open();
+    await Future.wait([connecting, stopping, leaving]);
+    expect(h.wireGuard.sharedStops.single, (local: true, generation: null));
+    expect(h.wireGuard.disconnectCalls, 1);
+    expect(h.openVpn.disconnectCalls, 0);
+    h.expectReleased();
+  }, connected: false);
+
+  scenario('sign-out during a release never targets its local successor', (
+    tester,
+    h,
+  ) async {
+    await h.controller.quickConnect();
+    expect(h.controller.tunnelLocationId, _location.id);
+    h.wireGuard.disconnectGate.arm();
+    final stopping = h.controller.disconnectVpn();
+    await h.wireGuard.disconnectGate.reached;
+    final leaving = h.controller.signOut();
+    h.wireGuard.afterRelease = () => h.wireGuard.replaceTunnel(foreign: false);
+    h.wireGuard.disconnectGate.open();
+    await Future.wait([stopping, leaving]);
+    expect(h.wireGuard.disconnectCalls, 1);
+    expectPreserved(h, foreign: false);
+    expect(h.controller.tunnelLocationId, isNull);
+    expect(h.controller.connectedAt, isNull);
+  }, connected: false);
+
+  for (final source in ['disconnect', 'toggle', 'quick', 'repair']) {
+    for (final earlyReply in [true, false]) {
+      scenario('removal joins a $source already sent '
+          '(removal answered first $earlyReply)', (tester, h) async {
+        h.wireGuard.disconnectGate.arm();
+        if (source == 'repair') {
+          h.controller.diagnosticResults = {
+            'runtime': {
+              'presence': 'present',
+              'cleanup_eligible': true,
+              'owned_by_another_user': false,
+            },
+          };
+          expect(h.controller.canRepairDiagnosticCleanup, isTrue);
+        }
+        final stopping = switch (source) {
+          'toggle' => h.controller.toggleConnection(),
+          'quick' => h.controller.quickConnect(),
+          'repair' => h.controller.repairDiagnosticCleanup(),
+          _ => h.controller.disconnectVpn(),
+        };
+        await h.wireGuard.disconnectGate.reached;
+        h.api.revokeGate.arm();
+        final removal = h.controller.revokeDevice(_device);
+        await h.api.revokeGate.reached;
+        if (earlyReply) {
+          h.api.revokeGate.open();
+          await tester.pump();
+          h.wireGuard.afterRelease = h.wireGuard.replaceTunnel;
+        }
+        h.wireGuard.disconnectGate.open();
+        await stopping;
+        if (!earlyReply) {
+          h.wireGuard.replaceTunnel();
+          h.api.revokeGate.open();
+        }
+        expect(
+          await removal,
+          DeviceRevocationResult.revokedWithLocalCleanupWarning,
+        );
+        expect(h.wireGuard.sharedStops.single, (
+          local: source == 'repair',
+          generation: 'session',
+        ));
+        expect(h.wireGuard.disconnectCalls, 1);
+        expectPreserved(h);
+      }, foreign: source != 'repair');
+    }
+  }
+}
 
 /// The macOS runner never reports a missing runtime: the network extension
 /// is started by the system.
@@ -791,6 +1309,76 @@ bool _alwaysHasRuntime() {
 }
 
 void _tests() {
+  testWidgets(
+    'a replacement after a cancelled start gets no second shared stop',
+    (tester) async {
+      final h = _Harness(killSwitch: true);
+      try {
+        await h.start();
+        h.wireGuard.connectGate.arm();
+        final connecting = h.controller.quickConnect();
+        await h.wireGuard.connectGate.reached;
+        h.wireGuard.disconnectGate.arm();
+        final stopping = h.controller.disconnectVpn();
+        h.wireGuard.connectGate.open();
+        await h.wireGuard.disconnectGate.reached;
+        // The first stop is about to answer. A new desktop took over on
+        // macOS. Windows still has a separate local runtime to release.
+        final shared = PlatformFeatures.protocolsShareSession;
+        h.openVpn
+          ..connected = true
+          ..protectionActive = true
+          ..ownedByAnotherUser = shared;
+        h.wireGuard.disconnectGate.open();
+        await stopping;
+        await connecting;
+        expect(h.wireGuard.disconnectCalls, 1);
+        expect(h.openVpn.disconnectCalls, shared ? 0 : 1);
+        if (shared) {
+          expect(h.openVpn.connected, isTrue);
+          expect(h.controller.activeProtocol, VpnProtocol.openVpn);
+          expect(h.controller.usesAnotherAccountsVpn, isTrue);
+          expect(h.controller.vpnStatus, VpnStatus.connected);
+        } else {
+          h.expectReleased();
+        }
+        h.guard.expectResting(tester);
+      } finally {
+        h.controller.dispose();
+      }
+    },
+  );
+
+  testWidgets('a pending OpenVPN profile does not overstate a scoped standby', (
+    tester,
+  ) async {
+    if (!PlatformFeatures.isMacOS) {
+      markTestSkipped(
+        'Only macOS reports scoped standby during OpenVPN setup.',
+      );
+      return;
+    }
+    final h = _Harness(killSwitch: true, protocol: 'openvpn');
+    try {
+      await h.start();
+      h.openVpn.hasRouteExceptions = true;
+      h.api.createResults = [_profilePending, _activation];
+      final connecting = h.controller.quickConnect();
+      await tester.pump();
+      expect(h.api.createCalls, 1);
+      expect(h.controller.isConnectionBusy, isTrue);
+      expect(h.controller.errorMessage, isNot(_progressMessage));
+      expect(h.controller.confirmedBlockingProtection, isFalse);
+      final stopping = h.controller.disconnectVpn();
+      await tester.pump();
+      await stopping;
+      await connecting;
+      h.expectReleased();
+    } finally {
+      h.controller.dispose();
+    }
+  });
+
   testWidgets('AUDIT-R1 changing protocol supersedes a pending retry', (
     tester,
   ) async {
@@ -828,12 +1416,17 @@ void _tests() {
         'phase': 'prepared',
       });
       expect(ordinary.runtimeAbsent, isFalse);
+      expect(ordinary.blocksTraffic, !PlatformFeatures.isMacOS);
       final persisted = NetworkProtectionStatus.fromMap(const {
         'active': true,
         'killSwitch': true,
         'phase': 'prepared',
         'ownedByAnotherUser': false,
         'runtimeAbsent': true,
+        'killSwitchVerified': true,
+        'sessionGeneration': 'session',
+        'appliedSplitMode': 'off',
+        'hasRouteExceptions': false,
       });
       expect(persisted.runtimeAbsent, isTrue);
       expect(persisted.blocksTraffic, isTrue);
@@ -925,8 +1518,7 @@ void _tests() {
       await stopping;
       await connecting;
 
-      // Both protocols are asked to stop, and nothing else happened.
-      expect(h.since(mark), ['wg.disconnect', 'ovpn.disconnect']);
+      expect(h.since(mark), _stops('wg'));
       expect(h.wireGuard.prepareCalls, 0);
       expect(h.wireGuard.connectCalls, 0);
       expect(h.openVpn.importCalls, 0);
@@ -961,7 +1553,7 @@ void _tests() {
         await stopping;
         await connecting;
 
-        expect(h.since(mark), ['wg.disconnect', 'ovpn.disconnect']);
+        expect(h.since(mark), _stops('ovpn'));
         expect(h.openVpn.importCalls, 0);
         h.expectReleased();
         h.guard.expectResting(tester);
@@ -997,8 +1589,7 @@ void _tests() {
         // up late is stopped and its policy released.
         expect(h.since(mark), [
           if (late == 'réussit') 'ovpn.import:done',
-          'wg.disconnect',
-          'ovpn.disconnect',
+          ..._stops('ovpn'),
         ]);
         expect(h.statuses, isNot(contains(VpnStatus.connected)));
         expect(h.statuses, isNot(contains(VpnStatus.blocked)));
@@ -1032,8 +1623,7 @@ void _tests() {
 
         expect(h.since(mark), [
           if (late == 'réussit') 'wg.connect:done',
-          'wg.disconnect',
-          'ovpn.disconnect',
+          ..._stops('wg'),
         ]);
         expect(h.statuses, isNot(contains(VpnStatus.connected)));
         expect(h.statuses, isNot(contains(VpnStatus.blocked)));
@@ -1070,7 +1660,7 @@ void _tests() {
       await tester.pump(const Duration(seconds: 30));
 
       expect(h.api.createCalls, 1);
-      expect(h.since(mark), ['wg.disconnect', 'ovpn.disconnect']);
+      expect(h.since(mark), _stops('ovpn'));
       expect(h.controller.errorMessage, isNull);
       h.expectReleased();
       h.guard.expectResting(tester);
@@ -1102,11 +1692,7 @@ void _tests() {
       h.wireGuard.reconnectGate.open();
       await stopping;
 
-      expect(h.since(mark), [
-        'wg.reconnect:done',
-        'wg.disconnect',
-        'ovpn.disconnect',
-      ]);
+      expect(h.since(mark), ['wg.reconnect:done', ..._stops('wg')]);
       expect(h.statuses.skip(from), isNot(contains(VpnStatus.connected)));
       h.expectReleased();
       // No further attempt, whatever the network reports.
@@ -1507,8 +2093,8 @@ void _tests() {
     }
 
     for (final recovers in [true, false]) {
-      testWidgets('T15 dans un état inconnu, Déconnecter arrête les deux '
-          'protocoles puis ${recovers ? 'confirme' : 'ne peut pas confirmer'} '
+      testWidgets('T15 dans un état inconnu, Déconnecter demande puis '
+          '${recovers ? 'confirme' : 'ne peut pas confirmer'} '
           'l’arrêt ($mode)', (tester) async {
         final h = _Harness(killSwitch: killSwitch);
         h.wireGuard.statusUnavailable = true;
@@ -1536,8 +2122,8 @@ void _tests() {
         await _settle(tester, h.controller);
         await stopping;
 
-        // Both protocols are asked to stop before anything else happens.
-        expect(h.since(mark).take(2), ['wg.disconnect', 'ovpn.disconnect']);
+        final stops = _stops('wg');
+        expect(h.since(mark).take(stops.length), stops);
         expect(h.controller.runtimeVerificationPending, isFalse);
         if (recovers) {
           h.expectReleased();
@@ -1545,11 +2131,14 @@ void _tests() {
           // The session left unverified under the unknown state is
           // validated once the release is confirmed, and only then.
           await _settle(tester, h.controller);
-          expect(h.since(mark).skip(2), everyElement(startsWith('api.')));
+          expect(
+            h.since(mark).skip(stops.length),
+            everyElement(startsWith('api.')),
+          );
           expect(h.controller.profile, isNotNull);
           expect(h.wireGuard.connectCalls, 0);
         } else {
-          expect(h.since(mark), hasLength(2));
+          expect(h.since(mark), stops);
           expect(h.controller.vpnStatus, VpnStatus.error);
           expect(h.controller.errorMessage, _unconfirmedMessage);
           expect(h.controller.requiresExplicitDisconnect, isTrue);
@@ -1775,7 +2364,7 @@ void _tests() {
       await stopping;
       await change;
       // The destination is never registered nor connected.
-      expect(moving.since(mark), ['wg.disconnect', 'ovpn.disconnect']);
+      expect(moving.since(mark), _stops('wg'));
       expect(moving.wireGuard.connectCalls, 0);
       moving.expectReleased();
       moving.guard.expectResting(tester);
@@ -2034,7 +2623,10 @@ void _tests() {
 
         // Either way the tunnel is stopped and nothing is left in between.
         expect(h.controller.isStoppingVpn, isFalse);
-        expect(h.wireGuard.disconnectCalls, greaterThanOrEqualTo(1));
+        expect(
+          h.wireGuard.disconnectCalls,
+          PlatformFeatures.protocolsShareSession ? 1 : greaterThanOrEqualTo(1),
+        );
         expect(
           h.controller.currentDeviceId,
           removed ? isNull : _device.deviceId,

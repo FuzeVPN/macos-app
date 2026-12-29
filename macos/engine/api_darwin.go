@@ -74,6 +74,8 @@ func fuze_tunnel_status_get(handle C.int32_t, out *C.fuze_tunnel_status) C.int32
 	out.probe_passed = C.int32_t(status.probePassed)
 	out.stopped_code = C.int32_t(status.stoppedCode)
 	out.refused_sends = C.uint64_t(status.refused)
+	out.last_handshake_nsec = C.uint32_t(status.lastHandshakeNsec)
+	out.received_ip_packets = C.uint64_t(status.receivedIP)
 	return C.int32_t(codeOK)
 }
 

@@ -13,6 +13,7 @@ import 'package:fuzevpn_macos/core/local_diagnostic_trace.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 
 import 'support/audit_fixtures.dart' as fixtures;
+import 'support/desktop_platforms.dart';
 
 final _code = base64Url.encode(List<int>.filled(32, 17)).replaceAll('=', '');
 
@@ -36,6 +37,7 @@ class _Api extends fixtures.ProbeApi {
   int logins = 0;
   Object? exchangeFailure;
   Object? profileFailure;
+  Object? devicesFailure;
   Completer<AuthSession>? exchangeGate;
   final exchangeStarted = Completer<void>();
   String? receivedVerifier;
@@ -69,6 +71,12 @@ class _Api extends fixtures.ProbeApi {
   Future<UserProfile> me(String token) async {
     if (profileFailure case final failure?) throw failure;
     return super.me(token);
+  }
+
+  @override
+  Future<DeviceList> devices(String token) async {
+    if (devicesFailure case final failure?) throw failure;
+    return super.devices(token);
   }
 }
 
@@ -470,6 +478,50 @@ void main() {
       );
     },
   );
+
+  desktopPlatforms(() {
+    for (final browser in [false, true]) {
+      test(
+        'devices 401 after me explains the failed ${browser ? 'browser' : 'password'} sign-in',
+        () async {
+          final fixture = _Fixture();
+          addTearDown(fixture.controller.dispose);
+          fixture.api.devicesFailure = const ApiException(
+            statusCode: 401,
+            observedHttpStatus: 401,
+            errorCode: 'unauthorized',
+          );
+          Future<bool> passwordSignIn() => fixture.controller.signIn(
+            email: fixtures.account.email,
+            password: 'synthetic',
+          );
+          final operation = browser
+              ? fixture.controller.signInWithBrowser()
+              : passwordSignIn();
+          if (browser) await _authorize(await fixture.waiting());
+          expect(await operation, isFalse);
+          expect(fixture.api.meCalls, 1);
+          expect(fixture.controller.profile, isNull);
+          expect(fixture.store.savedToken, isNull);
+          expect(fixture.store.events, ['write', 'clear']);
+          expect(
+            fixture.controller.errorMessage,
+            'Votre session a expiré. Connectez-vous de nouveau.',
+          );
+          if (browser) {
+            expect(
+              fixture.controller.browserSignInErrorMessage,
+              fixture.controller.errorMessage,
+            );
+          }
+          fixture.api.devicesFailure = null;
+          expect(await passwordSignIn(), isTrue);
+          expect(fixture.controller.errorMessage, isNull);
+          expect(fixture.controller.profile, fixtures.account);
+        },
+      );
+    }
+  });
 
   test('sign-out during token exchange rejects its late response', () async {
     final fixture = _Fixture();

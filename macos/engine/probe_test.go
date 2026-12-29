@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -27,23 +28,37 @@ var (
 
 func TestProbeDNSThroughTheTap(t *testing.T) {
 	question := probeQuestion
+	mixedCase := dnsmessage.MustNewName("FuzeVPN.COM.")
+	otherName := dnsmessage.MustNewName("FuzeVPN.NET.")
 	for _, tc := range []struct {
 		name string
 		want bool
 		edit func(*dnsmessage.Message)
 	}{
 		{"A", true, nil},
+		{"A with mixed case question", true, func(m *dnsmessage.Message) { m.Questions[0].Name = mixedCase }},
+		{"A with mixed case owner", true, func(m *dnsmessage.Message) { m.Answers[0].Header.Name = mixedCase }},
+		{"A with different capitalization", true, func(m *dnsmessage.Message) {
+			m.Questions[0].Name = mixedCase
+			m.Answers[0].Header.Name = dnsmessage.MustNewName("FUZEvpn.com.")
+		}},
 		{"NXDOMAIN", true, func(m *dnsmessage.Message) { m.RCode, m.Answers = dnsmessage.RCodeNameError, nil }},
+		{"NXDOMAIN with mixed case question", true, func(m *dnsmessage.Message) {
+			m.Questions[0].Name = mixedCase
+			m.RCode, m.Answers = dnsmessage.RCodeNameError, nil
+		}},
 		{"mismatched ID", false, func(m *dnsmessage.Message) { m.ID++ }},
 		{"wrong opcode", false, func(m *dnsmessage.Message) { m.OpCode = 1 }},
 		{"missing question", false, func(m *dnsmessage.Message) { m.Questions = nil }},
 		{"wrong class", false, func(m *dnsmessage.Message) { m.Questions[0].Class = dnsmessage.ClassCHAOS }},
 		{"wrong type", false, func(m *dnsmessage.Message) { m.Questions[0].Type = dnsmessage.TypeAAAA }},
 		{"wrong name", false, func(m *dnsmessage.Message) { m.Questions[0].Name = dnsmessage.MustNewName("example.test.") }},
+		{"wrong name of same length", false, func(m *dnsmessage.Message) { m.Questions[0].Name = otherName }},
 		{"extra question", false, func(m *dnsmessage.Message) { m.Questions = append(m.Questions, question) }},
 		{"missing answer", false, func(m *dnsmessage.Message) { m.Answers = nil }},
 		{"wrong answer class", false, func(m *dnsmessage.Message) { m.Answers[0].Header.Class = dnsmessage.ClassCHAOS }},
 		{"unrelated answer", false, func(m *dnsmessage.Message) { m.Answers[0].Header.Name = dnsmessage.MustNewName("example.test.") }},
+		{"wrong owner of same length", false, func(m *dnsmessage.Message) { m.Answers[0].Header.Name = otherName }},
 		{"NXDOMAIN with answer", false, func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeNameError }},
 		{"not a reply", false, func(m *dnsmessage.Message) { m.Response = false }},
 		{"truncated", false, func(m *dnsmessage.Message) { m.Truncated = true }},
@@ -137,8 +152,7 @@ func TestProbeDNSGivesUpWithoutReply(t *testing.T) {
 	}
 }
 
-// The check rotates over the resolvers, one question at a time with a
-// pause, until one answers or the check is cancelled.
+// The check rotates over the resolvers until one answers or it is cancelled.
 func TestProbeTunnelRotatesOverTheResolvers(t *testing.T) {
 	second := netip.MustParseAddr("10.64.0.2")
 	var mu sync.Mutex
@@ -179,6 +193,53 @@ func TestProbeTunnelRotatesOverTheResolvers(t *testing.T) {
 	if probeTunnel(ctx, silent, []netip.Addr{probeLocal}, servers) {
 		t.Fatal("a cancelled check passed")
 	}
+}
+
+func TestProbeTunnelReachesLastResolverAndCancelsOthers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		servers := make([]netip.Addr, maxAmneziaWGResolver)
+		for i := range servers {
+			servers[i] = netip.AddrFrom4([4]byte{10, 64, 0, byte(i + 1)})
+		}
+		var mu sync.Mutex
+		active, peak, cancelled := 0, 0, 0
+		asked := make(map[netip.Addr]int)
+		tap := fakeExchanger(func(ctx context.Context, _, resolver netip.Addr, query []byte) ([]byte, error) {
+			mu.Lock()
+			asked[resolver]++
+			active++
+			peak = max(peak, active)
+			mu.Unlock()
+			defer func() {
+				mu.Lock()
+				active--
+				if ctx.Err() == context.Canceled {
+					cancelled++
+				}
+				mu.Unlock()
+			}()
+			if resolver != servers[len(servers)-1] {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			var reply dnsmessage.Message
+			if err := reply.Unpack(query); err != nil {
+				return nil, err
+			}
+			reply.Response, reply.RCode = true, dnsmessage.RCodeNameError
+			return reply.Pack()
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		if !probeTunnel(ctx, tap, []netip.Addr{probeLocal}, servers) || ctx.Err() != nil {
+			t.Fatal("the last resolver was not reached within the startup window")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(asked) != len(servers) || active != 0 || peak != 2 || cancelled != 1 {
+			t.Fatalf("resolvers %v, active %d, peak %d, cancelled %d", asked, active, peak, cancelled)
+		}
+	})
 }
 
 func TestSolicitationQueryIsTheFixedQuestion(t *testing.T) {
