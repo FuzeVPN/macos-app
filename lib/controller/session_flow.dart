@@ -53,6 +53,11 @@ extension AccountSessionFlow on AppController {
       final cachedOwner = activation?.configuration.deviceId == currentDeviceId
           ? activation?.accountId
           : null;
+      // Without any sign-in or sign-out since the launch (epoch 0), what this
+      // window recorded already belongs to the saved account.
+      if (!PlatformFeatures.diagnosticReports && sessionEpoch == 0) {
+        _diagnosticAccount ??= loaded.userId;
+      }
       profile = loaded;
       // Saving the token and changing the owner are separate Keychain
       // writes. The previous window may have quit between the two.

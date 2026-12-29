@@ -81,10 +81,13 @@ carries those of the previous one. A saved session refused at launch, before its
 account was known, counts as another account for whoever signs in next.
 
 The timeline takes up to 1,024 application events from the current process.
-Sign-in and sign-out reset its starting position. The current and rotated
-files stay on disk for local troubleshooting. They lack an account boundary
-and are excluded from the copy. An asynchronous request keeps the session
-that started it even when its response arrives after another sign-in.
+Sign-in and sign-out reset its starting position. Verifying the saved session
+does not, unless a sign-in was attempted before: the events of the launch or of
+an outage, the displayed document and a running collection belong to that same
+account. The current and rotated files stay on disk for local troubleshooting.
+They lack an account boundary and are excluded from the copy. An asynchronous
+request keeps the session that started it even when its response arrives after
+another sign-in.
 
 On macOS the extension records a private monotonic timestamp and a per-event
 digest tied to the boot and the macOS user who owned the session at the time.

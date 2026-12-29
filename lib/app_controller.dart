@@ -1001,9 +1001,10 @@ class AppController extends ChangeNotifier {
       // Discard the tail of a sign-out as soon as the profile is gone,
       // including any cleanup recorded after diagnostics were suspended.
       if (_session.profile != null ||
-          diagnosticRunning ||
-          diagnosticExportRunning ||
-          diagnosticCopyId != null) {
+          (_diagnosticAccount != value?.userId &&
+              (diagnosticRunning ||
+                  diagnosticExportRunning ||
+                  diagnosticCopyId != null))) {
         _startDiagnosticSession(value?.userId);
       }
       if (_session.profile != null ||

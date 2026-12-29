@@ -2,23 +2,36 @@
 // The local diagnostic of macOS: nothing can be sent, the document names its
 // host, belongs to one account, keeps the exact words of the local trace and
 // is copied on this Mac only.
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/brand_config.dart';
+import 'package:fuzevpn_macos/core/api_client.dart';
 import 'package:fuzevpn_macos/core/diagnostic_log.dart';
 import 'package:fuzevpn_macos/core/diagnostics_bridge.dart';
 import 'package:fuzevpn_macos/core/diagnostics_controller.dart';
 import 'package:fuzevpn_macos/core/diagnostics_models.dart';
 import 'package:fuzevpn_macos/core/diagnostics_support.dart';
+import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/platform_features.dart';
 
 import 'support/audit_fixtures.dart' as fixtures;
 import 'support/desktop_platforms.dart';
 
 class _Bridge extends DiagnosticsBridge {
+  int sessions = 0;
+  Completer<void>? gate;
+  final started = Completer<void>();
+
+  @override
+  Future<bool> beginDiagnosticSession() async {
+    sessions++;
+    return true;
+  }
+
   /// The last answer of the runner, as received on its channel.
   Map<String, Object?> observation = {
     'schema_version': 1,
@@ -33,30 +46,84 @@ class _Bridge extends DiagnosticsBridge {
   };
 
   @override
-  Future<Map<String, Object?>> collectSnapshot() async => {
-    'runtime': {'presence': 'absent'},
-    'checks': [
-      {'id': 'service_availability', 'result': 'unknown'},
-    ],
-  };
+  Future<Map<String, Object?>> collectSnapshot() async {
+    if (!started.isCompleted) started.complete();
+    await gate?.future;
+    return {
+      'runtime': {'presence': 'absent'},
+      'checks': [
+        {'id': 'service_availability', 'result': 'unknown'},
+      ],
+    };
+  }
 
   @override
-  Future<Map<String, Object?>> collectLocalDiagnostics() async =>
-      DiagnosticSupport.nativeObservation(observation);
+  Future<Map<String, Object?>> collectLocalDiagnostics() async {
+    if (!started.isCompleted) started.complete();
+    await gate?.future;
+    return DiagnosticSupport.nativeObservation(observation);
+  }
+}
+
+/// A saved account, whose service first does not answer, and the sign-in of
+/// another one.
+class _Api extends fixtures.ProbeApi {
+  bool refused = false;
+  bool loginRefused = false;
+  @override
+  Future<AuthSession> login({
+    required String email,
+    required String password,
+  }) async => loginRefused
+      ? throw const SocketException('Simulated offline')
+      : const AuthSession(accessToken: 'synthetic-other-token');
+
+  @override
+  Future<UserProfile> me(String token) async {
+    if (refused) {
+      throw const ApiException(statusCode: 401, errorCode: 'unauthorized');
+    }
+    if (token != 'synthetic-other-token') return super.me(token);
+    return const UserProfile(
+      userId: 'other-account',
+      email: 'other@example.invalid',
+      firstName: 'Other',
+      emailVerified: true,
+    );
+  }
+}
+
+class _Store extends fixtures.ProbeStore {
+  String? saved = 'audit-synthetic-token';
+  @override
+  Future<String?> token() async => saved;
+  @override
+  Future<void> saveToken(String value) async => saved = value;
+  @override
+  Future<void> clearToken() async => saved = null;
+}
+
+class _WireGuard extends fixtures.ProbeWireGuard {
+  @override
+  Future<void> prepareIdentityForAccount(String accountId) async {}
 }
 
 class _App extends AppController {
-  _App({DateTime Function()? now, this.busy = false, _Bridge? bridge})
-    : super(
-        api: fixtures.ProbeApi(),
-        store: fixtures.ProbeStore(),
-        wireguard: fixtures.ProbeWireGuard(),
+  _App({
+    DateTime Function()? now,
+    this.busy = false,
+    _Bridge? bridge,
+    _Api? api,
+  }) : super(
+        api: api ?? fixtures.ProbeApi(),
+        store: api == null ? fixtures.ProbeStore() : _Store(),
+        wireguard: _WireGuard(),
         openVpn: fixtures.ProbeOpenVpn(),
         window: fixtures.ProbeWindow(),
         diagnosticsBridge: bridge ?? _Bridge(),
         now: now ?? () => DateTime.utc(2026, 12, 23, 10),
       );
-  final bool busy;
+  bool busy;
   @override
   bool get isConnectionBusy => busy || super.isConnectionBusy;
 }
@@ -347,6 +414,128 @@ void main() {
           }).containsKey('network_extension'),
           isFalse,
         );
+      });
+    });
+
+    group('the saved account of the launch', () {
+      late _Api api;
+      late _Bridge bridge;
+      late _App controller;
+      setUp(() {
+        api = _Api();
+        bridge = _Bridge();
+        controller = _App(api: api, bridge: bridge);
+        addTearDown(controller.dispose);
+      });
+
+      Matcher containsLaunch() => contains(
+        allOf(
+          containsPair('stage', 'initialize'),
+          containsPair('event', 'begin'),
+        ),
+      );
+      List<Object?> timeline() {
+        final json = controller.preparedDiagnosticReport!.json;
+        final support = (json['windows'] as Map)['support'] as Map;
+        return support['timeline'] as List<Object?>;
+      }
+
+      test('keeps the trace of a normal launch', () async {
+        await controller.initialize();
+        expect(controller.profile, isNotNull);
+        await controller.runCompleteDiagnostic();
+        expect(timeline(), containsLaunch());
+        expect(bridge.sessions, 1);
+      });
+
+      test('keeps the outage and its document once validated', () async {
+        api.offline = true;
+        await controller.initialize();
+        controller.diagnostics.recordTerminalError(_failure);
+        await controller.runCompleteDiagnostic();
+        final document = controller.diagnosticLocalExport;
+        final message = controller.diagnosticMessage;
+        api.offline = false;
+        await controller.retrySavedSessionVerification();
+        expect(controller.profile, isNotNull);
+        expect(controller.diagnosticCopyId, isNotNull);
+        expect(controller.diagnosticLocalExport, document);
+        expect(controller.diagnosticMessage, message);
+        expect(controller.diagnosticChecks, isNotEmpty);
+        await controller.runCompleteDiagnostic();
+        expect(timeline(), containsLaunch());
+        expect(
+          timeline(),
+          contains(containsPair('event', 'saved_session_verification_pending')),
+        );
+        expect(controller.preparedDiagnosticReport!.json['error'], isNotNull);
+        expect(bridge.sessions, 1);
+        await controller.signOut();
+        expect(controller.diagnosticCopyId, isNull);
+        await controller.runCompleteDiagnostic();
+        expect(timeline(), isNot(containsLaunch()));
+      });
+
+      for (final busy in [false, true]) {
+        test('ends a diagnostic it is validated during (busy=$busy)', () async {
+          api.offline = true;
+          await controller.initialize();
+          bridge.gate = Completer<void>();
+          controller.busy = busy;
+          final collecting = controller.runCompleteDiagnostic();
+          await bridge.started.future;
+          controller.busy = false;
+          api.offline = false;
+          await controller.retrySavedSessionVerification();
+          expect(controller.profile, isNotNull);
+          bridge.gate!.complete();
+          await collecting;
+          // The panel shows the document only along with a message.
+          expect(controller.diagnosticCopyId, isNotNull);
+          expect(controller.diagnosticMessage, isNotNull);
+          if (!busy) expect(controller.diagnosticResults, isNotNull);
+          expect(timeline(), containsLaunch());
+        });
+      }
+
+      test('leaves nothing to another account', () async {
+        api.offline = true;
+        await controller.initialize();
+        await controller.runCompleteDiagnostic();
+        expect(
+          await controller.signIn(email: 'o@example.invalid', password: 'x'),
+          isTrue,
+        );
+        expect(controller.profile!.userId, 'other-account');
+        expect(controller.diagnosticCopyId, isNull);
+        await controller.runCompleteDiagnostic();
+        expect(timeline(), isNot(containsLaunch()));
+        expect(bridge.sessions, greaterThan(1));
+      });
+
+      test('leaves nothing once refused', () async {
+        api.refused = true;
+        await controller.initialize();
+        expect(controller.profile, isNull);
+        expect(controller.savedSessionVerificationPending, isFalse);
+        api.refused = false;
+        await controller.signIn(email: 'o@example.invalid', password: 'x');
+        await controller.runCompleteDiagnostic();
+        expect(timeline(), isNot(containsLaunch()));
+        expect(bridge.sessions, greaterThan(1));
+      });
+
+      test('starts a new trace after an attempt to sign in', () async {
+        api
+          ..offline = true
+          ..loginRefused = true;
+        await controller.initialize();
+        await controller.signIn(email: 'o@example.invalid', password: 'x');
+        api.offline = false;
+        await controller.retrySavedSessionVerification();
+        expect(controller.profile, isNotNull);
+        await controller.runCompleteDiagnostic();
+        expect(timeline(), isNot(containsLaunch()));
       });
     });
 

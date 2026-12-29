@@ -231,21 +231,15 @@ class DiagnosticsController extends ChangeNotifier {
   /// touches the storage.
   void followLocalAccount(String? account) {
     if (_disposed) return;
-    if (account == null || _localAccount != account) {
+    if (account == null ||
+        (_localAccount != null && _localAccount != account)) {
       // A collection still running must not bring its result back.
       _generation = ++_nextGeneration;
-      if (account != null && _localAccount == null) {
-        // Keep startup errors on first verification, but the signed-out
-        // document and any pending checks were collected without an owner.
-        _lastSnapshot = null;
-        _preparedReport = null;
-      } else {
-        _forgetEvidence();
-      }
+      _forgetEvidence();
       lastFailure = null;
-      _localAccount = account ?? '';
       _notify();
     }
+    _localAccount = account ?? '';
   }
 
   Future<void> suspendSession({bool purge = false}) =>

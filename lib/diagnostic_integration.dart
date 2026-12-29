@@ -431,10 +431,11 @@ extension AppDiagnostics on AppController {
     final account = profile?.userId;
     final sessionEpoch = _session.epoch;
     await collectLocalDiagnosticExport();
+    // The saved account may have been verified meanwhile, in the same epoch.
     if (_disposed ||
         _session.isSigningOut ||
         sessionEpoch != _session.epoch ||
-        account != profile?.userId) {
+        (account != null && account != profile?.userId)) {
       return;
     }
     final report = preparedDiagnosticReport;
