@@ -180,6 +180,12 @@ class _AppShellState extends State<AppShell> {
         await notice;
         if (!mounted) return;
       }
+      // Mandatory sign-in cannot be dismissed: over the Quit dialog, it
+      // would leave no way to quit.
+      while (pendingAppExit(controller) != null) {
+        await pendingAppExit(controller);
+        if (!mounted) return;
+      }
       _authenticationGateScheduled = false;
       if (!_needsAuthenticationGate) {
         if (_signInRequest == null) _resumeConnectionAfterSignIn = false;

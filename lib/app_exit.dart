@@ -12,7 +12,11 @@ import 'core/platform_features.dart';
 import 'core/window_bridge.dart';
 import 'l10n/app_localizations.dart';
 
-final _pendingExitDialogs = <AppController>{};
+final _pendingExitDialogs = <AppController, Completer<void>>{};
+
+/// Ends with the Quit dialog of [controller], or null when none is open.
+Future<void>? pendingAppExit(AppController controller) =>
+    _pendingExitDialogs[controller]?.future;
 
 enum _ExitDecision {
   quit,
@@ -40,7 +44,8 @@ Future<void> requestAppExit(
   BuildContext context,
   AppController controller,
 ) async {
-  if (!_pendingExitDialogs.add(controller)) return;
+  if (_pendingExitDialogs.containsKey(controller)) return;
+  final ended = _pendingExitDialogs[controller] = Completer<void>();
   // Normally loaded by the startup update check, which may have failed.
   unawaited(controller.updates.ensureInstallationMode());
   try {
@@ -69,6 +74,7 @@ Future<void> requestAppExit(
     }
   } finally {
     _pendingExitDialogs.remove(controller);
+    ended.complete();
   }
 }
 

@@ -2,13 +2,16 @@
 // Dialogs and the side menu outlive the widget that opened them: the page
 // changes, the menu closes or the session ends while they are on screen.
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fuzevpn_macos/app_controller.dart';
+import 'package:fuzevpn_macos/app_exit.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/main.dart';
 
 import 'connection_ux_test.dart' show ConnectionUxController;
-import 'package:fuzevpn_macos/app_controller.dart';
 import 'support/desktop_platforms.dart';
 
 class _Controller extends ConnectionUxController {
@@ -115,5 +118,35 @@ void main() {
         expect(shown, findsOneWidget);
       });
     }
+
+    testWidgets('mandatory sign-in waits for the Quit dialog', (tester) async {
+      final app = await _pump(tester);
+      final calls = captureChannelCalls('fuzevpn/window');
+      final quit = find.byKey(const ValueKey('exit-quit'));
+      final page = tester.element(find.byType(Scaffold).first);
+
+      unawaited(requestAppExit(page, app));
+      await tester.pumpAndSettle();
+      expect(quit.hitTestable(), findsOneWidget);
+      app.change(
+        () => app
+          ..activeProtocol = null
+          ..profile = null,
+      );
+      await tester.pumpAndSettle();
+      expect(quit.hitTestable(), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(TextButton, 'Annuler'));
+      await tester.pumpAndSettle();
+      expect(quit, findsNothing);
+      expect(find.byType(AlertDialog), findsOneWidget);
+
+      unawaited(requestAppExit(page, app));
+      await tester.pumpAndSettle();
+      await tester.tap(quit.hitTestable());
+      await tester.pumpAndSettle();
+      expect(calls.map((call) => call.method), contains('quit'));
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
   });
 }
