@@ -50,6 +50,41 @@ final class WireGuardPeerHealthTests: XCTestCase {
         XCTAssertTrue(verdict(after: 600, networkAvailable: false) { $0.refused += 1 })
     }
 
+    /// The engine hides a session it renews, after a wake for example.
+    func testARenewalKeepsTheVerdictForALimitedTime() {
+        var health = WireGuardPeerHealth()
+        var stats = WireGuardPeerStats(tx: 1000, rx: 1000, handshake: 1)
+        let hidden = WireGuardPeerStats(tx: 1000, rx: 1000)
+        XCTAssertFalse(health.observe(hidden, nowMs: 0))
+        XCTAssertTrue(health.observe(stats, nowMs: 1_000))
+        XCTAssertTrue(health.observe(hidden, networkAvailable: false, nowMs: 200_000))
+        XCTAssertTrue(health.observe(hidden, networkAvailable: false, nowMs: 230_000))
+        // The wait starts once a network can carry the exchange.
+        XCTAssertTrue(health.observe(hidden, nowMs: 240_000))
+        XCTAssertTrue(health.observe(hidden, nowMs: 246_000))
+        stats.handshake = 2
+        XCTAssertTrue(health.observe(stats, nowMs: 247_000))
+
+        XCTAssertTrue(health.observe(hidden, nowMs: 300_000))
+        XCTAssertTrue(health.observe(hidden, nowMs: 314_999))
+        XCTAssertFalse(health.observe(hidden, nowMs: 315_000))
+        XCTAssertFalse(health.observe(hidden, networkAvailable: false, nowMs: 400_000))
+        stats.handshake = 3
+        XCTAssertTrue(health.observe(stats, nowMs: 401_000))
+    }
+
+    func testARenewalDoesNotHideAStall() {
+        var health = WireGuardPeerHealth()
+        var stats = WireGuardPeerStats(tx: 1000, rx: 1000, handshake: 1)
+        for second in stride(from: UInt64(0), through: 250, by: 10) {
+            stats.tx += 100
+            _ = health.observe(stats, nowMs: second * 1000)
+        }
+        stats.handshake = 0
+        XCTAssertFalse(health.observe(stats, nowMs: 251_000))
+        XCTAssertFalse(health.observe(stats, networkAvailable: false, nowMs: 252_000))
+    }
+
     func testAnAnswerEndsTheStall() {
         var health = WireGuardPeerHealth()
         var stats = WireGuardPeerStats(tx: 1000, rx: 1000, handshake: 1)
@@ -223,9 +258,11 @@ final class WireGuardStartupTests: XCTestCase {
         sample.lastHandshakeUnixSeconds = 0
         XCTAssertFalse(startup.accepts(sample, currentHandle: 7, currentGeneration: 2,
                                        now: 2, deadline: 100, cancelled: false))
-        XCTAssertFalse(peer.observe(WireGuardPeerStats(sample), networkAvailable: true, nowMs: 2))
+        XCTAssertTrue(peer.observe(WireGuardPeerStats(sample), networkAvailable: true, nowMs: 2))
+        let late = 2 + WireGuardPeerHealth.renewalMs
+        XCTAssertFalse(peer.observe(WireGuardPeerStats(sample), networkAvailable: true, nowMs: late))
         sample.lastHandshakeUnixSeconds = 101
-        XCTAssertTrue(peer.observe(WireGuardPeerStats(sample), networkAvailable: true, nowMs: 3))
+        XCTAssertTrue(peer.observe(WireGuardPeerStats(sample), networkAvailable: true, nowMs: late + 1))
     }
 
     func testReopeningSocketsMustFinishBeforeStartupCanSucceed() {

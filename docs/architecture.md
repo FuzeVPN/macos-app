@@ -226,9 +226,10 @@ and starts a new handshake immediately. It reports no handshake until the peer
 answers again and restarts the AmneziaWG check if the startup window is still
 open. With a younger session it sends a keepalive and requests renewal after
 two minutes or on any wake. The device can suppress a request within five
-seconds of the preceding initiation. A send that the system refuses while a
-physical network is available counts as unanswered traffic when the engine
-assesses peer health.
+seconds of the preceding initiation. The peer keeps its last health verdict
+meanwhile, for up to 15 seconds once a physical network is available. A send
+that the system refuses while a physical network is available counts as
+unanswered traffic when the engine assesses peer health.
 
 After the same events, the Stealth relay pins its next entry connections to the
 new interface (none when no physical interface is known) and closes the open

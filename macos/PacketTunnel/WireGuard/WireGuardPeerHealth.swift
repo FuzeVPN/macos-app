@@ -51,6 +51,9 @@ struct WireGuardPeerStats: Equatable {
 struct WireGuardPeerHealth {
     static let pendingGapMs: UInt64 = 60_000
     static let stallMs: UInt64 = 240_000
+    /// Longer than a new exchange delayed by the engine's five second limit
+    /// between two requests.
+    static let renewalMs: UInt64 = 15_000
 
     private var previous = WireGuardPeerStats()
     private var pendingSince: UInt64 = 0
@@ -58,13 +61,23 @@ struct WireGuardPeerHealth {
     private var initialized = false
     private var pending = false
     private var stalled = false
+    private var renewingSince: UInt64?
 
     /// One observation; false when the peer is considered unresponsive. With
     /// a physical network, a send the system refuses (no route to the server's
     /// address, no socket) is traffic without an answer too. Without one it
     /// says nothing about the peer: the return of the network settles it.
     mutating func observe(_ current: WireGuardPeerStats, networkAvailable: Bool = true, nowMs: UInt64) -> Bool {
-        if current.handshake == 0 { return false }
+        if current.handshake == 0 {
+            // The engine hides a session it renews, after a wake for example.
+            // The verdict holds until the peer had time to answer.
+            guard initialized, !stalled else { return false }
+            let since = renewingSince ?? nowMs
+            guard nowMs &- since < WireGuardPeerHealth.renewalMs else { return false }
+            renewingSince = networkAvailable ? since : nil
+            return true
+        }
+        renewingSince = nil
         if !initialized || !current.sameHandshake(as: previous) ||
             current.rx != previous.rx || current.tx < previous.tx {
             pending = false
