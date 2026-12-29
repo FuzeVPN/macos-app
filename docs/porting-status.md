@@ -788,8 +788,9 @@ with the kill switch, then without:
 - B opens FuzeVPN while A's session waits blocked (server unreachable): it is
   shown blocked, nothing reconnects it, and **Connect** and **Disconnect** both
   work;
-- with the kill switch on in both accounts, B connects over A's running session,
-  several times: each attempt ends connected as B's, and **Disconnect** works;
+- with the kill switch on in B's account, first on then off in A's, B connects
+  over A's running session, several times: each attempt ends connected as B's,
+  and **Disconnect** works;
 - whether B sees the configuration that A saved, and whether the changes made by
   B reach A's application as notifications (`NEVPNConfigurationChange`,
   `NEVPNStatusDidChange`);

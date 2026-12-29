@@ -3109,9 +3109,16 @@ extension RunnerTests {
     func testPrepareReplacesASessionThatOnDemandStartedForTheFormerUser() throws {
         let me = AutomaticResume.currentUser
         let refused = "runtime_owned_by_another_user"
-        for scenario in ["takeover", "left behind", "always refused"] {
+        for scenario in ["takeover", "takeover without a rule", "left behind", "always refused"] {
             let fixture = try RunnerSessionFixture(killSwitch: true)
-            if scenario == "takeover" { fixture.change(TunnelIPC.configurationUserKey, to: "other") }
+            let takeover = scenario.hasPrefix("takeover")
+            if scenario == "takeover without a rule" {
+                // The former user had no kill switch: ours arms the rule.
+                let former = try RunnerSessionFixture()
+                fixture.manager.protocolConfiguration = former.manager.protocolConfiguration
+                fixture.manager.isOnDemandEnabled = false
+            }
+            if takeover { fixture.change(TunnelIPC.configurationUserKey, to: "other") }
             fixture.command = .success(.null)
             var liveUser: String? = "other"
             let controller = fixture.controller { environment in
@@ -3120,6 +3127,7 @@ extension RunnerTests {
                 environment.stop = { manager in
                     fixture.stops += 1
                     fixture.date += 1
+                    XCTAssertTrue(manager.isOnDemandEnabled, scenario)
                     guard scenario != "always refused" else { return }
                     liveUser = (manager.protocolConfiguration as? NETunnelProviderProtocol)?
                         .providerConfiguration?[TunnelIPC.configurationUserKey] as? String
@@ -3137,8 +3145,8 @@ extension RunnerTests {
             let error = explicitPrepare(controller, plan: fixture.plan)
             XCTAssertEqual(error?.code, scenario == "always refused" ? refused : nil, scenario)
             XCTAssertEqual(liveUser, scenario == "always refused" ? "other" : me, scenario)
-            XCTAssertEqual(fixture.submittedUsers, scenario == "takeover" ? ["other", me, me] : [me], scenario)
-            XCTAssertEqual(fixture.stops, scenario == "takeover" ? 2 : 1, scenario)
+            XCTAssertEqual(fixture.submittedUsers, takeover ? ["other", me, me] : [me], scenario)
+            XCTAssertEqual(fixture.stops, takeover ? 2 : 1, scenario)
             XCTAssertEqual(fixture.requests.filter { $0 == "wireguard.prepareConnection" }.count, 2, scenario)
             XCTAssertTrue(fixture.manager.isOnDemandEnabled, scenario)
         }
