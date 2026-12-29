@@ -488,7 +488,9 @@ AmneziaWG or OpenVPN profile ties it to its server. A connection to another
 server withdraws that profile first. The outcome of a request whose answer is
 lost is settled at the next connection: a withdrawal is sent again, and
 `404` then means that it was carried out; the first enrollment of a Mac is
-sent again on the same server, which restores the device it had created.
+sent again on the same server, which restores the device it had created. If
+that server still fails with AmneziaWG, a connection the user asks for goes on
+when the list of devices shows none that this enrollment can have created.
 
 ## Differences from Windows
 

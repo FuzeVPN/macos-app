@@ -205,24 +205,31 @@ extension AmneziaWgFlow on AppController {
     var source = locations.where((node) => node.id == locationId).firstOrNull;
     if (source == null) {
       if (!await _readEnrollmentDevices(current)) return false;
-      if (devices.every(
-        (device) =>
-            !device.hasAmneziaWgProfile &&
-            device.location != null &&
-            device.location!.id != locationId,
-      )) {
-        if (!_connectionRequestedByUser) return false;
-        await _store.clearDeviceEnrollment(accountId);
-        return current();
-      }
       source = devices
           .map((device) => device.location)
           .nonNulls
           .where((node) => node.id == locationId)
           .firstOrNull;
     }
-    return source != null &&
-        await _recoverAmneziaWgDevice(token, sentTo: source, current: current);
+    if (source != null &&
+        await _recoverAmneziaWgDevice(token, sentTo: source, current: current)) {
+      return true;
+    }
+    // A server that stays down or full must not hold back the others. The
+    // lost enrollment can only have left a device without WireGuard, there or
+    // with AmneziaWG: when the account has none, nothing is left to resume.
+    if (_connectionRequestedByUser &&
+        await _readEnrollmentDevices(current) &&
+        devices.every(
+          (device) =>
+              device.hasWireGuardProfile == true ||
+              (!device.hasAmneziaWgProfile &&
+                  device.location?.id != locationId),
+        )) {
+      await _store.clearDeviceEnrollment(accountId);
+      return current();
+    }
+    return false;
   }
 
   /// The account holds a device under this PC's AmneziaWG key that the
