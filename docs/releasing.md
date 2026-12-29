@@ -313,6 +313,11 @@ the `serverAuth` extended key usage. Check the server fleet before publishing,
 and check that a test server whose certificate lacks it, or carries another
 name, is refused with `openvpn_certificate_validation_failed`.
 
+Patch 0008 adds the epoch data channel fix of release 3.11.9 (CVE-2026-126707,
+CVE-2026-126709) to that base. Check a connection and its traffic against a
+test server of OpenVPN 2.7 or later without DCO, whose log shows the epoch data
+format in use.
+
 ## Publish
 
 ```sh

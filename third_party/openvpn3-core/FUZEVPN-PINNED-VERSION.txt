@@ -5,6 +5,9 @@ Base: OpenVPN 3 master, merge commit "Merge release/3.11.8 into master"
 (tag object d49512b558c8c2624232ee798056db2852f3210b, commit
 4f3bdef73245d4ee9e8216c5d65baccc9568f6ef), which fixes CVE-2026-106017 /
 GHSA-rr4q-p38q-3hw2 (remote-cert-tls ignored, server EKU unchecked).
+Security fix added to this base: upstream commit
+1a3a49cfb81d40c6dc98c747d64722cb7324b5a9 of release/3.11.9 (CVE-2026-126707,
+CVE-2026-126709), as patch 0008.
 Previous base: 28469efe3ae770268b2b5c6aa607ed1489e101f0 (master, 2026-08-05).
 Licence: MPL-2.0 option selected for FuzeVPN distribution; see LICENSE.md.
 Local changes: the patch series in fuzevpn-patches/ (inventory in

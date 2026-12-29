@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Charlie Vigue <charlie.vigue@openvpn.com>
+Date: Mon, 9 Nov 2026 23:43:27 +0000
+Subject: [PATCH] crypto: Drop data channel packets that fail the epoch decrypt
+
+The epoch decrypt returned DECRYPT_ERROR for a packet naming an epoch it
+has no key for, and for one too short to hold a packet ID, with the
+packet still in the buffer. KeyContext::decrypt() only counts the error
+and hands on whatever is left, so the bytes following the packet ID went
+to the tun device as if they had been decrypted and authenticated. The
+other data channel implementations empty the buffer on every error.
+
+A DATA_V1 packet has a one byte op, so the 32 bit op that the epoch
+header is rebuilt from is a null pointer. The epoch decrypt copied from
+it without checking, which crashed the process. Encrypt had the same
+unchecked copy.
+
+A packet long enough for a packet ID but not for the authentication tag
+got as far as the cipher, where OpenSSL threw instead of failing the
+decrypt like mbed TLS does.
+
+Empty the buffer on both early returns, reject a packet that comes
+without a 32 bit op or is too short for a packet ID and a tag, and
+throw when asked to encrypt without a 32 bit op. Also
+empty the buffer in KeyContext::decrypt() on any decrypt error, so that
+handing nothing on no longer depends on each implementation remembering
+to.
+
+The epoch format was added in 06fc24b5 ("Implement epoch key data
+format"), first released in 3.11.
+
+Signed-off-by: Charlie Vigue <charlie.vigue@openvpn.com>
+(cherry picked from commit 1a3a49cfb81d40c6dc98c747d64722cb7324b5a9)
+
+diff --git a/openvpn/crypto/crypto_aead_epoch.hpp b/openvpn/crypto/crypto_aead_epoch.hpp
+index cbd8522c..39413178 100644
+--- a/openvpn/crypto/crypto_aead_epoch.hpp
++++ b/openvpn/crypto/crypto_aead_epoch.hpp
+@@ -51,8 +51,13 @@ class Crypto : public CryptoDCInstance
+     }
+ 
+ 
+-    // Encrypt/Decrypt
+-    // returns true if packet ID is close to wrapping
++    /**
++     * @brief Encrypt a data channel packet in the epoch format
++     * @param buf Payload in, packet ID, ciphertext and tag out
++     * @param op32 The 32 bit op of the packet, which is part of the authenticated header
++     * @return true if the key is due for renegotiation
++     * @throws aead_epoch_error if @p op32 is missing or the work buffer is too small
++     */
+     bool encrypt(BufferAllocated &buf, const unsigned char *op32) override
+     {
+         // only process non-null packets
+@@ -61,6 +66,11 @@ class Crypto : public CryptoDCInstance
+             return false;
+         }
+ 
++        if (op32 == nullptr)
++        {
++            throw aead_epoch_error("epoch data format requires a 32 bit op");
++        }
++
+         dce.check_send_iterate();
+ 
+         auto &encrypt_ctx = dce.encrypt();
+@@ -95,6 +105,15 @@ class Crypto : public CryptoDCInstance
+         return dce.should_renegotiate();
+     }
+ 
++    /**
++     * @brief Decrypt and authenticate a data channel packet in the epoch format
++     * @details On any error @p buf is emptied: the caller passes on what is left in it.
++     * @param buf Packet ID, ciphertext and tag in, payload out
++     * @param now Current time, for the replay window
++     * @param op32 The 32 bit op of the packet, or nullptr if it came with a one byte op (DATA_V1)
++     * @return Error::SUCCESS, or the reason the packet was rejected
++     * @throws aead_epoch_error if the work buffer is too small
++     */
+     Error::Type decrypt(BufferAllocated &buf, const std::time_t now, const unsigned char *op32) override
+     {
+         // only process non-null packets but report empty packets as success
+@@ -103,11 +122,10 @@ class Crypto : public CryptoDCInstance
+             return Error::SUCCESS;
+         }
+ 
+-
+-
+-        if (buf.size() < PacketIDData::size(true))
++        // the epoch format has no DATA_V1 form, and needs room for a packet id and a tag
++        if (op32 == nullptr || buf.size() < PacketIDData::size(true) + CRYPTO_API::CipherContextAEAD::AUTH_TAG_LEN)
+         {
+-            /* Packet is too small to even have a packet id */
++            buf.reset_size();
+             return Error::DECRYPT_ERROR;
+         }
+ 
+@@ -128,6 +146,7 @@ class Crypto : public CryptoDCInstance
+         if (!decrypt_ctx)
+         {
+             // failed to look up the epoch. Report error.
++            buf.reset_size();
+             return Error::DECRYPT_ERROR;
+         }
+ 
+diff --git a/openvpn/ssl/proto.hpp b/openvpn/ssl/proto.hpp
+index db049b66..ba89fd98 100644
+--- a/openvpn/ssl/proto.hpp
++++ b/openvpn/ssl/proto.hpp
+@@ -2394,7 +2394,12 @@ class ProtoContext : public logging::LoggingMixin<OPENVPN_DEBUG_PROTO,
+                 buf.reset_size(); // no crypto context available
+         }
+ 
+-        // data channel decrypt
++        /**
++         * @brief Decrypt, authenticate and decompress a data channel packet
++         * @details @p buf is emptied unless the data channel instance accepted the packet,
++         *          so that a non-empty buffer is always a payload to pass on.
++         * @param buf Wire packet in, payload out
++         */
+         void decrypt(BufferAllocated &buf)
+         {
+             try
+@@ -2414,6 +2419,7 @@ class ProtoContext : public logging::LoggingMixin<OPENVPN_DEBUG_PROTO,
+                     if (err)
+                     {
+                         proto.stats->error(err);
++                        buf.reset_size();
+                         if (proto.is_tcp() && (err == Error::DECRYPT_ERROR || err == Error::HMAC_ERROR))
+                             invalidate(err);
+                     }

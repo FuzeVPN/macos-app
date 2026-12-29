@@ -85,6 +85,7 @@ other builds of these headers.
 | 0005 | `openvpn/dco/ovpndcowincli.hpp` | `FUZEVPN_OPENVPN_DCO_DIAGNOSTIC(event)` hooks. They are a no-op unless the FuzeVPN runtime defines them. |
 | 0006 | `vcpkg.json`, `vcpkg-configuration.json` (new) | Pins the vcpkg baseline `7e43e0768a5af180a9cf75d87d692dce1b9da34f` and every direct dependency through `overrides` (OpenSSL 3.5.10 LTS, Asio 1.36.0, fmt 12.2.0#1, gtest 1.18.0, jsoncpp 1.9.6, lz4 1.10.0, tap-windows6 9.21.2-0e30f5c#2, xxhash 0.8.3), and registers the overlay ports. The upstream dependency list is unchanged. |
 | 0007 | `openvpn/tun/win/wfp.hpp`, `openvpn/win/command_context.hpp` | When the FuzeVPN worker requests split DNS, OpenVPN's IPv4 loopback DNS block excludes its dedicated resolver address. Other loopback DNS, non-loopback DNS and IPv6 filters keep their existing conditions. |
+| 0008 | `openvpn/crypto/crypto_aead_epoch.hpp`, `openvpn/ssl/proto.hpp` | Upstream `1a3a49cfb81d40c6dc98c747d64722cb7324b5a9`, unchanged (see below): a data channel packet that fails the epoch decrypt is dropped. |
 
 The three FuzeVPN-only hooks used by these headers are defined in
 `windows/runner/openvpn_core_module.cpp`: `FUZEVPN_OPENVPN_DCO_DIAGNOSTIC`,
@@ -97,6 +98,23 @@ time in the kernel's process list, so `ReclaimOrphanedDcoAdapter` still
 reclaims that owner's DCO adapter. The header refuses to compile (`#error`)
 without the hook, so a build can never silently fall back to the handle-only
 probe, which never treats such an owner as gone.
+
+### Security fixes of release/3.11.9
+
+The base predates `release/3.11.9` (tag object
+`beb0667e286ca76fbe35afd9e6e80b455a56a6f8`, commit
+`268396ca6762d0fbc29f3a5fa619765c3a664fa1`, 2026-12-22), and on 2026-12-29
+upstream master did not contain it. The table lists its four security fixes. The
+reasons for leaving two of them out hold for the macOS client; they were not
+checked for the Windows application.
+
+| CVE | Upstream commit | Here |
+| --- | --- | --- |
+| CVE-2026-126707, CVE-2026-126709 | `1a3a49cf` | Patch 0008. The client announces the epoch format, so a server of OpenVPN 2.7 or later can turn it on (`protocol-flags aead-epoch`). Anyone who can send UDP packets to the client's port with the server's address could then put a packet of their choice in the tunnel interface, or stop the extension with a DATA_V1 packet. |
+| CVE-2026-127037 | `6d7a24f0` | Not taken. It concerns the 64-bit block ciphers only. The profile rejects any pushed cipher other than the AEAD ciphers of the activation (`DataCipherFilters`). Without a pushed cipher, Core falls back to BF-CBC, which OpenSSL refuses because the legacy provider is not loaded. The table set by `connect_pre_run` does not help here: Core does not consult it for a CBC cipher. Take this commit before removing these filters or setting `enableLegacyAlgorithms`. |
+| CVE-2026-136633 | `271c6d6e` | Not taken. The LZO decompressor runs only if the server pushes LZO or a V1 stub (`compress stub`, `comp-lzo no`), which decompresses LZO packets too. With `compressionMode` set to `no`, Core ends the connection on any of these pushes (`check_proto_warnings`), before it reads a data packet. Take this commit before changing that mode. |
+
+Drop patch 0008 when the base contains `release/3.11.9`.
 
 ### Rebase notes (28469efe -> 566cd3a5)
 
@@ -191,6 +209,14 @@ the test private keys `test/ssl/*.key` and
   the previous base and passes on this one. On a Mac, `tools/test-openvpn-core.sh`
   builds and runs it after the native build, and so does the application job of
   the CI.
+- `tests/epoch_decrypt_test.cpp`: a native regression test for patch 0008, run
+  by the same script. On an epoch data channel, a packet of an unknown epoch or
+  of epoch 0, a packet too short for its packet ID or its tag and a DATA_V1
+  packet must each be a decrypt error that leaves nothing in the buffer, and
+  the packets of the server must be accepted before and after them. Encrypting
+  without a 32 bit op must throw. Without the patch it fails, then stops on the
+  DATA_V1 packet. It does not cover the second guard of the patch, in
+  `KeyContext::decrypt()` (`proto.hpp`).
 
 ## Updating the base
 
@@ -201,5 +227,5 @@ the test private keys `test/ssl/*.key` and
 3. Replace the vendored files with `git archive` of the patched branch, then
    delete the files ignored by `.gitignore`. Keep the FuzeVPN-owned paths.
 4. Update `upstream.json`, `FUZEVPN-PINNED-VERSION.txt` and this file.
-5. Run `verify.ps1`, the native build and tests, and the remote-cert test
+5. Run `verify.ps1`, the native build and tests, and the tests of `tests/`
    (`tools/test-openvpn-core.sh` on a Mac).

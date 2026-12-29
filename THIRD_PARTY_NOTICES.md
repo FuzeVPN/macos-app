@@ -21,7 +21,7 @@ is installed.
 | Go modules | exact versions in `macos/engine/go.mod` and `go.sum` (golang.org/x/net, x/sys, x/crypto, utls, REALITY, quic-go, gRPC, protobuf and their dependencies) | Their respective licences, `Licenses/fuzeengine/`, including the licence files kept in subdirectories, the copyright notices of linked source files and the licences of code adapted from other projects (see "Notices in Go source files" below) |
 | github.com/juju/ratelimit | v1.0.2, linked into `libfuzeengine.a` through REALITY (Stealth mode), unmodified | LGPL-3.0 with a static-linking exception; see "GNU LGPL library" below |
 | Engine tunnel code adapted from amneziawg-windows | `macos/engine/tunnel.go` and `stats.go`, linked into `libfuzeengine.a` | MIT, Copyright (C) 2019-2021 WireGuard LLC; the MIT terms are those of amneziawg-go in `Licenses/fuzeengine/` |
-| OpenVPN 3 Core | 566cd3a5e9edaa835911468dc1e6c4cae2af143e (master merge of the signed release/3.11.8), FuzeVPN changes in `fuzevpn-patches/`, local build source | MPL-2.0 option, `Licenses/OpenVPN3-LICENSE.md` and `Licenses/OpenVPN3-MPL-2.0.txt` |
+| OpenVPN 3 Core | 566cd3a5e9edaa835911468dc1e6c4cae2af143e (master merge of the signed release/3.11.8), FuzeVPN changes and one security fix of release/3.11.9 in `fuzevpn-patches/`, local build source | MPL-2.0 option, `Licenses/OpenVPN3-LICENSE.md` and `Licenses/OpenVPN3-MPL-2.0.txt` |
 | OpenSSL | 3.5.10, static, `no-autoload-config` | Apache-2.0, `Licenses/openssl-copyright.txt` |
 | Asio | 1.36.0 | Boost-1.0, `Licenses/asio-copyright.txt` |
 | fmt | 12.2.0#1 | MIT, `Licenses/fmt-copyright.txt` |
@@ -144,8 +144,9 @@ notice. MPL-covered source remains available under MPL-2.0; the executable
 distribution does not limit the rights granted by that license.
 
 The upstream reference is [OpenVPN/openvpn3 at the pinned revision](https://github.com/OpenVPN/openvpn3/tree/566cd3a5e9edaa835911468dc1e6c4cae2af143e).
-The FuzeVPN changes to that revision are the patch series in `fuzevpn-patches/`,
-listed in `fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md`.
+The FuzeVPN changes to that revision, and the upstream security fix added to it,
+are the patch series in `fuzevpn-patches/`, listed in
+`fuzevpn-patches/FUZEVPN-LOCAL-CHANGES.md`.
 `Licenses/OpenVPN3-version.txt` records the pinned revision and how the
 macOS build produced the native dependencies: the vcpkg revision and its
 vcpkg tool (built from source for every signed build), the

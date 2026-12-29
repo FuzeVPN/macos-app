@@ -23,6 +23,7 @@
     "0004-tun-win-fail-closed-on-Windows-network-setup-and-tea.patch",
     "0005-dco-win-add-diagnostic-hooks-to-the-ovpn-dco-win-tra.patch",
     "0006-vcpkg-pin-the-dependency-graph-and-FuzeVPN-overlay-p.patch",
-    "0007-win-exempt-the-domain-resolver-from-the-loopback-dns-block.patch"
+    "0007-win-exempt-the-domain-resolver-from-the-loopback-dns-block.patch",
+    "0008-crypto-Drop-data-channel-packets-that-fail-the-epoch.patch"
   ]
 }

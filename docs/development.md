@@ -366,7 +366,8 @@ process (`-parallel-testing-enabled NO`); quit any running FuzeVPN first. Add
 
 `tools/test-openvpn-core.sh`, after the native build, runs TLS handshakes of
 the vendored OpenVPN 3 Core: it must refuse a server certificate without the
-TLS server role or for another name.
+TLS server role or for another name. It also checks that packets which fail the
+decrypt of the epoch data format are dropped.
 
 Bundle checks of a build: `tools/check-bundle.sh <FuzeVPN.app>`, with
 `--signed --team <Team ID>` for a Developer ID build and `--notarized` after
