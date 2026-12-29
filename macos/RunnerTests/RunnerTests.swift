@@ -3706,6 +3706,73 @@ extension RunnerTests {
         }
     }
 
+    /// While macOS starts or ends the session, its extension may not answer,
+    /// and the end of a start replaces its activation. An armed rule can also
+    /// start a session once the Disconnect began.
+    func testADisconnectEndsASessionThatStartsOrEnds() throws {
+        for status in [NEVPNStatus.connecting, .disconnecting, .disconnected] {
+            for (killSwitch, local) in [(false, true), (true, true), (true, false)] {
+                for silent in [false, true] {
+                    for comesUp in [false, true] where comesUp || status != .disconnected {
+                        let fixture = try RunnerSessionFixture(killSwitch: killSwitch)
+                        fixture.status = status
+                        fixture.command = .success(.null)
+                        if comesUp { fixture.onReload = { $0.status = .connected; $0.generation = "started" } }
+                        let controller = fixture.controller { environment in
+                            let send = environment.send
+                            environment.send = { method, done in
+                                if !silent || fixture.status == .connected { send?(method, done) }
+                                else { done(.failure(TunnelError("broker_unavailable"))) }
+                            }
+                        }
+                        let scenario = "\(status.rawValue) \(killSwitch) \(local) \(silent) \(comesUp)"
+                        let stopped = expectation(description: scenario)
+                        controller.disconnect(
+                            family: .wireguard, stopTimeoutCode: "tunnel_failure",
+                            onlyCurrentUser: local, sharedSession: true
+                        ) { error in
+                            XCTAssertNil(error, scenario)
+                            stopped.fulfill()
+                        }
+                        wait(for: [stopped], timeout: 5)
+                        XCTAssertEqual(fixture.status, .disconnected, scenario)
+                        XCTAssertEqual(fixture.stops, 1, scenario)
+                        XCTAssertEqual(fixture.saves, 1, scenario)
+                        XCTAssertFalse(fixture.manager.isOnDemandEnabled, scenario)
+                        XCTAssertEqual(fixture.requests, comesUp ? ["wireguard.disconnect"] : [], scenario)
+                    }
+                }
+            }
+        }
+    }
+
+    func testAStartingSessionIsNotStoppedForAnotherOwnerOrDisplayedSession() throws {
+        for change in ["foreign", "owner", "epoch", "displayed"] {
+            let fixture = try RunnerSessionFixture(killSwitch: true)
+            fixture.status = .connecting
+            fixture.command = .success(.null)
+            if change == "foreign" { fixture.change(TunnelIPC.configurationUserKey, to: "other") }
+            fixture.onReload = {
+                if change == "owner" { $0.change(TunnelIPC.configurationUserKey, to: "other") }
+                $0.change(TunnelIPC.configurationEpochKey, to: "successor")
+            }
+            let controller = fixture.controller()
+            let refused = expectation(description: change)
+            controller.disconnect(
+                family: .wireguard, stopTimeoutCode: "tunnel_failure", onlyCurrentUser: true, sharedSession: true,
+                expectedSessionGeneration: change == "displayed" ? "another" : nil
+            ) { error in
+                let foreign = ["foreign", "owner"].contains(change)
+                XCTAssertEqual(error?.code, foreign ? "runtime_owned_by_another_user" : "connection_cancelled", change)
+                refused.fulfill()
+            }
+            wait(for: [refused], timeout: 5)
+            XCTAssertEqual(fixture.stops, 0, change)
+            XCTAssertTrue(fixture.requests.isEmpty, change)
+            XCTAssertEqual(fixture.saves, ["foreign", "displayed"].contains(change) ? 0 : 1, change)
+        }
+    }
+
     func testStopWithoutAPriorObservationBindsTheActivationAtAdmission() throws {
         for cancel in [false, true] {
             for trace in [false, true] {

@@ -342,8 +342,9 @@ physical interface:
   within 10 seconds the window shows the real state, disconnected, blocked or
   connected, and never an interruption that the user did not cause. Note how
   long macOS takes to end the session.
-- Cancel a connection while macOS applies the network settings: it ends at once,
-  and the next one succeeds.
+- Cancel a connection while macOS starts the session, then while it applies the
+  network settings, with the kill switch on and off: the first **Cancel** ends
+  it at once, network access is back, and the next connection succeeds.
 - Connected with the kill switch on, turn the VPN off in System Settings, choose
   **Sign out and forget this device** in the application, sign in again and
   connect with the server unreachable (its address blocked in the router):

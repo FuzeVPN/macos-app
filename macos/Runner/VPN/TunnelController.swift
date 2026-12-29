@@ -1971,7 +1971,12 @@ final class TunnelController {
             let interrupted = required == nil ? nil : (recorded ?? self.owedActivation)
             let restricted = onlyCurrentUser || expectedSessionGeneration != nil || interrupted != nil
             let shared = !onlyCurrentUser || sharedSession
-            self.disconnectStatus(loaded, expectedUser: restricted ? savedUser : nil) { result in
+            // The extension of a session that starts or ends may not answer,
+            // and the end of a start replaces the activation. The saved user
+            // and epoch, compared before every step, identify that session.
+            let asks = expectedSessionGeneration != nil || interrupted != nil ||
+                !TunnelController.isInTransition(self.environment.status(loaded))
+            self.disconnectStatus(loaded, asks: asks, expectedUser: restricted ? savedUser : nil) { result in
                 guard allowed(loaded) else { completion(abandoned); return }
                 let live = try? result.get()
                 let owner = live?.owner ?? self.savedOwner
@@ -1994,7 +1999,7 @@ final class TunnelController {
                 } else {
                     activation = nil
                 }
-                if restricted, activation == nil, TunnelController.isRunning(self.environment.status(loaded)) {
+                if restricted, asks, activation == nil, TunnelController.isRunning(self.environment.status(loaded)) {
                     completion(unavailable)
                     return
                 }
@@ -2039,7 +2044,7 @@ final class TunnelController {
                         }
                         guard allowed(candidate) else { done(abandoned); return }
                         guard TunnelController.isRunning(self.environment.status(candidate)),
-                              restricted || activation != nil else {
+                              let activation = activation else {
                             action(candidate)
                             return
                         }
@@ -2047,11 +2052,6 @@ final class TunnelController {
                             self.releaseOwed = false
                             abandoned = reason
                             done(reason)
-                        }
-                        guard let activation = activation else {
-                            // An offline rule acquired a running provider.
-                            reject(TunnelError("connection_cancelled"))
-                            return
                         }
                         self.sessionStatus(mutationProbe: true, expectedUser: activation.user) { result in
                             guard allowed(candidate) else { done(abandoned); return }
@@ -2106,6 +2106,14 @@ final class TunnelController {
                         reread(done, beforeMessage: true) { manager in
                             guard TunnelController.isRunning(self.environment.status(manager)) else {
                                 done(nil)
+                                return
+                            }
+                            if activation == nil, TunnelController.isInTransition(self.environment.status(manager)) {
+                                // A message could wait for Timeout.control
+                                // here. The release and the stop suffice.
+                                self.stopSession(manager, timeout: self.environment.sessionStopTimeout) { stopped in
+                                    done(stopped ? nil : TunnelError(stopTimeoutCode))
+                                }
                                 return
                             }
                             var args = ["previousEpoch": previousEpoch.map(JSONValue.string) ?? .null]
@@ -2805,10 +2813,11 @@ final class TunnelController {
 
     private func disconnectStatus(
         _ manager: NETunnelProviderManager,
+        asks: Bool,
         expectedUser: String?,
         completion: @escaping (Result<TunnelSessionStatus?, TunnelError>) -> Void
     ) {
-        guard TunnelController.isRunning(self.environment.status(manager)) else {
+        guard asks, TunnelController.isRunning(self.environment.status(manager)) else {
             completion(.success(nil))
             return
         }
@@ -2861,6 +2870,10 @@ final class TunnelController {
         case .invalid, .disconnected: return false
         default: return true
         }
+    }
+
+    private static func isInTransition(_ status: NEVPNStatus) -> Bool {
+        status == .connecting || status == .disconnecting
     }
 
     // MARK: Notifications
