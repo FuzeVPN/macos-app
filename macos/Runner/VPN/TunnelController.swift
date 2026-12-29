@@ -2601,7 +2601,8 @@ final class TunnelController {
     /// false whenever a session runs. Traffic that macOS is expected to block
     /// without a session, after a failed start or because none answers the
     /// on-demand rule, is reported like a standby, so that the window says so
-    /// and offers Disconnect. `onDemandArmed` (macOS only): nothing runs nor
+    /// and offers Disconnect; `blockedWithoutSession` tells it from a session
+    /// whose extension is silent. `onDemandArmed` (macOS only): nothing runs nor
     /// is reported as blocked, but the rule may start this account's session
     /// at any moment.
     /// `configurationRequestOpen` (macOS only): the operation under way waits
@@ -2621,6 +2622,7 @@ final class TunnelController {
             "runtimeAbsent": .bool(false),
             "stoppedOutsideApp": .bool(false),
             "onDemandArmed": .bool(false),
+            "blockedWithoutSession": .bool(false),
             "configurationRequestOpen": .bool(false),
             "splitTunnelRangesUnrouted": .bool(false),
             "sessionOwner": .null,
@@ -2645,6 +2647,7 @@ final class TunnelController {
                 reply["killSwitch"] = .bool(true)
                 reply["phase"] = .string("prepared")
                 reply["ownedByAnotherUser"] = .bool(ofAnotherUser)
+                reply["blockedWithoutSession"] = .bool(true)
             } else {
                 reply["onDemandArmed"] = .bool(OnDemandRule.startsWithoutTheWindow(
                     armed: TunnelController.isRuleArmed(manager),

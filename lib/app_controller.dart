@@ -2797,6 +2797,20 @@ class AppController extends ChangeNotifier {
           ?.confirmedKillSwitch ??
       false;
 
+  /// macOS: no session answers the rule of this account's kill switch. An
+  /// attempt interrupts no tunnel, and leaves the rule on as long as the kill
+  /// switch is on here.
+  bool get _retainedRuleUnanswered =>
+      killSwitchEnabled &&
+      !usesAnotherAccountsVpn &&
+      (_nativeProtectionStates[_retainedProtectionProtocol?.nativeOwner]
+              ?.blockedWithoutSession ??
+          false);
+
+  /// Whether an attempt can start without a Disconnect.
+  bool get _retainedProtectionAllowsRetry =>
+      _retainedKillSwitchVerified || _retainedRuleUnanswered;
+
   // An unconfirmed or scoped kill switch is still a request to retain it.
   // A standby may be released as IPv4-only only after an explicit "off".
   bool get _retainedKillSwitchRequested {
@@ -2822,6 +2836,9 @@ class AppController extends ChangeNotifier {
   }
 
   String get _partialProtectionMessage {
+    if (_retainedRuleUnanswered) {
+      return 'L’état du VPN ne peut pas être confirmé pour le moment. Réessayez dans quelques instants.';
+    }
     final status =
         _nativeProtectionStates[_retainedProtectionProtocol?.nativeOwner];
     if (status == null || _retainedPlanUnknown) {
@@ -4761,7 +4778,7 @@ class AppController extends ChangeNotifier {
         _retainedKillSwitchRequested) {
       _onDemandGraceTicks = 0;
       unawaited(_nameMissingExtension());
-      if (!_retainedKillSwitchVerified) return;
+      if (!_retainedProtectionAllowsRetry) return;
       if (vpnStatus == VpnStatus.blocked &&
           shown == VpnStatus.error &&
           !proofLost &&
@@ -7433,7 +7450,7 @@ class AppController extends ChangeNotifier {
       !_runtimeVerificationPending &&
       !runtimeOwnedByAnotherUser &&
       !isLocationMigrationActive &&
-      (_retainedProtectionProtocol == null || _retainedKillSwitchVerified);
+      (_retainedProtectionProtocol == null || _retainedProtectionAllowsRetry);
 
   /// The notice of a server change that failed offers to connect again.
   bool get canRetryLocationChange =>
@@ -7461,7 +7478,7 @@ class AppController extends ChangeNotifier {
         await _settleUnderRetainedProtection(operationId);
         if (reconnecting == null) return;
         final settled = _acceptConnectionOperation(operationId)
-            ? !_retainedKillSwitchVerified ||
+            ? !_retainedProtectionAllowsRetry ||
                   _connectCancelled(operationId) ||
                   _reconnectNeedsUser.contains(deviceEnrollmentIssue?.kind)
             // The end of the account session interrupts this attempt, not
@@ -7491,7 +7508,7 @@ class AppController extends ChangeNotifier {
 
   bool get _blockedForRetry =>
       (vpnStatus == VpnStatus.blocked ||
-          (vpnStatus == VpnStatus.error && _retainedKillSwitchVerified)) &&
+          (vpnStatus == VpnStatus.error && _retainedProtectionAllowsRetry)) &&
       !_userStoppedVpn &&
       !usesAnotherAccountsVpn;
 

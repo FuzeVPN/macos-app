@@ -47,7 +47,7 @@ In both routing modes:
   tunnel engine stops, without the application (see
   [recovery of a running session](#recovery-of-a-running-session));
 - while the application is open with automatic reconnection on, it does not
-  depend on macOS: when no session comes back within about 12 seconds, it
+  depend on macOS: when no session comes back within about 20 seconds, it
   starts one itself;
 - a restart or a shutdown of the Mac, a logout and a user switch keep the
   on-demand rule. macOS can start the extension when traffic first needs
@@ -469,7 +469,11 @@ the application to report a stop outside it, before its own automatic
 reconnection starts a session. An on-demand start that ends at once does not
 shorten or cancel that wait. The window waits in the same way when a network
 change or a wake comes just after the session ended, and when an attempt finds
-that the blocked session it was to resume is gone.
+that the blocked session it was to resume is gone. Without split tunnelling,
+the application reports after 15 seconds that no session answers the rule, which
+ends that wait. The window then says that the state of the VPN cannot be
+confirmed, never that traffic is blocked. It tries again by itself when
+automatic reconnection is on, and offers **Try again** and **Disconnect**.
 
 ## Reaching the FuzeVPN service while traffic is blocked
 
@@ -831,10 +835,10 @@ configuration in **System Settings → VPN** as described above. Without split
 tunnelling, a configuration left with the kill switch on and no extension can
 keep traffic blocked until it is removed. Installing FuzeVPN again does not end
 that by itself: macOS asks to allow the extension again. About 15 seconds after
-the application sees the kill switch on with no session, the window shows the
-traffic as blocked, says how to allow the extension, and offers
-**Disconnect**, which gives the network back without the extension and without
-an account.
+the application sees the kill switch on with no session, the window says how to
+allow the extension and, with automatic reconnection on, tries again by itself.
+It offers **Disconnect**, which gives the network back without the extension
+and without an account.
 
 Developers with system extension developer mode can also run
 `systemextensionsctl uninstall <Team ID> com.fuzevpn.mac.tunnel`; on a normal

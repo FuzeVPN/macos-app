@@ -92,6 +92,11 @@ class _SystemWireGuard extends fixtures.ProbeWireGuard {
   bool hung = false;
   String sessionGeneration = 'session';
 
+  /// What the runner reports of a kill-switch rule without a tunnel, as it
+  /// sends it: no plan and no generation. `true` once no session answers the
+  /// rule, `false` for a session whose extension is silent.
+  bool? blockedWithoutSession;
+
   @override
   Future<bool> isConnected() async {
     if (hung) throw PlatformException(code: 'runtime_unresponsive');
@@ -228,6 +233,15 @@ class _SystemWireGuard extends fixtures.ProbeWireGuard {
       );
     }
     final active = connected || protectionActive;
+    if (blockedWithoutSession case final absent? when !active) {
+      return NetworkProtectionStatus.fromMap({
+        'active': true,
+        'killSwitch': true,
+        'phase': 'prepared',
+        'ownedByAnotherUser': ownedByAnotherUser,
+        'blockedWithoutSession': absent,
+      });
+    }
     final requested = ownedByAnotherUser ? sessionKillSwitch : appliedKillSwitch;
     return NetworkProtectionStatus(
       active: active,
@@ -591,6 +605,116 @@ void main() {
 }
 
 void _reconnectTests() {
+  // The monitor ticks every 4 seconds: the loss falls anywhere between two.
+  for (final shift in [0, 1, 2, 3]) {
+    testWidgets('the window starts a kill-switch session that macOS does not '
+        'bring back ($shift s after a tick)', (tester) async {
+      if (!PlatformFeatures.isMacOS) {
+        markTestSkipped('Only macOS keeps a rule without a session.');
+        return;
+      }
+      final h = await _start(connected: true);
+      await _elapse(tester, Duration(seconds: shift));
+      h.wireGuard
+        ..connected = false
+        ..protectionActive = false;
+      await _elapse(tester, const Duration(seconds: 15));
+      expect(h.wireGuard.prepares, isEmpty);
+      h.wireGuard.blockedWithoutSession = true;
+      await _elapse(tester, const Duration(seconds: 9));
+      expect(h.wireGuard.prepares, [true]);
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      expect(h.wireGuard.disconnectCalls, 0);
+      h.app.dispose();
+    });
+  }
+
+  for (final absent in [true, false]) {
+    testWidgets('only a rule without a session can be retried without a '
+        'Disconnect (${absent ? 'no session' : 'silent extension'})', (
+      tester,
+    ) async {
+      if (!PlatformFeatures.isMacOS) {
+        markTestSkipped('Only macOS keeps a rule without a session.');
+        return;
+      }
+      final h = await _start(connected: true, automaticReconnect: false);
+      h.wireGuard
+        ..connected = false
+        ..protectionActive = false
+        ..blockedWithoutSession = absent;
+      await _elapse(tester, const Duration(minutes: 1));
+      expect(h.app.vpnStatus, VpnStatus.error);
+      expect(h.app.confirmedBlockingProtection, isFalse);
+      expect(h.app.canDisconnectVpn, isTrue);
+      expect(h.app.canRetryWhileBlocked, absent);
+      expect(
+        h.app.errorMessage,
+        absent
+            ? isNot(contains('Déconnectez-vous'))
+            : contains('Déconnectez-vous avant de réessayer'),
+      );
+      expect(h.wireGuard.prepares, isEmpty);
+      // The silent session ends in turn, and macOS leaves it down.
+      h.wireGuard.blockedWithoutSession = true;
+      await _elapse(tester, const Duration(seconds: 5));
+      expect(h.app.canRetryWhileBlocked, isTrue);
+      await _runCommand(tester, h.app.retryConnection());
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      expect(h.wireGuard.disconnectCalls, 0);
+      h.app.dispose();
+    });
+  }
+
+  for (final (what, killSwitch, other) in [
+    ('of another macOS account', true, true),
+    ('that this window would not keep', false, false),
+  ]) {
+    testWidgets('a rule without a session $what waits for the user', (
+      tester,
+    ) async {
+      if (!PlatformFeatures.isMacOS) {
+        markTestSkipped('Only macOS keeps a rule without a session.');
+        return;
+      }
+      final h = await _start(killSwitch: killSwitch, ofAnotherAccount: other);
+      h.wireGuard.blockedWithoutSession = true;
+      await _elapse(tester, const Duration(minutes: 6));
+      expect(h.app.vpnStatus, VpnStatus.error);
+      expect(h.app.canRetryWhileBlocked, isFalse);
+      expect(h.app.canDisconnectVpn, isTrue);
+      expect(
+        h.app.errorMessage,
+        contains('Déconnectez-vous avant de réessayer'),
+      );
+      expect(h.wireGuard.prepares, isEmpty);
+      expect(h.wireGuard.connects, isEmpty);
+      expect(h.wireGuard.reconnectCalls, 0);
+      h.app.dispose();
+    });
+  }
+
+  testWidgets('a failed retry over a rule without a session leaves the '
+      'automatic attempts', (tester) async {
+    if (!PlatformFeatures.isMacOS) {
+      markTestSkipped('Only macOS keeps a rule without a session.');
+      return;
+    }
+    final h = await _start();
+    h.wireGuard
+      ..blockedWithoutSession = true
+      ..prepareFails = true;
+    await _elapse(tester, const Duration(seconds: 5));
+    await _runCommand(tester, h.app.retryConnection());
+    expect(h.wireGuard.prepares, [false]);
+    expect(h.app.vpnStatus, VpnStatus.error);
+    h.wireGuard.prepareFails = false;
+    await _elapse(tester, const Duration(seconds: 10));
+    expect(h.wireGuard.prepares, [false, true]);
+    expect(h.app.vpnStatus, VpnStatus.connected);
+    h.app.dispose();
+  });
+
   for (final killSwitch in [true, false]) {
     final mode = 'kill switch ${killSwitch ? 'on' : 'off'}';
 

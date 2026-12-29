@@ -46,6 +46,7 @@ class NetworkProtectionStatus {
     this.runtimeAbsent = false,
     this.stoppedOutsideApp = false,
     this.onDemandArmed = false,
+    this.blockedWithoutSession = false,
     this.configurationRequestOpen = false,
     this.splitTunnelRangesUnrouted = false,
     this.sessionOwner,
@@ -79,6 +80,11 @@ class NetworkProtectionStatus {
   /// session by itself, with its settings, until a Disconnect. Windows never
   /// sends it.
   final bool onDemandArmed;
+
+  /// macOS: [killSwitch] is only the saved rule, which no session answers.
+  /// Nothing confirms a block, and an attempt has no tunnel to interrupt.
+  /// Never set for a session whose extension is silent.
+  final bool blockedWithoutSession;
 
   /// macOS: the first connection waits for the user to answer the system's
   /// request to add the VPN configuration. Windows never sends it.
@@ -140,6 +146,7 @@ class NetworkProtectionStatus {
       killSwitch == other.killSwitch &&
       ownedByAnotherUser == other.ownedByAnotherUser &&
       runtimeAbsent == other.runtimeAbsent &&
+      blockedWithoutSession == other.blockedWithoutSession &&
       splitTunnelRangesUnrouted == other.splitTunnelRangesUnrouted &&
       sessionOwner == other.sessionOwner &&
       sessionGeneration == other.sessionGeneration &&
@@ -156,6 +163,7 @@ class NetworkProtectionStatus {
     final runtimeAbsent = value['runtimeAbsent'] ?? false;
     final stoppedOutsideApp = value['stoppedOutsideApp'] ?? false;
     final onDemandArmed = value['onDemandArmed'] ?? false;
+    final blockedWithoutSession = value['blockedWithoutSession'] ?? false;
     final configurationRequestOpen = value['configurationRequestOpen'] ?? false;
     final splitTunnelRangesUnrouted =
         value['splitTunnelRangesUnrouted'] ?? false;
@@ -172,6 +180,7 @@ class NetworkProtectionStatus {
         runtimeAbsent is! bool ||
         stoppedOutsideApp is! bool ||
         onDemandArmed is! bool ||
+        blockedWithoutSession is! bool ||
         configurationRequestOpen is! bool ||
         splitTunnelRangesUnrouted is! bool ||
         sessionOwner is! String? ||
@@ -211,6 +220,7 @@ class NetworkProtectionStatus {
       runtimeAbsent: runtimeAbsent,
       stoppedOutsideApp: stoppedOutsideApp,
       onDemandArmed: onDemandArmed,
+      blockedWithoutSession: blockedWithoutSession,
       configurationRequestOpen: configurationRequestOpen,
       splitTunnelRangesUnrouted: splitTunnelRangesUnrouted,
       sessionOwner: sessionOwner,
