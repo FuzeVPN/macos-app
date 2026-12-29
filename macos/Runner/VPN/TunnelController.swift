@@ -1590,14 +1590,15 @@ final class TunnelController {
     }
 
     /// prepare*: ensures the session, then sends the prepare request when
-    /// the session was already running.
+    /// the session was already running. A session that still belongs to the
+    /// former macOS user of our configuration is replaced once.
     func prepare(
         plan: SessionPlan,
         request: TunnelRequest,
         attempt: ConnectAttempt,
         completion: @escaping (Result<JSONValue, TunnelError>) -> Void
     ) {
-        ensureSession(plan: plan, prepare: request, attempt: attempt) { result in
+        func sendPrepare(after result: Result<Bool, TunnelError>, mayRestart: Bool) {
             switch result {
             case .failure(let error):
                 completion(.failure(error))
@@ -1617,10 +1618,22 @@ final class TunnelController {
                     timeout: Timeout.connect, attempt: attempt, boundTo: manager
                 ) { reply in
                     attempt.endProviderRequest()
-                    completion(reply)
+                    // During a takeover, on-demand can start the session
+                    // before our user is saved (restartSession). It stays
+                    // the former user's until it is started again.
+                    guard mayRestart, self.operationKind == .userRequest, case .failure(let error) = reply,
+                          error.code == "runtime_owned_by_another_user",
+                          !TunnelController.isOfAnotherUser(manager) else {
+                        completion(reply)
+                        return
+                    }
+                    self.restartSession(manager, plan: plan, prepare: request, attempt: attempt) {
+                        sendPrepare(after: $0, mayRestart: false)
+                    }
                 }
             }
         }
+        ensureSession(plan: plan, prepare: request, attempt: attempt) { sendPrepare(after: $0, mayRestart: true) }
     }
 
     /// connect, connectStealth, connectAmneziaWg, importAndConnect, once

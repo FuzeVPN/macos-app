@@ -116,7 +116,9 @@ user binding and epoch, without the temporary generation. An automatic
 restart announcement must match the running session. An automatic start
 has no generation yet, so the provider checks the uid in `fuzevpn.user`
 and the epoch against the saved configuration. A manual takeover replaces
-the system session before sending commands to the new provider. An
+the system session before sending commands to the new provider. When the
+on-demand rule started that provider before the new uid was saved, it refuses
+the prepare, and the application replaces the session once more. An
 explicit Disconnect remains available across macOS users.
 
 The session is long-lived and has three phases:

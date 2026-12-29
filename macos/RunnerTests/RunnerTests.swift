@@ -3103,6 +3103,47 @@ extension RunnerTests {
         }
     }
 
+    /// Between the stop of a takeover and the save of our user, on-demand can
+    /// start the session again for the former one. The provider then refuses
+    /// the prepare, although the configuration names us.
+    func testPrepareReplacesASessionThatOnDemandStartedForTheFormerUser() throws {
+        let me = AutomaticResume.currentUser
+        let refused = "runtime_owned_by_another_user"
+        for scenario in ["takeover", "left behind", "always refused"] {
+            let fixture = try RunnerSessionFixture(killSwitch: true)
+            if scenario == "takeover" { fixture.change(TunnelIPC.configurationUserKey, to: "other") }
+            fixture.command = .success(.null)
+            var liveUser: String? = "other"
+            let controller = fixture.controller { environment in
+                // The rule brings the session back at once, for the user
+                // that the configuration names at that moment.
+                environment.stop = { manager in
+                    fixture.stops += 1
+                    fixture.date += 1
+                    guard scenario != "always refused" else { return }
+                    liveUser = (manager.protocolConfiguration as? NETunnelProviderProtocol)?
+                        .providerConfiguration?[TunnelIPC.configurationUserKey] as? String
+                }
+                let send = environment.send
+                environment.send = { method, done in
+                    guard method == "wireguard.prepareConnection", liveUser != me else {
+                        send?(method, done)
+                        return
+                    }
+                    fixture.requests.append(method)
+                    done(.failure(TunnelError(refused)))
+                }
+            }
+            let error = explicitPrepare(controller, plan: fixture.plan)
+            XCTAssertEqual(error?.code, scenario == "always refused" ? refused : nil, scenario)
+            XCTAssertEqual(liveUser, scenario == "always refused" ? "other" : me, scenario)
+            XCTAssertEqual(fixture.submittedUsers, scenario == "takeover" ? ["other", me, me] : [me], scenario)
+            XCTAssertEqual(fixture.stops, scenario == "takeover" ? 2 : 1, scenario)
+            XCTAssertEqual(fixture.requests.filter { $0 == "wireguard.prepareConnection" }.count, 2, scenario)
+            XCTAssertTrue(fixture.manager.isOnDemandEnabled, scenario)
+        }
+    }
+
     func testFailureStopsOnlyTheSameIdleSessionAfterTheTrace() throws {
         let changes: [(RunnerSessionFixture) -> Void] = [
             { $0.change(TunnelIPC.configurationUserKey, to: "other") },
