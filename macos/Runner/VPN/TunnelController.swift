@@ -2692,9 +2692,11 @@ final class TunnelController {
                 return
             }
             if self.environment.status(manager) == .connecting && !self.operationRunning &&
-                (self.stoppedOutsideApp || self.releaseOwed || TunnelController.isMarkedReleased(manager)) {
+                (self.stoppedOutsideApp || self.releaseOwed || TunnelController.isMarkedReleased(manager) ||
+                    self.blocksWithoutSession) {
                 // On-demand trying again, or macOS making a start again that
-                // was given up: the provider refuses it.
+                // was given up: the provider refuses it, or no attempt has
+                // brought a session up yet.
                 completion(.success(stopped()))
                 return
             }
@@ -3487,10 +3489,14 @@ final class TunnelController {
                 // may now belong to a different user or configuration.
                 self.loadManager(create: false) { result in
                     if case .failure(let error) = result { completion(.failure(error)); return }
-                    guard !attempt.isCancelled, case .success(let current?) = result,
-                          self.environment.status(current) != .connecting,
-                          self.environment.status(current) != .disconnecting else {
+                    guard !attempt.isCancelled, case .success(let current?) = result else {
                         completion(.failure(TunnelError("connection_cancelled")))
+                        return
+                    }
+                    // Started again meanwhile, on demand for example: nobody
+                    // cancelled this request.
+                    guard !TunnelController.isInTransition(self.environment.status(current)) else {
+                        completion(.failure(TunnelError.stage("network_protection_failed", "session_start")))
                         return
                     }
                     completion(.success(current))

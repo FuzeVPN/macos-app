@@ -3036,6 +3036,53 @@ extension RunnerTests {
         XCTAssertEqual(fixture.starts + fixture.stops + fixture.saves, 0)
     }
 
+    /// The rule can start the session again before the configuration is read:
+    /// a cancellation would tell the window that the user stopped the VPN.
+    func testARestartOnDemandDuringTheWaitIsNotAStop() throws {
+        for removed in [false, true] {
+            let fixture = try RunnerSessionFixture(killSwitch: true)
+            fixture.status = .connecting
+            fixture.afterRead = { [weak fixture] _ in fixture?.status = .disconnected }
+            fixture.beforeRead = {
+                guard $0.reads == 2 else { return }
+                if removed { $0.installed = false } else { $0.status = .connecting }
+            }
+            XCTAssertEqual(
+                automaticConnection(fixture), removed ? "connection_cancelled" : "network_protection_failed")
+            XCTAssertEqual(fixture.reads, 2)
+            XCTAssertEqual(fixture.starts + fixture.stops + fixture.saves, 0)
+            XCTAssertTrue(fixture.manager.isOnDemandEnabled)
+        }
+    }
+
+    func testTheAttemptsOnDemandDoNotHideThatNoSessionAnswers() throws {
+        for silent in [false, true] {
+            let fixture = try RunnerSessionFixture(killSwitch: true)
+            fixture.status = .disconnected
+            let controller = fixture.controller { environment in
+                environment.start = { _, _ in throw TunnelError("tunnel_failure").nsError }
+                if silent {
+                    environment.send = { _, done in done(.failure(TunnelError("runtime_status_unavailable"))) }
+                }
+            }
+            XCTAssertNotNil(explicitPrepare(controller, plan: fixture.plan))
+            for status in [NEVPNStatus.disconnected, .connecting, .disconnected, .connected] {
+                fixture.status = status
+                let read = expectation(description: "status read")
+                // As the window does, once the failed command has ended.
+                DispatchQueue.main.async {
+                    controller.networkProtectionStatus(family: .wireguard) { result in
+                        let reply = try? result.get()
+                        XCTAssertEqual(reply?["active"]?.boolValue, true)
+                        XCTAssertEqual(reply?["blockedWithoutSession"]?.boolValue, status != .connected)
+                        read.fulfill()
+                    }
+                }
+                wait(for: [read], timeout: 5)
+            }
+        }
+    }
+
     private func explicitPrepare(_ controller: TunnelController, plan: SessionPlan) -> TunnelError? {
         let prepared = expectation(description: "explicit prepare settled")
         var failure: TunnelError?

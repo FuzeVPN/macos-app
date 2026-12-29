@@ -167,7 +167,10 @@ class _SystemWireGuard extends fixtures.ProbeWireGuard {
       protectionActive = false;
       throw PlatformException(code: connectionCancelledCode);
     }
-    if (prepareFails) throw PlatformException(code: 'tunnel_start_failed');
+    if (prepareFails) {
+      onPrepare?.call();
+      throw PlatformException(code: 'tunnel_start_failed');
+    }
     latched = false;
     prepareCalls++;
     protectionActive = true;
@@ -690,6 +693,62 @@ void _reconnectTests() {
       expect(h.wireGuard.prepares, isEmpty);
       expect(h.wireGuard.connects, isEmpty);
       expect(h.wireGuard.reconnectCalls, 0);
+      h.app.dispose();
+    });
+  }
+
+  for (final automatic in [true, false]) {
+    testWidgets('a rule without a session asks to try again only where that is '
+        'possible (automatic reconnection: $automatic)', (tester) async {
+      if (!PlatformFeatures.isMacOS) {
+        markTestSkipped('Only macOS keeps a rule without a session.');
+        return;
+      }
+      final h = await _start(automaticReconnect: automatic);
+      // The block held up the loading of the account.
+      h.app.profile = null;
+      h.wireGuard
+        ..blockedWithoutSession = true
+        ..prepareFails = true;
+      await _elapse(tester, const Duration(seconds: 10));
+      expect(h.app.canRetryWhileBlocked, isFalse);
+      expect(h.wireGuard.prepares, automatic ? [true] : isEmpty);
+      expect(
+        h.app.errorMessage,
+        contains(
+          automatic
+              ? 'Réessayez dans quelques instants'
+              : 'Déconnectez-vous avant de réessayer',
+        ),
+      );
+      h.app.dispose();
+    });
+  }
+
+  for (final during in [false, true]) {
+    testWidgets('a rule turned off from another macOS account '
+        '${during ? 'during' : 'between'} the attempts ends them', (
+      tester,
+    ) async {
+      if (!PlatformFeatures.isMacOS) {
+        markTestSkipped('Only macOS keeps a rule without a session.');
+        return;
+      }
+      final h = await _start();
+      void release() => h.wireGuard
+        ..blockedWithoutSession = null
+        ..prepareFails = false;
+      h.wireGuard
+        ..blockedWithoutSession = true
+        ..prepareFails = true
+        ..onPrepare = during ? release : null;
+      await _elapse(tester, const Duration(seconds: 10));
+      expect(h.wireGuard.prepares, [true]);
+      if (!during) release();
+      await _elapse(tester, _allReconnectDelays);
+      expect(h.wireGuard.prepares, [true]);
+      expect(h.wireGuard.connected, isFalse);
+      expect(h.app.canDisconnectVpn, isFalse);
       h.app.dispose();
     });
   }

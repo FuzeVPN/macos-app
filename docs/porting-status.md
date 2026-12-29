@@ -295,11 +295,11 @@ physical interface:
   FuzeVPN again and ignore the approval that macOS asks for, once signed in and
   once signed out. Note whether the VPN configuration and its on-demand rule are
   still there, whether traffic is dropped, and which states
-  `scutil --nc status "FuzeVPN"` shows. If the rule is there, the window goes to
-  the blocked state within about 20 seconds, without flickering between two
-  states, names the approval, and its **Disconnect** gives the network back. The
-  same after a transfer from another Mac with Migration Assistant (whether the
-  rule is transferred is not known).
+  `scutil --nc status "FuzeVPN"` shows. If the rule is there, the window shows
+  an error within about 20 seconds, without flickering between two states, names
+  the approval, and its **Disconnect** gives the network back. The same after a
+  transfer from another Mac with Migration Assistant (whether the rule is
+  transferred is not known).
 
 #### Disconnect
 

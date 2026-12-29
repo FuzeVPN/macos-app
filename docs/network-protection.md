@@ -488,7 +488,9 @@ that the blocked session it was to resume is gone. Without split tunnelling,
 the application reports after 15 seconds that no session answers the rule, which
 ends that wait. The window then says that the state of the VPN cannot be
 confirmed, never that traffic is blocked. It tries again by itself when
-automatic reconnection is on, and offers **Try again** and **Disconnect**.
+automatic reconnection is on, and offers **Try again** and **Disconnect**. Its
+attempts end when another account of the Mac turns that rule off. With neither
+the account loaded nor automatic reconnection on, it asks for a **Disconnect**.
 
 ## Reaching the FuzeVPN service while traffic is blocked
 

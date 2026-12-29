@@ -335,6 +335,22 @@ void main() {
     }
   }
 
+  testWidgets('a window opened again over a rule without a session keeps the '
+      'protocol chosen', (tester) async {
+    final lab = await _connected(tester, VpnProtocolPreference.amneziaWg);
+    lab.close();
+    lab.session
+      ..suspend()
+      ..end();
+    lab.bridge.resumesNothing = true;
+    await _run(tester, lab.open().initialize());
+    lab.bridge.ruleUnanswered = true;
+    await _elapse(tester, const Duration(seconds: 15));
+    expect(lab.app.vpnStatus, VpnStatus.connected);
+    expect(lab.app.activeProtocol, VpnProtocol.amneziaWg);
+    lab.close();
+  });
+
   testWidgets('the engine is left to its retries while the same server is '
       'wanted', (tester) async {
     final lab = await _connected(
@@ -671,6 +687,10 @@ class _Bridge extends DeviceBridge {
   /// failed: the extension names it, not that of the connection it resumes.
   VpnProtocol _named = VpnProtocol.wireGuard;
 
+  /// The rule of the kill switch is on, and no session answers it: the runner
+  /// names no protocol.
+  bool ruleUnanswered = false;
+
   void _prepare(VpnProtocol backend) {
     if (_session.engine == null) _named = backend;
     _session.prepare(_family);
@@ -680,13 +700,21 @@ class _Bridge extends DeviceBridge {
   Future<bool> isConnected() async =>
       _session.engine == _family && _session.answers;
   @override
-  Future<bool> isNetworkProtectionActive() async => _session.owner == _family;
+  Future<bool> isNetworkProtectionActive() async =>
+      (await networkProtectionStatus()).active;
   @override
   Future<VpnProtocol?> activeProtocol() async =>
       _session.owner == _family ? _named : null;
   @override
   Future<NetworkProtectionStatus> networkProtectionStatus() async =>
-      _session.statusOf(_family);
+      ruleUnanswered && _session.owner == null
+      ? const NetworkProtectionStatus(
+          active: true,
+          killSwitch: true,
+          phase: 'prepared',
+          blockedWithoutSession: true,
+        )
+      : _session.statusOf(_family);
   @override
   Future<void> prepareNetworkProtection() async =>
       _prepare(VpnProtocol.wireGuard);

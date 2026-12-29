@@ -83,7 +83,8 @@ class NetworkProtectionStatus {
 
   /// macOS: [killSwitch] is only the saved rule, which no session answers.
   /// Nothing confirms a block, and an attempt has no tunnel to interrupt.
-  /// Never set for a session whose extension is silent.
+  /// Also set while macOS tries to start that session, never for one that is
+  /// up with a silent extension.
   final bool blockedWithoutSession;
 
   /// macOS: the first connection waits for the user to answer the system's

@@ -2379,6 +2379,7 @@ class AppController extends ChangeNotifier {
 
   Future<VpnProtocol?> _networkProtectionOwner({String? tracePrefix}) async {
     final generation = _connectionStateMachine.generation;
+    final unanswered = _retainedRuleUnanswered;
     final wireGuardActive = await _nativeProtectionActive(
       VpnProtocol.wireGuard,
       tracePrefix: tracePrefix == null
@@ -2413,6 +2414,8 @@ class AppController extends ChangeNotifier {
         openVpnActive == null) {
       return _retainedProtectionProtocol;
     }
+    // Another account of this Mac turned the rule off: an attempt would undo it.
+    if (unanswered && _armedRuleOwner == null) _cancelAutomaticReconnect();
     return null;
   }
 
@@ -2436,7 +2439,10 @@ class AppController extends ChangeNotifier {
         protocolPreference == VpnProtocolPreference.stealth;
     final possiblyAmneziaWg =
         activeProtocol == VpnProtocol.amneziaWg ||
-        _retainedProtectionProtocol == VpnProtocol.amneziaWg;
+        _retainedProtectionProtocol == VpnProtocol.amneziaWg ||
+        // macOS names no protocol for a rule without a session.
+        ((activeProtocol ?? _retainedProtectionProtocol) == null &&
+            protocolPreference == VpnProtocolPreference.amneziaWg);
     if (possiblyStealth ||
         possiblyAmneziaWg ||
         _amneziaWgRuntimeAvailable ||
@@ -2837,7 +2843,9 @@ class AppController extends ChangeNotifier {
   }
 
   String get _partialProtectionMessage {
-    if (_retainedRuleUnanswered) {
+    // Without the account, only the automatic attempts can try again.
+    if (_retainedRuleUnanswered &&
+        (profile != null || automaticReconnectEnabled)) {
       return 'L’état du VPN ne peut pas être confirmé pour le moment. Réessayez dans quelques instants.';
     }
     final status =
