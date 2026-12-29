@@ -440,7 +440,9 @@ class _Sidebar extends StatelessWidget {
 
   void _select(BuildContext context, AppSection section) {
     controller.selectSection(section);
-    if (closeOnSelect) Navigator.of(context).pop();
+    // The drawer still takes presses while it closes: popping the navigator
+    // again would remove the main page.
+    if (closeOnSelect) Scaffold.of(context).closeDrawer();
   }
 
   @override
