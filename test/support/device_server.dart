@@ -90,6 +90,9 @@ class DeviceServer extends ProbeApi {
 
   /// The servers that left the public list and keep their devices.
   final hidden = <String>{};
+
+  /// The servers the device list does not name.
+  final unlocated = <String>{};
   final catalogueOverrides = <String, Location>{};
   final deviceOverrides = <String, Location>{};
   List<String> stealthLocations = [serverA.id, serverB.id];
@@ -225,8 +228,10 @@ class DeviceServer extends ProbeApi {
           VpnDevice(
             deviceId: device.id,
             name: 'Computer',
-            location: deviceOverrides[device.location] ??
-                (device.location == serverA.id ? serverA : serverB),
+            location: unlocated.contains(device.location)
+                ? null
+                : deviceOverrides[device.location] ??
+                      (device.location == serverA.id ? serverA : serverB),
             hasWireGuardProfile: device.wireGuardKey != null,
             hasAmneziaWgProfile: device.amneziaKey != null,
             createdAt: null,

@@ -217,14 +217,17 @@ extension AmneziaWgFlow on AppController {
     }
     // A server that stays down or full must not hold back the others. The
     // lost enrollment can only have left a device without WireGuard, there or
-    // with AmneziaWG: when the account has none, nothing is left to resume.
+    // with AmneziaWG on an unnamed server: without one, nothing is left to
+    // resume. A record already gone means that the user removed that device.
     if (_connectionRequestedByUser &&
-        await _readEnrollmentDevices(current) &&
+        (source == null ||
+            await _store.pendingDeviceEnrollment(accountId) != null &&
+                await _readEnrollmentDevices(current)) &&
         devices.every(
           (device) =>
               device.hasWireGuardProfile == true ||
-              (!device.hasAmneziaWgProfile &&
-                  device.location?.id != locationId),
+              device.location?.id != locationId &&
+                  (device.location != null || !device.hasAmneziaWgProfile),
         )) {
       await _store.clearDeviceEnrollment(accountId);
       return current();

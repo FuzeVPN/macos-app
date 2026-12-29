@@ -493,6 +493,8 @@ lost is settled at the next connection: a withdrawal is sent again, and
 sent again on the same server, which restores the device it had created. If
 that server still fails with AmneziaWG, a connection the user asks for goes on
 when the list of devices shows none that this enrollment can have created.
+Should the first server finish the enrollment after that, this Mac holds two
+places until the extra device is removed on the Devices page.
 
 ## Differences from Windows
 

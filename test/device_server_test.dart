@@ -779,6 +779,31 @@ void main() {
         expectOn(h, serverB);
       });
 
+      test('a server that left the catalogue takes one fresh list '
+          'to rule out', () async {
+        final h = await lab(killSwitch: false);
+        h.server.hidden.add(serverA.id);
+        await h.store.beginDeviceEnrollment(accountA.userId, (
+          protocol: VpnProtocol.amneziaWg,
+          locationId: serverA.id,
+        ));
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        await app.setProtocolPreference(VpnProtocolPreference.wireGuard);
+        await app.selectLocation(serverB);
+        await settle();
+        // Only a second list before the request to B would fail.
+        h.server.beforeRequest['devices'] = () =>
+            h.server.beforeRequest['devices'] = () =>
+                throw const SocketException('Simulated');
+        h.server.beforeRequest['register target'] = () =>
+            h.server.beforeRequest.remove('devices');
+        await app.quickConnect();
+        await settle();
+        expectOn(h, serverB);
+      });
+
       /// The first enrollment never reached A, where the account has another
       /// computer. A then gives [answer] to the next one.
       Future<DeviceLab> neverReceived(
@@ -880,6 +905,60 @@ void main() {
           await h.store.pendingDeviceEnrollment(accountA.userId),
           isNotNull,
         );
+      });
+
+      for (final hidden in const [false, true]) {
+        for (final preference in VpnProtocolPreference.values) {
+          test('goes on with ${preference.name} when the only other AmneziaWG '
+              'device is on another server (A hidden: $hidden)', () async {
+            final h = await neverReceived(
+              preference,
+              answer: unavailable,
+              otherKey: null,
+              hidden: hidden,
+            );
+            h.server.devicesOfAccount.single
+              ..location = serverB.id
+              ..amneziaKey = 'another-key';
+            await connectTo(h.app, serverB);
+            expectOn(h, serverB);
+            expect(h.server.devicesOfAccount, hasLength(2));
+          });
+        }
+      }
+
+      test('waits while an AmneziaWG device has no known server', () async {
+        final h = await unanswered();
+        h.server.hidden.add(serverA.id);
+        h.server.unlocated.add(serverA.id);
+        await h.open().initialize();
+        await settle();
+        await h.app.setProtocolPreference(VpnProtocolPreference.wireGuard);
+        await connectTo(h.app, serverB);
+        expect(h.app.vpnStatus, VpnStatus.error);
+        expect(h.computers.single.wireGuardKey, isNull);
+        expect(
+          await h.store.pendingDeviceEnrollment(accountA.userId),
+          isNotNull,
+        );
+      });
+
+      test('removed while its server answers is not enrolled again by the '
+          'same connection', () async {
+        final h = await unanswered();
+        await h.app.setProtocolPreference(VpnProtocolPreference.wireGuard);
+        h.server.beforeAnswer['create amneziawg source'] = () async {
+          await h.app.refreshDevices();
+          expect(
+            await h.app.revokeDevice(h.app.devices.single),
+            DeviceRevocationResult.revoked,
+          );
+        };
+        await connectTo(h.app, serverB);
+        expect(h.server.devicesOfAccount, isEmpty);
+        expect(h.app.vpnStatus, VpnStatus.error);
+        await connectTo(h.app, serverB);
+        expectOn(h, serverB);
       });
 
       test('waits for its failing server when it was received', () async {
