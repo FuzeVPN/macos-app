@@ -34,6 +34,9 @@ Future<_Controller> _pump(
   return app;
 }
 
+DeviceEnrollmentIssue _issue(DeviceEnrollmentIssueKind kind) =>
+    DeviceEnrollmentIssue(kind: kind, title: 'Titre', message: 'Message');
+
 void main() {
   desktopPlatforms(() {
     for (final gap in const [50, 100]) {
@@ -60,6 +63,57 @@ void main() {
         expect(app.section, AppSection.devices);
         expect(tester.takeException(), isNull);
       }, variant: TargetPlatformVariant.desktop());
+    }
+
+    final dialogs = <String, (void Function(_Controller), String, String)>{
+      'new identity': (
+        (app) => app.deviceEnrollmentIssue = _issue(
+          DeviceEnrollmentIssueKind.deviceIdentityRevoked,
+        ),
+        'Créer une nouvelle identité',
+        'Créer une nouvelle identité VPN ?',
+      ),
+      'unavailable location': (
+        (app) => app.deviceEnrollmentIssue = _issue(
+          DeviceEnrollmentIssueKind.nodeUnavailable,
+        ),
+        'Voir les options',
+        'Emplacement indisponible',
+      ),
+      'protocol choice': (
+        (app) => app
+          ..protocolPreference = VpnProtocolPreference.amneziaWg
+          ..errorMessage = 'Message',
+        'Protocole VPN',
+        'Protocole VPN',
+      ),
+    };
+    for (final MapEntry(key: name, value: (show, action, title))
+        in dialogs.entries) {
+      testWidgets('the $name dialog survives the page that opened it', (
+        tester,
+      ) async {
+        final app = await _pump(tester, setUp: show);
+        await tester.ensureVisible(find.text(action).last);
+        await tester.tap(find.text(action).last);
+        await tester.pumpAndSettle();
+        final shown = find.descendant(
+          of: find.byWidgetPredicate(
+            (widget) => widget is AlertDialog || widget is SimpleDialog,
+          ),
+          matching: find.text(title),
+        );
+        expect(shown, findsOneWidget);
+
+        app.selectSection(AppSection.help);
+        await tester.pumpAndSettle();
+        app.change(() {});
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.byType(ErrorWidget), findsNothing);
+        expect(shown, findsOneWidget);
+      });
     }
   });
 }

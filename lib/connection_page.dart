@@ -318,6 +318,7 @@ class _ConnectionPage extends StatelessWidget {
     BuildContext context,
     Map<VpnProtocolPreference, String> alternatives,
   ) async {
+    context = _lastingContext(context);
     final selection = await showDialog<VpnProtocolPreference>(
       context: context,
       builder: (dialogContext) => SimpleDialog(

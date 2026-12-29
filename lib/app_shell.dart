@@ -2257,6 +2257,7 @@ Future<void> _confirmIdentityReset(
   AppController controller, {
   bool replaceCurrentDevice = false,
 }) async {
+  context = _lastingContext(context);
   final userId = controller.profile?.userId;
   final confirmed = await _showProfileDialog<bool>(
     context: context,
@@ -2297,6 +2298,7 @@ Future<void> _showNodeUnavailableDialog(
   // From a retained kill switch a toggle would only disconnect: offer the
   // retry only when the same connection can run again with WFP in place.
   final canRetry = controller.canRetryConnection;
+  context = _lastingContext(context);
   final action = await showDialog<String>(
     context: context,
     builder: (dialogContext) => AlertDialog(
