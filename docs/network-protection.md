@@ -299,12 +299,14 @@ for a tunnel that the kill switch may resume without one.
 Another server chosen while traffic is blocked is connected to at once, and
 the attempts that follow go to it, not to the one that was lost. While an
 attempt runs, no server can be chosen: the **Locations** page asks to wait. A
-**Try again** that fails while traffic is blocked starts the attempts again.
-Neither releases the kill switch. When the tunnel comes back on the previous
-server first, the window says that the change of server failed. A change that
-the user confirms after the tunnel was lost is handled in the same way, with
-or without the kill switch, once the attempt that may be running has ended. A
-**Disconnect** asked for meanwhile wins: only the choice of the server is kept.
+**Connect** or **Try again** that fails between two attempts starts them again,
+with or without the kill switch. So does another protocol chosen in the place
+of a blocked AmneziaWG, and the attempts then use it. None of these releases
+the kill switch. When the tunnel comes back on the previous server first, the
+window says that the change of server failed. A change that the user confirms
+after the tunnel was lost is handled in the same way, with or without the kill
+switch, once the attempt that may be running has ended. A **Disconnect** asked
+for meanwhile wins: only the choice of the server is kept.
 
 A stored activation connects without asking the FuzeVPN service. When no server
 answers it, the subscription is read once: an ended one is named, and stops the

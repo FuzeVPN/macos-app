@@ -98,6 +98,53 @@ void main() {
         });
       }
 
+      for (final (command, connect) in [
+        ('Connect', (AppController app) => app.quickConnect()),
+        ('Try again', (AppController app) => app.retryConnection()),
+      ]) {
+        testWidgets('without the kill switch, a $command that fails in an '
+            'outage does not end the attempts', (tester) async {
+          final lab = await _connected(tester, preference, killSwitch: false);
+          await _loseSession(tester, lab);
+          await _run(tester, connect(lab.app));
+          expect(lab.app.vpnStatus, isNot(VpnStatus.connected));
+          expect(lab.app.reconnectsByItself, isTrue);
+
+          await _elapse(tester, const Duration(minutes: 3));
+          lab.session.outage = false;
+          await _elapse(tester, const Duration(minutes: 5, seconds: 10));
+          expect(lab.app.vpnStatus, VpnStatus.connected);
+          expect(lab.app.tunnelLocationId, serverA.id);
+          lab.close();
+        });
+      }
+
+      for (final (name, stop) in [
+        ('a Disconnect', (AppController app) => app.disconnectVpn()),
+        (
+          'the option turned off',
+          (AppController app) => app.setAutomaticReconnect(false),
+        ),
+      ]) {
+        testWidgets('without the kill switch, $name during a Connect between '
+            'two attempts ends them', (tester) async {
+          final lab = await _connected(tester, preference, killSwitch: false);
+          await _loseSession(tester, lab);
+          final connecting = lab.app.quickConnect();
+          expect(lab.app.isConnectionCommandRunning, isTrue);
+          await _run(tester, stop(lab.app));
+          await _run(tester, connecting);
+          expect(lab.app.vpnStatus, isNot(VpnStatus.connected));
+          expect(lab.app.canDisconnectVpn, isFalse);
+
+          lab.session.outage = false;
+          await _elapse(tester, const Duration(minutes: 6));
+          expect(lab.app.vpnStatus, isNot(VpnStatus.connected));
+          expect(lab.session.up, isFalse);
+          lab.close();
+        });
+      }
+
       testWidgets('signed in again after such a retry, the attempts reach the '
           'server chosen', (tester) async {
         final lab = await _refusedAtRetry(tester, preference, true);
@@ -255,6 +302,39 @@ void main() {
     });
   }
 
+  for (final preference in [
+    VpnProtocolPreference.wireGuard,
+    VpnProtocolPreference.openVpn,
+  ]) {
+    for (final another in [false, true]) {
+      testWidgets('the attempts go on with ${preference.name}, chosen instead '
+          'of a blocked AmneziaWG (another server: $another)', (tester) async {
+        final lab = await _connected(tester, VpnProtocolPreference.amneziaWg);
+        lab.server.silent.add(serverA.id);
+        await _untilLost(tester, lab, VpnStatus.blocked);
+        await _elapse(tester, const Duration(minutes: 1));
+        lab.session.outage = true;
+        if (another) await _choose(tester, lab.app);
+        expect(lab.app.canSwitchFromBlockedAmneziaWg, isTrue);
+
+        await _run(tester, lab.app.chooseAmneziaWgAlternative(preference));
+        expect(lab.app.vpnStatus, VpnStatus.blocked);
+        await _elapse(tester, const Duration(minutes: 3));
+        expect(lab.app.vpnStatus, VpnStatus.blocked);
+
+        lab.session.outage = false;
+        lab.server.silent.clear();
+        await _elapse(tester, const Duration(minutes: 6));
+        expect(lab.app.vpnStatus, VpnStatus.connected);
+        expect(lab.app.activeProtocol?.name, preference.name);
+        expect(lab.app.tunnelLocationId, (another ? serverB : serverA).id);
+        expect(lab.app.errorMessage, isNull);
+        expect(lab.session.releases, 0);
+        lab.close();
+      });
+    }
+  }
+
   testWidgets('the engine is left to its retries while the same server is '
       'wanted', (tester) async {
     final lab = await _connected(
@@ -290,6 +370,17 @@ Future<void> _failOnB(WidgetTester tester, _Lab lab) async {
   lab.server.offline = false;
   await _elapse(tester, const Duration(minutes: 1));
   expect(lab.app.vpnStatus, isNot(VpnStatus.connected));
+}
+
+/// The tunnel is lost in an outage, and its session has ended.
+Future<void> _loseSession(WidgetTester tester, _Lab lab) async {
+  lab.session.outage = true;
+  await _untilLost(tester, lab, VpnStatus.error);
+  lab.session.end();
+  for (var tick = 0; tick < 100 && !lab.app.reconnectsByItself; tick++) {
+    await tester.pump(const Duration(milliseconds: 500));
+  }
+  expect(lab.app.reconnectsByItself, isTrue);
 }
 
 /// The tunnel to [serverA] is lost, and the retry of the user, of [another]

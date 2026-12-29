@@ -5350,16 +5350,21 @@ class AppController extends ChangeNotifier {
         VpnProtocol.openVpn,
       _ => null,
     };
+    final reconnects = _automaticReconnectIntent != null;
     if (!selected.supportedProtocols.contains(protocol) ||
         !await _persistProtocolPreference(value) ||
         !canSwitchFromBlockedAmneziaWg ||
         selectedLocation?.id != selected.id) {
       return;
     }
-    await _runConnectionCommand(
+    if (reconnects) {
+      // The attempts go on with the protocol chosen, to the server selected:
+      // the runtime could only resume the connection it lost.
+      _automaticReconnectIntent = protocol;
+      _locationChosenWhileDown = selected;
+    }
+    await _connectBetweenAttempts(
       (operationId) => _quickConnect(operationId, disconnect: false),
-      initialState: VpnStatus.preparing,
-      userConnect: true,
     );
   }
 
@@ -6957,12 +6962,16 @@ class AppController extends ChangeNotifier {
   Future<void> _startQuickConnect({required bool requestedByUser}) {
     final disconnect = requiresExplicitDisconnect;
     if (!requestedByUser && disconnect) return Future<void>.value();
+    if (requestedByUser && !disconnect) {
+      return _connectBetweenAttempts(
+        (operationId) => _quickConnect(operationId, disconnect: false),
+      );
+    }
     return _runConnectionCommand(
       (operationId) => _quickConnect(operationId, disconnect: disconnect),
       initialState: disconnect ? VpnStatus.disconnecting : VpnStatus.preparing,
       cancellable: !disconnect,
       stopReason: _StopReason.disconnect,
-      userConnect: requestedByUser && !disconnect,
     );
   }
 
@@ -7461,6 +7470,20 @@ class AppController extends ChangeNotifier {
   /// policy candidate-first, so traffic stays blocked until the tunnel is up.
   Future<void> retryConnection() {
     if (!canRetryConnection) return Future<void>.value();
+    return _connectBetweenAttempts((operationId) {
+      _ignoreConnectivityEvents(const Duration(seconds: 12));
+      return _startDeviceConnection(
+        identityWasReset: false,
+        operationId: operationId,
+      );
+    });
+  }
+
+  /// Runs [connect] for the user, maybe between two automatic attempts: it
+  /// comes before the next one, and does not end them if it fails.
+  Future<void> _connectBetweenAttempts(
+    Future<void> Function(int operationId) connect,
+  ) {
     final reconnecting =
         _automaticReconnectIntent ??
         (_migration.restoration == TunnelRestoration.none
@@ -7470,28 +7493,27 @@ class AppController extends ChangeNotifier {
     final failedChange = _failedLocationChange ?? _migration.awaitedTarget;
     return _runConnectionCommand(
       (operationId) async {
-        _ignoreConnectivityEvents(const Duration(seconds: 12));
-        await _startDeviceConnection(
-          identityWasReset: false,
-          operationId: operationId,
-        );
+        await connect(operationId);
         await _settleUnderRetainedProtection(operationId);
-        if (reconnecting == null) return;
+        if (reconnecting == null || _userStoppedVpn) return;
         final settled = _acceptConnectionOperation(operationId)
-            ? !_retainedProtectionAllowsRetry ||
+            ? vpnStatus == VpnStatus.connected ||
+                  _disconnectUnconfirmed ||
+                  usesAnotherAccountsVpn ||
+                  (_retainedKillSwitchRequested &&
+                      !_retainedProtectionAllowsRetry) ||
                   _connectCancelled(operationId) ||
                   _reconnectNeedsUser.contains(deviceEnrollmentIssue?.kind)
             // The end of the account session interrupts this attempt, not
             // the native ones (see [_expireLocalSession]).
-            : _userStoppedVpn || !_resumesWithoutAccount(reconnecting);
+            : !_resumesWithoutAccount(reconnecting);
         if (settled) return;
         if (_migration.reconnectProtocol != null) {
           _migration.restoration = TunnelRestoration.afterAnyFailure;
           return;
         }
-        // The attempt of the user came before the next automatic one, and
-        // did not end them.
-        _automaticReconnectIntent = reconnecting;
+        // The option may have been turned off meanwhile.
+        if (automaticReconnectEnabled) _automaticReconnectIntent = reconnecting;
         _locationChosenWhileDown = chosen;
         _failedLocationChange = failedChange;
         _scheduleAutomaticReconnect();
