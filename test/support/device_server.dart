@@ -603,6 +603,9 @@ class DeviceBridge extends ProbeWireGuard {
   /// The tunnels started or attempted, by protocol and endpoint.
   final attempts = <String>[];
 
+  /// macOS: some ranges stay outside the kill switch, so its block is partial.
+  bool excludesRanges = false;
+
   /// The runtime resumes nothing by itself.
   bool resumesNothing = false;
 
@@ -647,8 +650,8 @@ class DeviceBridge extends ProbeWireGuard {
         killSwitch: appliedKillSwitch,
         killSwitchVerified: (connected || protectionActive) && appliedKillSwitch,
         sessionGeneration: 'session',
-        appliedSplitMode: 'off',
-        hasRouteExceptions: false,
+        appliedSplitMode: excludesRanges ? 'exclude' : 'off',
+        hasRouteExceptions: excludesRanges,
         phase: connected
             ? 'tunnel'
             : protectionActive

@@ -365,7 +365,9 @@ extension AccountSessionFlow on AppController {
     final protocol = _automaticReconnectIntent ?? _retainedProtectionProtocol;
     final followed = isLocationMigrationActive;
     if (!PlatformFeatures.apiUnderKillSwitch ||
-        vpnStatus != VpnStatus.blocked ||
+        // With exclusions, the same kill switch shows an error.
+        !_blockedForRetry ||
+        _disconnectUnconfirmed ||
         protocol == null ||
         (!automaticReconnectEnabled && !(followed && signedIn)) ||
         _userStoppedVpn ||

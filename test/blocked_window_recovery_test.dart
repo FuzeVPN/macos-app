@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/platform_features.dart';
+import 'package:fuzevpn_macos/core/window_bridge.dart';
 
 import 'support/desktop_platforms.dart';
 import 'support/device_server.dart';
@@ -252,6 +253,60 @@ void main() {
       expect(lab.bridge.disconnectCalls, 0);
       lab.close();
     });
+
+    for (final launching in [true, false]) {
+      for (final signalled in [true, false]) {
+        testWidgets('a connection ${launching ? 'at launch' : 'asked for'} '
+            'that failed offline resumes with exclusions, once the account is '
+            'loaded (network event: $signalled)', (tester) async {
+          final lab = await _enrolled(tester, preference: 'wireguard');
+          await _run(tester, lab.app.disconnectVpn());
+          lab.close();
+          lab.store.autoConnect = launching;
+          lab.bridge
+            ..disconnectCalls = 0
+            ..excludesRanges = true
+            ..resumesNothing = true;
+          lab.server
+            ..offline = true
+            ..silent.add(serverA.id);
+          final app = lab.open();
+          await _run(tester, app.initialize());
+          if (!launching) await _run(tester, app.quickConnect());
+          await _elapse(tester, const Duration(minutes: 1));
+          // Windows reports no exclusion: its block is full.
+          final relayed = PlatformFeatures.apiUnderKillSwitch;
+          expect(
+            app.vpnStatus,
+            relayed ? VpnStatus.error : VpnStatus.blocked,
+            reason: app.errorMessage,
+          );
+          expect(app.savedSessionVerificationPending, isTrue);
+          final attempts = lab.bridge.attempts.length;
+
+          lab.server
+            ..offline = false
+            ..silent.clear();
+          if (signalled) {
+            await _run(
+              tester,
+              lab.window.listener!(WindowsConnectivityEvent.networkAvailable),
+            );
+          }
+          await _elapse(tester, Duration(seconds: signalled ? 5 : 310));
+
+          if (relayed) {
+            expect(app.profile, isNotNull);
+            expect(app.vpnStatus, VpnStatus.connected, reason: app.errorMessage);
+          } else {
+            expect(lab.bridge.attempts, hasLength(attempts));
+          }
+          expect(lab.bridge.protectionActive, isTrue);
+          expect(lab.bridge.disconnectCalls, 0);
+          lab.close();
+        });
+      }
+    }
 
     testWidgets('a Disconnect under the kill switch stays the last word', (
       tester,
