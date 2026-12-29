@@ -56,7 +56,6 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> {
   _SignInRequest? get _signInRequest => _activeSignInRequests[controller];
   bool _authenticationGateScheduled = false;
-  bool _resumeConnectionAfterSignIn = false;
   String? _dismissedUpdateVersion;
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   Object? _locationSearchRequest;
@@ -160,14 +159,11 @@ class _AppShellState extends State<AppShell> {
 
   void _scheduleAuthenticationGate() {
     if (!_needsAuthenticationGate) return;
-    _resumeConnectionAfterSignIn |= controller
-        .takeResumeConnectionAfterSignIn();
     if (_signInRequest case final request?) {
       request.merge(
-        resumeConnection: _resumeConnectionAfterSignIn,
+        resumeConnection: controller.takeResumeConnectionAfterSignIn(),
         authenticationRequired: true,
       );
-      _resumeConnectionAfterSignIn = false;
       return;
     }
     if (_authenticationGateScheduled) return;
@@ -188,7 +184,7 @@ class _AppShellState extends State<AppShell> {
       }
       _authenticationGateScheduled = false;
       if (!_needsAuthenticationGate) {
-        if (_signInRequest == null) _resumeConnectionAfterSignIn = false;
+        if (_signInRequest == null) controller.takeSignInPrompt();
         return;
       }
       await _openSignInDialog(authenticationRequired: true);
@@ -200,8 +196,9 @@ class _AppShellState extends State<AppShell> {
     bool authenticationRequired = false,
   }) {
     if (!mounted) return Future.value();
-    resumeConnection |= _resumeConnectionAfterSignIn;
-    _resumeConnectionAfterSignIn = false;
+    // Read only now: a Disconnect made while this window waited for another
+    // dialog has cancelled the request.
+    resumeConnection |= controller.takeResumeConnectionAfterSignIn();
     return _showSignInDialog(
       context,
       controller,

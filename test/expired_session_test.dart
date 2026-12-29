@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
+import 'package:fuzevpn_macos/app_exit.dart';
 import 'package:fuzevpn_macos/core/api_client.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/platform_features.dart';
@@ -723,12 +724,13 @@ void _macOSTests() {
       WidgetTester tester,
       HostPlatform host, {
       bool signedOut = false,
+      bool killSwitch = true,
     }) async {
       withHostPlatform(host);
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
-      final h = await _start(signedOut: signedOut);
+      final h = await _start(signedOut: signedOut, killSwitch: killSwitch);
       h.app.language = AppLanguage.french;
       await tester.pumpWidget(FuzeVpnApp(controller: h.app));
       await tester.pump();
@@ -1075,6 +1077,45 @@ void _macOSTests() {
         await close(tester, h);
       }
     });
+
+    for (final (stopped, askedAgain, connections) in [
+      (false, false, 1),
+      (true, false, 0),
+      (true, true, 1),
+    ]) {
+      testWidgets('macOS: a sign-in that waited for the Quit dialog '
+          '${connections == 0 ? 'connects nothing' : 'connects'} '
+          '(Disconnect meanwhile: $stopped, asked again: $askedAgain)', (
+        tester,
+      ) async {
+        final h = await pumpIdle(tester, HostPlatform.macos, killSwitch: false);
+        final page = tester.element(find.byType(Scaffold).first);
+        unawaited(requestAppExit(page, h.app));
+        await _elapse(tester, 1);
+        h.api.rejected = true;
+        await h.app.quickConnect();
+        await _elapse(tester, 2);
+        expect(h.app.profile, isNull);
+        if (stopped) {
+          // macOS starts the last session by itself meanwhile.
+          h.wireGuard.connected = h.wireGuard.protectionActive = true;
+          await _elapse(tester, 5);
+          expect(h.app.vpnStatus, VpnStatus.connected);
+          await h.app.disconnectVpn();
+          await _elapse(tester, 1);
+        }
+        if (askedAgain) await h.app.quickConnect();
+        expect(h.app.vpnStatus, VpnStatus.disconnected);
+        expect(find.byKey(const ValueKey('sign-in-browser')), findsNothing);
+
+        await tester.tap(find.widgetWithText(TextButton, 'Annuler'));
+        await _elapse(tester, 1);
+        await submit(tester);
+        expect(h.app.profile, fixtures.account);
+        expect(h.wireGuard.connectCalls, connections);
+        await close(tester, h);
+      });
+    }
 
     for (final refused in [false, true]) {
       testWidgets('macOS: the sign-in window after a sign-out '
