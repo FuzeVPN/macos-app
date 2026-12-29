@@ -5946,6 +5946,9 @@ class AppController extends ChangeNotifier {
           _performAutomaticReconnect(operationId, protocol: protocol),
       initialState: VpnStatus.preparing,
     );
+    // The account is not checked during an attempt: a network that came back
+    // meanwhile would otherwise leave the next ones without it.
+    await _safe<void>(_recoverSavedSession(allowAutoConnect: false));
   }
 
   /// Loads the saved account, the locations and the devices for the command
@@ -6962,9 +6965,17 @@ class AppController extends ChangeNotifier {
   Future<void> _startQuickConnect({required bool requestedByUser}) {
     final disconnect = requiresExplicitDisconnect;
     if (!requestedByUser && disconnect) return Future<void>.value();
-    if (requestedByUser && !disconnect) {
+    // With a stored activation, the launch connection does not wait for the
+    // service, nor for a network. Behind the kill switch, the account that
+    // loads later resumes it (see [_reconnectWithLoadedAccount]).
+    final early =
+        !requestedByUser &&
+        !killSwitchEnabled &&
+        (profile == null || !apiReachable);
+    if (early || (requestedByUser && !disconnect)) {
       return _connectBetweenAttempts(
         (operationId) => _quickConnect(operationId, disconnect: false),
+        launching: early ? vpnProtocol : null,
       );
     }
     return _runConnectionCommand(
@@ -7480,11 +7491,15 @@ class AppController extends ChangeNotifier {
   }
 
   /// Runs [connect] for the user, maybe between two automatic attempts: it
-  /// comes before the next one, and does not end them if it fails.
+  /// comes before the next one, and does not end them if it fails. With
+  /// [launching], the protocol of a launch connection that the user did not
+  /// ask for, it is the first of them.
   Future<void> _connectBetweenAttempts(
-    Future<void> Function(int operationId) connect,
-  ) {
+    Future<void> Function(int operationId) connect, {
+    VpnProtocol? launching,
+  }) {
     final reconnecting =
+        launching ??
         _automaticReconnectIntent ??
         (_migration.restoration == TunnelRestoration.none
             ? null
@@ -7493,9 +7508,22 @@ class AppController extends ChangeNotifier {
     final failedChange = _failedLocationChange ?? _migration.awaitedTarget;
     return _runConnectionCommand(
       (operationId) async {
+        final generation = _reconnectGeneration;
         await connect(operationId);
         await _settleUnderRetainedProtection(operationId);
         if (reconnecting == null || _userStoppedVpn) return;
+        // Nothing announced these attempts yet: they do not follow an outcome
+        // that ends them, nor a cause that no network settles, such as the
+        // VPN configuration refused, which macOS would ask for again.
+        if (launching != null &&
+            (vpnStatus != VpnStatus.error ||
+                generation != _reconnectGeneration ||
+                sharedRuntimeErrorMessage(
+                      _nativeConnectionFailure?.code ?? '',
+                    ) !=
+                    null)) {
+          return;
+        }
         final settled = _acceptConnectionOperation(operationId)
             ? vpnStatus == VpnStatus.connected ||
                   _disconnectUnconfirmed ||
@@ -7519,7 +7547,7 @@ class AppController extends ChangeNotifier {
         _scheduleAutomaticReconnect();
       },
       initialState: VpnStatus.preparing,
-      userConnect: true,
+      userConnect: launching == null,
     );
   }
 

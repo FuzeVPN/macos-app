@@ -4,12 +4,14 @@
 // an interrupted server change. Synthetic values only.
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/api_client.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/core/tray_controller.dart';
 import 'package:fuzevpn_macos/core/window_bridge.dart';
 import 'package:fuzevpn_macos/core/windows_update_controller.dart';
@@ -17,6 +19,7 @@ import 'package:tray_manager/tray_manager.dart' as tray;
 
 import 'support/audit_fixtures.dart';
 import 'support/desktop_platforms.dart';
+import 'support/device_server.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -122,6 +125,133 @@ void _tests() {
     });
   });
 
+  group('a stored activation used before the network is there', () {
+    for (final preference in ['wireguard', 'auto', 'stealth']) {
+      testWidgets('connects once it is, without the kill switch '
+          '($preference)', (tester) async {
+        final lab = await _openOffline(tester, preference: preference);
+        expect(lab.app.vpnStatus, VpnStatus.error);
+        await _elapse(tester, const Duration(minutes: 5));
+        expect(lab.app.vpnStatus, isNot(VpnStatus.connected));
+
+        await _networkBack(tester, lab);
+        expect(
+          lab.app.vpnStatus,
+          VpnStatus.connected,
+          reason: lab.app.errorMessage,
+        );
+        expect(lab.app.tunnelLocationId, serverA.id);
+        expect(lab.app.profile, accountA);
+        final attempts = lab.bridge.attempts.length;
+        await _elapse(tester, const Duration(minutes: 11));
+        expect(lab.bridge.attempts, hasLength(attempts));
+        lab.close();
+      });
+    }
+
+    testWidgets('is renewed when the network came back during an attempt', (
+      tester,
+    ) async {
+      final lab = await _openOffline(tester);
+      // The checks of the account that follow a launch are over.
+      await _elapse(tester, const Duration(seconds: 30));
+      // The only signal comes while the window is busy, and the server no
+      // longer answers the stored activation: only the account replaces it.
+      Future<void>? signal;
+      lab.bridge.duringHandshake = () {
+        lab.server
+          ..offline = false
+          ..silent.clear()
+          ..generation += 1;
+        signal = lab.window.listener!(WindowsConnectivityEvent.networkAvailable);
+      };
+      await _elapse(tester, const Duration(seconds: 90));
+      expect(signal, isNotNull);
+      expect(lab.app.profile, accountA);
+      expect(
+        lab.app.vpnStatus,
+        VpnStatus.connected,
+        reason: lab.app.errorMessage,
+      );
+      lab.close();
+    });
+
+    testWidgets('is tried once without the automatic reconnection', (
+      tester,
+    ) async {
+      final lab = await _openOffline(tester, automaticReconnect: false);
+      expect(lab.app.vpnStatus, VpnStatus.error);
+      expect(lab.app.canDisconnectVpn, isFalse);
+      final attempts = lab.bridge.attempts.length;
+      await _networkBack(tester, lab);
+      expect(lab.app.profile, accountA);
+      expect(lab.bridge.attempts, hasLength(attempts));
+      lab.close();
+    });
+
+    for (final during in [true, false]) {
+      testWidgets('stays off after a Disconnect ${during ? 'during the first '
+                'attempt' : 'between two attempts'}', (tester) async {
+        final lab = await _enrolledOffline(tester);
+        Future<void>? stop;
+        if (during) {
+          lab.bridge.duringHandshake = () {
+            stop = lab.app.disconnectVpn();
+          };
+        }
+        await _run(tester, lab.open().initialize());
+        if (!during) {
+          // Windows offers no stop between two attempts.
+          if (!PlatformFeatures.endlessReconnect) return lab.close();
+          expect(lab.app.reconnectsByItself, isTrue);
+          stop = lab.app.disconnectVpn();
+        }
+        await _run(tester, stop!);
+        expect(lab.app.vpnStatus, VpnStatus.disconnected);
+        final attempts = lab.bridge.attempts.length;
+        await _networkBack(tester, lab);
+        await _elapse(tester, const Duration(minutes: 11));
+        expect(lab.bridge.attempts, hasLength(attempts));
+        expect(lab.app.vpnStatus, VpnStatus.disconnected);
+        lab.close();
+      });
+    }
+
+    for (final code in ['vpn_permission_denied', 'connection_cancelled']) {
+      testWidgets('is not asked for again after $code', (tester) async {
+        final lab = await _enrolledOffline(tester);
+        lab.bridge.duringHandshake = () => throw PlatformException(code: code);
+        await _run(tester, lab.open().initialize());
+        final attempts = lab.bridge.attempts.length;
+        await _networkBack(tester, lab);
+        expect(lab.app.profile, accountA);
+        expect(lab.bridge.attempts, hasLength(attempts));
+        lab.close();
+      });
+    }
+
+    testWidgets('is not announced again for a computer removed meanwhile', (
+      tester,
+    ) async {
+      final lab = await _enrolledOffline(tester);
+      // The account loads, but not the list of servers.
+      lab.server.offline = false;
+      void failLocations() => lab.server.beforeRequest['locations'] = () {
+        failLocations();
+        throw const SocketException('Simulated failure');
+      };
+      failLocations();
+      lab.bridge.duringHandshake = () =>
+          lab.server.removeDevice(lab.computers.single.id);
+      await _run(tester, lab.open().initialize());
+      expect(lab.app.profile, accountA);
+      expect(lab.app.vpnStatus, VpnStatus.error);
+      expect(lab.app.reconnectsByItself, isFalse);
+      expect(lab.computers, isEmpty);
+      lab.close();
+    });
+  });
+
   group('the menu item', () {
     testWidgets('waits for the end of the launch', (tester) async {
       final menus = _mockTray();
@@ -217,6 +347,72 @@ void _tests() {
       h.app.dispose();
     });
   });
+}
+
+Future<void> _run(WidgetTester tester, Future<void> command) async {
+  var done = false;
+  unawaited(command.whenComplete(() => done = true));
+  for (var tick = 0; tick < 200 && !done; tick++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+  expect(done, isTrue);
+}
+
+/// A computer that connected to [serverA] once, now without a network nor a
+/// kill switch.
+Future<DeviceLab> _enrolledOffline(
+  WidgetTester tester, {
+  String preference = 'wireguard',
+  bool automaticReconnect = true,
+}) async {
+  final lab = DeviceLab();
+  // Without a session, the runner has nothing to resume.
+  lab.bridge
+    ..appliedKillSwitch = false
+    ..resumesNothing = true;
+  lab.store
+    ..preference = preference
+    ..killSwitchSetting = false
+    ..automaticReconnectSetting = automaticReconnect;
+  await _run(tester, lab.open().initialize());
+  await _run(tester, lab.app.selectLocation(serverA));
+  await _run(tester, lab.app.quickConnect());
+  expect(lab.app.vpnStatus, VpnStatus.connected, reason: lab.app.errorMessage);
+  await _run(tester, lab.app.disconnectVpn());
+  lab.close();
+  lab.store.autoConnect = true;
+  lab.server
+    ..offline = true
+    ..silent.add(serverA.id);
+  return lab;
+}
+
+Future<DeviceLab> _openOffline(
+  WidgetTester tester, {
+  String preference = 'wireguard',
+  bool automaticReconnect = true,
+}) async {
+  final lab = await _enrolledOffline(
+    tester,
+    preference: preference,
+    automaticReconnect: automaticReconnect,
+  );
+  final before = lab.bridge.attempts.length;
+  await _run(tester, lab.open().initialize());
+  expect(lab.app.savedSessionVerificationPending, isTrue);
+  expect(lab.bridge.attempts.length, greaterThan(before));
+  return lab;
+}
+
+Future<void> _networkBack(WidgetTester tester, DeviceLab lab) async {
+  lab.server
+    ..offline = false
+    ..silent.clear();
+  await _run(
+    tester,
+    lab.window.listener!(WindowsConnectivityEvent.networkAvailable),
+  );
+  await _elapse(tester, const Duration(seconds: 10));
 }
 
 const _marker = StoredLocationMigration(

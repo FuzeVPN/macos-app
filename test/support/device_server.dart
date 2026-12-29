@@ -820,6 +820,7 @@ class DeviceLab {
   final store = DeviceStore();
   late final bridge = DeviceBridge(server);
   final openVpn = DeviceOpenVpn();
+  final window = ProbeWindow();
   DateTime now = DateTime.utc(2030);
   AppController? _window;
   AppController get app => _window!;
@@ -830,7 +831,7 @@ class DeviceLab {
       api: server,
       store: store,
       wireguard: bridge,
-      window: ProbeWindow(),
+      window: window,
       openVpn: openVpn,
       updates: _NoUpdates(),
       now: () => now,

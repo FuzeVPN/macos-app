@@ -296,8 +296,15 @@ attempts until the user connects.
 The attempts also run while the saved account cannot be checked yet, for
 example when FuzeVPN opened without Internet access: the extension resumes its
 tunnel without the account, and an attempt that needs a full connection loads
-the account first. An account that the service then refuses ends them, except
-for a tunnel that the kill switch may resume without one.
+the account first. After each attempt, an account still unchecked is checked
+again. An account that the service then refuses ends them, except for a tunnel
+that the kill switch may resume without one.
+
+Without the kill switch, they also follow a connection at launch that failed
+before the service answered: with a stored activation, it does not wait for
+the Wi-Fi to be joined. They do not when only the user can settle the failure,
+such as a refused VPN configuration. Behind the kill switch, loading the
+account resumes that connection.
 
 Another server chosen while traffic is blocked is connected to at once, and
 the attempts that follow go to it, not to the one that was lost. While an
