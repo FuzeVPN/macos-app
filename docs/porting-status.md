@@ -736,6 +736,13 @@ Unless said otherwise, with the application quit.
   reconnects it. After more than 3 minutes of sleep, measure the time from the
   wake to the first page with WireGuard, AmneziaWG and Stealth: it is that of a
   handshake, not the 15 seconds after which the device gives a session up.
+- In a debug build that logs `connectedDate` with its decimals, during one
+  session: two loads of the configurations give dates less than 2 seconds
+  apart, and `loadFromPreferences` does not change the date of an object.
+  Published pseudocode of iOS shows both; nothing was measured on macOS. Then
+  let the Mac sleep for a few minutes: an object loaded before and one loaded
+  after may differ by the whole sleep. **Disconnect** must work at the first
+  click each time, without `connection_cancelled`.
 - An OpenVPN session outlives its network: Wi-Fi off for 10 s, 45 s and 10 min,
   then the Internet access cut at the router for 5 min with Wi-Fi still on, each
   with and without the kill switch, with the application closed, then open with

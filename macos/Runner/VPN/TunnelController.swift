@@ -667,6 +667,15 @@ struct SessionStartWait {
     }
 }
 
+/// Whether the connection dates of two managers are those of one session.
+/// Every load makes new objects, and Apple does not promise that each of them
+/// gives exactly the same date. Checks that always read one object twice
+/// compare its dates as is.
+private func connectionDatesMatch(_ first: Date?, _ second: Date?) -> Bool {
+    guard let first = first, let second = second else { return first == nil && second == nil }
+    return abs(first.timeIntervalSince(second)) < 2
+}
+
 /// The end of a session that this application stops. With the on-demand rule
 /// on, macOS may start the next session before the end is seen: the statuses
 /// that follow the stop then belong to that one.
@@ -853,6 +862,12 @@ fileprivate struct SessionIdentity: Equatable {
     let owner: String
     let connectedAt: Date
     let onDemand: Bool
+
+    static func == (first: SessionIdentity, second: SessionIdentity) -> Bool {
+        (first.user, first.epoch, first.owner, first.onDemand) ==
+            (second.user, second.epoch, second.owner, second.onDemand) &&
+            connectionDatesMatch(first.connectedAt, second.connectedAt)
+    }
 }
 
 /// Snapshot the values authorizing an edit. In particular, keep the full
@@ -1893,7 +1908,7 @@ final class TunnelController {
         guard ConfigurationContext(manager) == target.context else { return false }
         let status = environment.status(manager)
         if !TunnelController.isRunning(status) || status == .disconnecting { return true }
-        return target.date == nil || environment.connectedAt(manager) == target.date
+        return target.date == nil || connectionDatesMatch(environment.connectedAt(manager), target.date)
     }
 
     func disconnect(
@@ -2710,7 +2725,7 @@ final class TunnelController {
                     return
                 }
                 guard let current = self.manager, TunnelController.epoch(current) == epoch,
-                      self.environment.connectedAt(current) == connectedAt,
+                      connectionDatesMatch(self.environment.connectedAt(current), connectedAt),
                       TunnelController.isOfAnotherUser(current) == otherUser else {
                     completion(.failure(TunnelError("runtime_status_unavailable")))
                     return
@@ -3640,7 +3655,7 @@ final class TunnelController {
             if case .success(let loaded) = result { saved = loaded }
             if let manager = saved {
                 guard TunnelController.epoch(manager) == epoch,
-                      self.environment.connectedAt(manager) == connectedAt,
+                      connectionDatesMatch(self.environment.connectedAt(manager), connectedAt),
                       self.configurationMatches(manager, plan: plan, onDemand: manager.isOnDemandEnabled) else {
                     completion(.failure(error))
                     return

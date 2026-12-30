@@ -2472,7 +2472,7 @@ final class RunnerTests: XCTestCase {
                     configuration.providerConfiguration = saved
                     manager.protocolConfiguration = configuration
                 }
-                if change == "date" { date.addTimeInterval(1) }
+                if change == "date" { date.addTimeInterval(60) }
                 if change == "generation" { generation = "successor" }
                 controller.endFailedLocalCommit(local, retainsProtection: killSwitch, attempt: attempt, completion: end)
             }
@@ -2800,7 +2800,7 @@ private final class RunnerSessionFixture {
     let suite: String
     let defaults: UserDefaults
     let plan: SessionPlan
-    let manager = NETunnelProviderManager()
+    var manager = NETunnelProviderManager()
     var status = NEVPNStatus.connected
     var date = Date(timeIntervalSinceReferenceDate: 100)
     var generation = "original"
@@ -3203,7 +3203,7 @@ extension RunnerTests {
         let changes: [(RunnerSessionFixture) -> Void] = [
             { $0.change(TunnelIPC.configurationUserKey, to: "other") },
             { $0.change(TunnelIPC.configurationEpochKey, to: "another-configuration") },
-            { $0.date = Date(timeIntervalSinceReferenceDate: 101) },
+            { $0.date = Date(timeIntervalSinceReferenceDate: 160) },
             { $0.generation = "later" },
             { $0.unreadable = true },
         ]
@@ -3219,6 +3219,123 @@ extension RunnerTests {
         XCTAssertEqual(automaticConnection(unchanged), "tunnel_failure")
         XCTAssertEqual(unchanged.stops, 1)
         XCTAssertEqual(unchanged.status, .disconnected)
+    }
+
+    /// What a request gives for the session that it was made for, then when
+    /// another one took its place: error, starts, stops and last message.
+    private static let dateOutcomes = [
+        ("connect", "done 1 0 wireguard.connect", "connection_cancelled 1 0 none"),
+        ("disconnect", "done 0 1 wireguard.disconnect", "connection_cancelled 0 0 none"),
+        ("restart", "done 1 1 wireguard.connect", "connection_cancelled 0 0 none"),
+        ("stale", "done 1 1 wireguard.connect", "network_protection_failed 0 0 session.restarting"),
+        ("resume", "done 0 0 wireguard.connect", "connection_cancelled 0 0 none"),
+        ("failure", "tunnel_failure 0 1 wireguard.connect", "tunnel_failure 0 0 wireguard.connect"),
+        ("rule", "network_protection_failed 1 1 none", "network_protection_failed 1 0 none"),
+        ("window", "done 0 0 none", "runtime_status_unavailable 0 0 none"),
+    ]
+
+    func testEachLoadedManagerMayHaveItsOwnConnectionDate() throws {
+        for shift in [0, 0.000_003, 1] {
+            for (path, same, _) in RunnerTests.dateOutcomes {
+                XCTAssertEqual(try outcome(of: path, shift: shift), same, "\(path), \(shift) s")
+            }
+        }
+        // Neither object has a date while the session comes up.
+        XCTAssertEqual(try outcome(of: "starting"), "done 0 0 none")
+    }
+
+    func testASessionThatCameUpAMinuteLaterIsAnotherOne() throws {
+        for (path, _, replaced) in RunnerTests.dateOutcomes {
+            XCTAssertEqual(try outcome(of: path, replaced: true), replaced, path)
+        }
+        // Nor is it the same one 3 seconds apart, or when only one of the two
+        // objects has a date.
+        for (path, _, replaced) in RunnerTests.dateOutcomes where ["failure", "rule", "window"].contains(path) {
+            XCTAssertEqual(try outcome(of: path, shift: 3), replaced, "\(path), 3 s")
+            XCTAssertEqual(try outcome(of: path, shift: nil), replaced, "\(path), no date")
+        }
+    }
+
+    private func outcome(of path: String, replaced: Bool = false, shift: TimeInterval? = 0) throws -> String {
+        let fixture = try RunnerSessionFixture(killSwitch: path != "failure")
+        if path != "failure" { fixture.command = .success(.null) }
+        if ["connect", "rule"].contains(path) {
+            // A first connection: the rule goes on once its session is up.
+            fixture.status = .disconnected
+            fixture.manager.isOnDemandEnabled = false
+        }
+        if path == "starting" { fixture.status = .connecting }
+        if ["restart", "stale"].contains(path) {
+            // The new server needs settings that apply at a session start.
+            let running = try XCTUnwrap(fixture.manager.protocolConfiguration as? NETunnelProviderProtocol)
+            running.enforceRoutes = !fixture.plan.enforceRoutes
+            fixture.manager.protocolConfiguration = running
+            fixture.stale = path == "stale"
+        }
+        let replace: (RunnerSessionFixture) -> Void = { if replaced { $0.date += 60 } }
+        switch path {
+        case "connect", "stale": fixture.onReload = replace
+        case "failure": fixture.onTrace = replace
+        case "rule":
+            fixture.onReload = {
+                // macOS refuses to save the rule on.
+                if $0.refuseRemoval { replace($0) }
+                $0.refuseRemoval = $0.starts == 1
+            }
+        default: fixture.onStatus = replace
+        }
+        var controller: TunnelController!
+        controller = fixture.controller { environment in
+            // A load makes a new object, which may give its own date.
+            let (load, connectedAt, send) = (environment.loadAll, environment.connectedAt, environment.send)
+            var loaded = [fixture.manager]
+            environment.loadAll = { done in
+                let next = NETunnelProviderManager()
+                next.protocolConfiguration = fixture.manager.protocolConfiguration?.copy() as? NEVPNProtocol
+                next.isEnabled = fixture.manager.isEnabled
+                next.onDemandRules = fixture.manager.onDemandRules
+                next.isOnDemandEnabled = fixture.manager.isOnDemandEnabled
+                loaded.append(next)
+                fixture.manager = next
+                load(done)
+            }
+            environment.connectedAt = { manager in
+                let index = loaded.firstIndex { $0 === manager } ?? 0
+                guard index % 2 == 1, let date = connectedAt(manager) else { return connectedAt(manager) }
+                return shift.map { date + $0 }
+            }
+            guard ["window", "starting"].contains(path) else { return }
+            // The launch reads the preferences before the extension answers.
+            environment.send = { method, done in
+                controller.start()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { send?(method, done) }
+            }
+        }
+        let settled = expectation(description: path)
+        var failure: TunnelError?
+        let end: (TunnelError?) -> Void = { failure = $0; settled.fulfill() }
+        switch path {
+        case "window", "starting":
+            controller.networkProtectionStatus(family: .wireguard) { result in
+                if case .failure(let error) = result { end(error) } else { end(nil) }
+            }
+        case "disconnect":
+            controller.disconnect(family: .wireguard, stopTimeoutCode: "tunnel_failure", completion: end)
+        default:
+            let request = ConnectRequest(
+                plan: fixture.plan, prepare: TunnelRequest(method: "wireguard.prepareConnection", args: .object([:])),
+                method: "wireguard.connect", arguments: .object([:]), secret: nil)
+            XCTAssertTrue(controller.enqueue { done in
+                let attempt = controller.beginAttempt(.wireguard)
+                controller.connect(request, automaticResume: path == "resume", attempt: attempt) { result in
+                    controller.endAttempt(attempt)
+                    done()
+                    if case .failure(let error) = result { end(error) } else { end(nil) }
+                }
+            })
+        }
+        wait(for: [settled], timeout: 5)
+        return "\(failure?.code ?? "done") \(fixture.starts) \(fixture.stops) \(fixture.requests.last ?? "none")"
     }
 
     func testStaleAutomaticWriteRequiresUnchangedAdmissionAndSuccessfulReload() throws {
