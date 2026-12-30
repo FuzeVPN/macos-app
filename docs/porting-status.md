@@ -339,6 +339,10 @@ physical interface:
   next launch finishes it (`finishing an interrupted disconnect`), and the
   window shows **Disconnected** without reconnecting, also with the launch
   connection on.
+- With the kill switch on, end the extension while connected (`sudo pkill -KILL
+  -f com.fuzevpn.mac.tunnel`), then **Disconnect** at once, before the window
+  shows the change: the VPN does not come back. If a new session already
+  answers, the click is refused: click again.
 - Open the application and press **Disconnect** while the extension replays the
   record (server unreachable): the session ends within a few seconds, not after
   the end of the attempt, also when the record is an OpenVPN connection and the

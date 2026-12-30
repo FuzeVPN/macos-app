@@ -1999,7 +1999,10 @@ final class TunnelController {
                     completion(error.code == "runtime_owned_by_another_user" ? error : unavailable)
                     return
                 }
-                if let expected = expectedSessionGeneration, live?.sessionGeneration != expected {
+                // Without a session, nothing replaced the one displayed. A stop
+                // limited to this account still turns its rule off.
+                if let expected = expectedSessionGeneration, live != nil || !onlyCurrentUser,
+                   live?.sessionGeneration != expected {
                     completion(TunnelError("connection_cancelled"))
                     return
                 }

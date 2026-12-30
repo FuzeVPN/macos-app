@@ -3863,18 +3863,55 @@ extension RunnerTests {
                 let controller = fixture.controller()
                 let checked = expectation(description: change)
                 let allowed = ["none", "ownStop"].contains(change)
+                // Nothing replaced a session of this account that ended:
+                // only its rule is left to turn off.
+                let ended = change == "offline" && !foreign
                 controller.disconnect(
                     family: .wireguard, stopTimeoutCode: "tunnel_failure",
                     onlyCurrentUser: !foreign, sharedSession: true, expectedSessionGeneration: "displayed"
                 ) { error in
-                    XCTAssertEqual(error?.code, allowed ? nil : "connection_cancelled", change)
+                    XCTAssertEqual(error?.code, allowed || ended ? nil : "connection_cancelled", change)
                     checked.fulfill()
                 }
                 wait(for: [checked], timeout: 5)
-                XCTAssertEqual(fixture.saves, ["before", "offline"].contains(change) ? 0 : 1, change)
+                XCTAssertEqual(fixture.saves, ["before", "offline"].contains(change) && !ended ? 0 : 1, change)
+                XCTAssertEqual(fixture.manager.isOnDemandEnabled, fixture.saves == 0, change)
                 XCTAssertEqual(fixture.requests, allowed || change == "trace" ? ["wireguard.disconnect"] : [], change)
                 XCTAssertEqual(fixture.stops, allowed ? 1 : 0, change)
             }
+        }
+    }
+
+    /// The window can still show a session whose extension has just ended.
+    /// The rule would bring the VPN back after a refused Disconnect.
+    func testDisconnectTurnsTheRuleOffOnceTheDisplayedSessionHasEnded() throws {
+        for change in ["ended", "restarted", "taken"] {
+            let fixture = try RunnerSessionFixture(killSwitch: true)
+            fixture.status = .disconnected
+            fixture.command = .success(.null)
+            fixture.onReload = {
+                if change == "ended" { return }
+                $0.status = .connected
+                $0.generation = "started"
+                $0.sessionGeneration = "another"
+                if change == "taken" { $0.change(TunnelIPC.configurationUserKey, to: "other") }
+            }
+            let controller = fixture.controller()
+            let checked = expectation(description: change)
+            controller.disconnect(
+                family: .wireguard, stopTimeoutCode: "tunnel_failure", onlyCurrentUser: true, sharedSession: true,
+                expectedSessionGeneration: "displayed"
+            ) { error in
+                XCTAssertEqual(error?.code, change == "taken" ? "runtime_owned_by_another_user" : nil, change)
+                checked.fulfill()
+            }
+            wait(for: [checked], timeout: 5)
+            let saved = (fixture.manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+            XCTAssertEqual(saved?[TunnelIPC.configurationReleasedKey] as? Bool, true, change)
+            XCTAssertFalse(fixture.manager.isOnDemandEnabled, change)
+            XCTAssertEqual(fixture.saves, 1, change)
+            XCTAssertEqual(fixture.requests, change == "restarted" ? ["wireguard.disconnect"] : [], change)
+            XCTAssertEqual(fixture.stops, change == "restarted" ? 1 : 0, change)
         }
     }
 
