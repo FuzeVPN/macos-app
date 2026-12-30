@@ -224,7 +224,8 @@ jobs:
           directory="dist/macos/$FUZE_VERSION"
           dmg="$directory/FuzeVPN-$FUZE_VERSION-macos-universal.dmg"
           xcrun stapler validate "$dmg"
-          spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+          # The log is public: leave out the line that names the signing company.
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg" 2>&1 | sed '/^origin=/d'
           (cd "$directory" && shasum -a 256 -c SHA256SUMS)
 
       # Only the notarization logs: anyone signed in to GitHub can download
