@@ -203,6 +203,30 @@ final class RestoreRecordTests: XCTestCase {
         XCTAssertNil(SessionMutation.refusal(mixed, live: b, saved: savedB))
     }
 
+    func testDisconnectReachesASessionThatKeptTheFormerUser() {
+        // On-demand started this session for A, between the stop made by B
+        // and the save that names B.
+        let live = SessionMutation(user: "501", generation: "first")
+        let saved = [TunnelIPC.configurationUserKey: "502", TunnelIPC.configurationEpochKey: "epoch-B"]
+        func refusal(_ method: String, user: String = "502", generation: String = "first") -> String? {
+            var message = TunnelRequest(method: method, epoch: "epoch-B")
+            message.mutation = SessionMutation(user: user, generation: generation)
+            return SessionMutation.probeRefusal(expectedUser: user, live: live)?.code ??
+                SessionMutation.refusal(message, live: live, saved: saved)?.code
+        }
+        for method in SessionMutation.releases {
+            // Both desktops name the saved user before a Disconnect.
+            XCTAssertNil(refusal(method), "Nobody can disconnect this session")
+            XCTAssertEqual(refusal(method, generation: "second"), "connection_cancelled")
+            XCTAssertEqual(refusal(method, user: "501"), "runtime_owned_by_another_user")
+            XCTAssertEqual(refusal(method, user: "503"), "runtime_owned_by_another_user")
+        }
+        // It stays A's: B's connection replaces it, never continues on it.
+        for method in SessionMutation.prepareMethods.union(SessionMutation.connectMethods) {
+            XCTAssertEqual(refusal(method), "runtime_owned_by_another_user", method)
+        }
+    }
+
     func testAnInterruptedAccountChangeCannotResumeThePreviousUserOrAccount() {
         func connect(_ user: String, _ account: String, nested: Bool = false) -> TunnelRequest {
             let binding: JSONValue = .object(["user": .string(user), "account": .string(account)])

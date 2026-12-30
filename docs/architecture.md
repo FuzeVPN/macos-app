@@ -119,7 +119,9 @@ and the epoch against the saved configuration. A manual takeover replaces
 the system session before sending commands to the new provider. When the
 on-demand rule started that provider before the new uid was saved, it refuses
 the prepare, and the application replaces the session once more. An
-explicit Disconnect remains available across macOS users.
+explicit Disconnect remains available across macOS users. Any stop requested
+by the user named in the saved configuration can also end a session that kept
+the former user.
 
 The session is long-lived and has three phases:
 

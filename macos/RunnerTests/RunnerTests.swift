@@ -3853,7 +3853,7 @@ extension RunnerTests {
     }
 
     func testDisconnectAuthorizationSurvivesOnlyItsOwnReleaseSave() throws {
-        for scenario in ["same", "other", "noReply", "queued", "settings", "epoch", "stale", "foreign", "resumed"] {
+        for scenario in ["same", "former", "other", "noReply", "queued", "settings", "epoch", "stale", "foreign", "resumed"] {
             try exerciseScopedDisconnect(scenario)
         }
     }
@@ -3878,6 +3878,8 @@ extension RunnerTests {
         XCTAssertNotEqual(displayed, SessionMutation.displayedGeneration(plan: plan, live: replacement))
         XCTAssertNotEqual(displayed, SessionMutation.displayedGeneration(plan: UUID(), live: activation))
         var live = scenario == "other" ? SessionMutation(user: "other", generation: UUID().uuidString) : activation
+        // On-demand started the displayed session before our user was saved.
+        if scenario == "former" { live = SessionMutation(user: "other", generation: activation.generation) }
         if scenario == "stale" {
             fixture.stale = true
             fixture.onReload = { _ in live = replacement }
@@ -3927,7 +3929,7 @@ extension RunnerTests {
             }
         }
         let complete = expectation(description: scenario)
-        let allowed = ["same", "foreign", "resumed"].contains(scenario)
+        let allowed = ["same", "former", "foreign", "resumed"].contains(scenario)
         if scenario == "resumed" {
             // Launch completes its recorded release before any channel call.
             var queued = false
@@ -3943,8 +3945,7 @@ extension RunnerTests {
                     family: .wireguard, stopTimeoutCode: "tunnel_failure", onlyCurrentUser: scenario != "foreign",
                     sharedSession: true, expectedSessionGeneration: displayed
                 ) { error in
-                    if scenario == "other" { XCTAssertEqual(error?.code, "runtime_owned_by_another_user") }
-                    else if scenario == "noReply" { XCTAssertEqual(error?.code, "runtime_status_unavailable") }
+                    if scenario == "noReply" { XCTAssertEqual(error?.code, "runtime_status_unavailable") }
                     else { XCTAssertEqual(error?.code, allowed ? nil : "connection_cancelled", scenario) }
                     done()
                     complete.fulfill()

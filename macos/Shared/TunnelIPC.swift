@@ -317,12 +317,17 @@ struct SessionMutation: Codable, Equatable {
         return (plan.uuidString + activation.uuidString).replacingOccurrences(of: "-", with: "")
     }
 
+    /// Sent before a Disconnect, in the name of the saved user. The session
+    /// may have kept another one: during a takeover, on-demand can start it
+    /// after the stop and before the save that names the new user
+    /// (TunnelController.restartSession). It only has to be known here:
+    /// `refusal` compares the saved user, the epoch and the generation.
     static func probeRefusal(expectedUser: String?, live: SessionMutation?) -> TunnelError? {
-        guard let expected = expectedUser else { return nil }
+        guard expectedUser != nil else { return nil }
         guard let live = live, !live.user.isEmpty, !live.generation.isEmpty else {
             return TunnelError("runtime_status_unavailable")
         }
-        return live.user == expected ? nil : TunnelError("runtime_owned_by_another_user")
+        return nil
     }
 
     /// Only a stable, known live owner can identify the desktop to which
@@ -386,7 +391,8 @@ struct SessionMutation: Codable, Equatable {
         // A reconnect can carry a WireGuard identity and an AmneziaWG
         // profile together. Neither may name a different desktop.
         let bindings = [request.secret?["binding"], request.secret?["amneziaWgProfile"]?["binding"]]
-        guard target.user == live.user, target.user == user,
+        // A release may end a session that kept another user (probeRefusal).
+        guard target.user == live.user || releases.contains(request.method), target.user == user,
               bindings.compactMap({ $0 }).allSatisfy({ $0["user"]?.stringValue == user }) else {
             return TunnelError("runtime_owned_by_another_user")
         }
