@@ -54,7 +54,7 @@ Keep existing third-party notices and generated-file conventions. Update JSON
 translation catalogs before regenerating Dart constants. If a contribution
 imports new third-party code, include its origin, version and compatible
 licence, and make sure its notice reaches the `Licenses` folder of the DMG
-(`tools/build-macos.sh`). Do not change dependency pins
+(`sources()` in `tools/release-material.py`). Do not change dependency pins
 (`tools/dependency-pins.json`, `go.mod`, `pubspec.lock`, workflow action
 SHAs) without explaining and testing the update.
 
@@ -62,8 +62,8 @@ By contributing your original code, you make it available under MPL-2.0.
 Changes to third-party files remain subject to their existing licences.
 Do not submit credentials, account exports, real tunnel configurations,
 signing certificates, provisioning profiles, notarization keys,
-`Signing.local.xcconfig`, user logs or private API responses. The certificate
-and private key in `test/fixtures/api-bootstrap/` are public, synthetic TLS test
+`Signing.local.xcconfig`, user logs or private API responses. The certificates
+and private keys under `test/fixtures/` are public, synthetic TLS test
 fixtures; they must never be used for production.
 
 Report security vulnerabilities privately through the process in

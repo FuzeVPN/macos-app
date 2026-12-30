@@ -79,8 +79,9 @@ FuzeVPN reminds you that the VPN can stay active through the network
 extension; use **Disconnect** to stop it.
 
 The application can open at login (**Settings**, launch at login through
-`SMAppService`), in the menu bar only. The menu bar icon can be hidden in the
-**macOS** section of the settings.
+`SMAppService`), in the menu bar only, or with its window when the menu bar
+icon is hidden. That icon can be hidden in the **macOS** section of the
+settings.
 
 ## Updates
 

@@ -64,6 +64,7 @@ This is the first macOS release line. It carries the features of the Windows
   application;
 - domain-based split tunnelling follows the DNS answers as on Windows, but
   reaches the included domains through substitute addresses, over IPv4 only;
+- no separate DNS and WebRTC protection switches: both follow the VPN routes;
 - the kill switch relies on the macOS VPN framework; see
   [network protection](docs/network-protection.md) for what it covers.
 

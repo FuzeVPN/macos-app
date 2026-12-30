@@ -91,8 +91,8 @@ compile:
 that the application adds from the Keychain; Dart never sees them (see
 [identities and secrets](#identities-and-secrets)). Each new VPN configuration
 gets a unique `epoch`. Older configurations may have no epoch. A release,
-a change of macOS owner or an identity removal while no session runs renews
-the epoch. Before a replay the extension checks the record's epoch and macOS
+a change of macOS owner or an identity removal while no session runs, or while
+it does not answer, renews the epoch. Before a replay the extension checks the record's epoch and macOS
 uid and discards stale records. The release marker also prevents macOS from repeating
 a start from before the release. The message names are
 `wireguard.<dart method>`, `openvpn.<dart method>` and `session.status`,
@@ -361,9 +361,9 @@ fail with codes that Windows does not have:
 | `vpn_permission_denied` | the user refused the VPN configuration |
 
 **Uninstall network extension** (settings and sign-in window, `fuzevpn/window`
-`uninstallNetworkExtension`) disables on-demand, stops the session, removes
-the configuration and requests the deactivation of the extension. It is
-offered only while nothing of the VPN is engaged, after a failed connection
+`uninstallNetworkExtension`) turns on-demand off, removes the configuration and
+requests the deactivation of the extension. It never ends a running session. It
+is offered only while nothing of the VPN is engaged, after a failed connection
 too, and asks for a confirmation. The native state is read again first: a
 session that macOS restored meanwhile is shown, with its **Disconnect**. The
 removal is an explicit stop: it cancels a connection that waits for the network

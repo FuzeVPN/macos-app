@@ -81,8 +81,8 @@ that does not exist creates it without any protection.
    A required check has two consequences. A commit can no longer be pushed to
    `main` before its checks passed, for example in a pull request, unless its
    author is in the bypass list. And a pull request that only changes the
-   guides excluded by `paths-ignore` starts no run, so its checks stay pending
-   until someone in the bypass list merges it.
+   guides excluded by `paths-ignore` starts no Source checks run, so its checks
+   stay pending until someone in the bypass list merges it.
 4. **Secrets and variables → Actions → Variables → New repository variable**:
    `MACOS_SIGNED_RELEASES` with the value `true`.
 
@@ -115,10 +115,10 @@ test -n "$run_id" || { echo "No Source checks run for this commit: start one by 
 gh run watch "$run_id" --exit-status
 ```
 
-If the push changes only documentation, it starts no run: start one
-by hand on `main` and check that it ran on this commit
-([running the checks by hand](ci-costs.md#running-the-checks-by-hand)). Do the
-same if the repository is private again, where a push to `main` skips the
+If the push changes only guides excluded by `paths-ignore`, it starts no
+Source checks run: start one by hand on `main` and check that it ran on this
+commit ([running the checks by hand](ci-costs.md#running-the-checks-by-hand)).
+Do the same if the repository is private again, where a push to `main` skips the
 macOS jobs, and add `-f intel_engine=true`:
 
 ```sh

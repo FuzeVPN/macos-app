@@ -18,8 +18,8 @@ a first release, and the decisions that depend on the FuzeVPN API.
 
 ## How it has been checked
 
-The rows about the CI describe its last run on macOS. The next run has to
-confirm the Dart, Swift, Go and Objective-C++ code changed since.
+The rows about the CI describe its runs on macOS. A change of the Dart, Swift,
+Go or Objective-C++ code has to pass them again before it reaches `main`.
 
 | Check | Result |
 | --- | --- |
@@ -103,10 +103,8 @@ interface:
 
 These results decide the following:
 
-- if traffic leaves in clear without split tunnelling, the window must not say
-  that traffic is blocked while no session runs
-  (`OnDemandRule.blocksWithoutSession`), and the protection guide must say that
-  both routing modes have this limit;
+- if traffic leaves in clear without split tunnelling, the protection guide must
+  say that both routing modes have this limit;
 - if macOS leaves the extension down for long in either mode, the settings must
   warn about it.
 
@@ -243,7 +241,8 @@ physical interface:
   connection is then sent to that session), and nothing leaves in clear;
 - make a start fail in that state (for example a debug build whose `startTunnel`
   returns an error): the rule stays on, and without split tunnelling the window
-  shows the blocked state with **Disconnect**, which gives the network back;
+  says that the state of the VPN cannot be confirmed, with **Disconnect**, which
+  gives the network back;
 - connected, turn split tunnelling on, then off, and connect again:
   `provider restart_announced` appears before the settings are saved and again
   just before the stop, on-demand's start is not refused
@@ -300,9 +299,9 @@ physical interface:
   it must not undo the kill switch.
 - Connected with the kill switch on, with and without split tunnelling, restart
   the Mac with Wi-Fi off and open the application: within a few seconds it says
-  that macOS may start the VPN by itself (or, without split tunnelling, that the
-  traffic is blocked), offers **Disconnect** in the window and in the menu bar,
-  and keeps the protection settings locked. After that Disconnect, the settings
+  that macOS may start the VPN by itself (or, without split tunnelling, after
+  about 15 seconds, that the state of the VPN cannot be confirmed), offers
+  **Disconnect** in the window and in the menu bar, and keeps the protection settings locked. After that Disconnect, the settings
   can be changed and nothing starts once Wi-Fi is back on. The same with **Sign
   out of account** instead, after a connection with WireGuard, then with
   OpenVPN.
@@ -343,7 +342,8 @@ physical interface:
 - Open the application and press **Disconnect** while the extension replays the
   record (server unreachable): the session ends within a few seconds, not after
   the end of the attempt, also when the record is an OpenVPN connection and the
-  application prepares a WireGuard one.
+  application prepares a WireGuard one. A first click can be refused (see the
+  [known limitations](network-protection.md#known-limitations)): click again.
 - A **Disconnect** that macOS does not save, with a debug build that answers
   NEVPNError 5 for the `on_demand_disable` stage, with and without split
   tunnelling: the session ends all the same, on-demand's starts are refused, and
@@ -414,7 +414,8 @@ physical interface:
   ends a session that was up (a crash, an update), and before an automatic
   reconnection, or after its start failed, only when no such end came since the
   last start seen. In doubt, that start only failed: the kill switch stays on
-  and the window shows the block:
+  and, without split tunnelling, the window says that the state of the VPN cannot
+  be confirmed:
   - an earlier refusal that is still returned after a failed start that was seen
     (`connecting`) would be taken for a stop outside the application (one at a
     notification that repeats the end of a session is not);
@@ -767,7 +768,8 @@ Unless said otherwise, with the application quit.
   Published pseudocode of iOS shows both; nothing was measured on macOS. Then
   let the Mac sleep for a few minutes: an object loaded before and one loaded
   after may differ by the whole sleep. **Disconnect** must work at the first
-  click each time, without `connection_cancelled`.
+  click each time, without `connection_cancelled`, except during a recovery (see
+  the [known limitations](network-protection.md#known-limitations)).
 - An OpenVPN session outlives its network: Wi-Fi off for 10 s, 45 s and 10 min,
   then the Internet access cut at the router for 5 min with Wi-Fi still on, each
   with and without the kill switch, with the application closed, then open with
@@ -818,7 +820,7 @@ with the kill switch, then without:
   seconds that another account connected, and shows no server. It says **VPN
   connected**, never **Protected**, and the menu bar icon has no green badge;
 - B opens FuzeVPN while A's session waits blocked (server unreachable): it is
-  shown blocked, nothing reconnects it, and **Connect** and **Disconnect** both
+  shown blocked, nothing reconnects it, and **Disconnect**, then **Connect**,
   work;
 - with the kill switch on in B's account, first on then off in A's, B connects
   over A's running session, several times: each attempt ends connected as B's,
@@ -838,7 +840,8 @@ with the kill switch, then without:
 - a logout with the kill switch on restores the session for the next account;
 - A uninstalls the network extension, then B connects with the kill switch and
   the Mac restarts without network: A opens FuzeVPN, which says within about 20
-  seconds that traffic is blocked for another account. The rule stays on
+  seconds that the VPN was connected from another account and that its protection
+  cannot be confirmed. The rule stays on
   (`scutil --nc show FuzeVPN`), and B's session comes back with the network;
 - the same blocked state, with a debug build whose saves fail: a **Disconnect**
   by A, then the network again, without a user switch. The session of B that

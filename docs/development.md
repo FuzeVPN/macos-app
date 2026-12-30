@@ -382,10 +382,10 @@ tag and each manual run; changes to the documentation alone are skipped
 
 | Job | Runner | Checks |
 | --- | --- | --- |
-| Build scripts, pins and Xcode project | `ubuntu-latest` | `bash -n` of every script, the pins JSON and `tools/engine-notices/review.json`, a syntax check of the Python tools as Python 3.9, `tools/tests/release-scripts-test.sh`, the vendored OpenVPN 3 Core against its upstream commit and patches (`verify.ps1`), `generate_project.py --check` |
-| Flutter, analysis and translations | `macos-15` | pinned Flutter, the `tray_manager` fork against its upstream archive, `flutter analyze`, catalog check, reviewed-translation import check (PowerShell 7), Flutter tests |
-| Go engine | `macos-15` (arm64), `macos-15-intel` (amd64) | pinned Go, `go mod verify`, `go vet`, `go test -race`, `go vet` without cgo for both darwin architectures, patched Xray-core with `-race` offline and native library version check on Intel |
-| Unsigned universal application and Swift tests | `macos-15` | pinned Xcode, native engines, native dependency lock test for both architectures, `tools/test-openvpn-core.sh`, `tools/build-macos.sh --unsigned`, RunnerTests and TunnelTests, unsigned DMG artifact (not for pull requests from forks) |
+| Build scripts, pins and Xcode project | `ubuntu-latest` | `bash -n` of every script, the pins JSON and `tools/engine-notices/review.json`, a syntax check of the Python tools as Python 3.9, `build-tools-test.py`, `engine-notices-test.py`, `check-engine-test.py` and `release-scripts-test.sh` of `tools/tests`, the vendored OpenVPN 3 Core against its upstream commit and patches (`verify.ps1`), `generate_project.py --check` |
+| Flutter, analysis and translations | `macos-15` | pinned Flutter, the `tray_manager` fork against its upstream archive, `tools/tests/flutter-features-test.sh`, `flutter analyze`, catalog check, reviewed-translation import check (PowerShell 7), Flutter tests |
+| Go engine | `macos-15` (arm64), `macos-15-intel` (amd64) | pinned Go, `go mod verify`, `go vet`, `go test -race`, `go vet` without cgo for both darwin architectures, `tools/tests/engine-sources-test.py`, patched Xray-core with `-race` offline and native library version check on Intel |
+| Unsigned universal application and Swift tests | `macos-15` | pinned Xcode, `build-tools-test.py XcodeTests`, native engines, native dependency lock test for both architectures, `tools/test-openvpn-core.sh`, `tools/build-macos.sh --unsigned`, RunnerTests and TunnelTests, unsigned DMG artifact (not for pull requests from forks) |
 
 The lightweight Linux workflow `.github/workflows/network-docs.yml` also
 runs for changes confined to the network protection guide. Run

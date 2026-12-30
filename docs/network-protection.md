@@ -111,8 +111,11 @@ restart of the Mac without network: macOS then starts the VPN by itself, with
 the settings of the last connection. The application reports that rule to its
 window, unless it belongs to the connection of another account of the Mac.
 The window says so, offers **Disconnect**, which turns the rule off, and keeps
-the settings locked until then; **Connect** stays available. Signing out of
-the account, forgetting this device or removing it from the account turns the
+the settings locked until then; **Connect** stays available. Without split
+tunnelling, this lasts about 15 seconds: the window then says that the state of
+the VPN cannot be confirmed (see
+[turning FuzeVPN off outside the application](#turning-fuzevpn-off-outside-the-application)).
+Signing out of the account, forgetting this device or removing it from the account turns the
 rule off as well.
 
 ## Kill switch off
@@ -788,6 +791,7 @@ even with the kill switch. See [known limitations](#known-limitations).
 | Traffic macOS always exempts | With the kill switch and no split tunnelling (`includeAllNetworks`), macOS still keeps out of the tunnel network control traffic such as DHCP, captive portal negotiation, cellular-only services, companion devices such as an Apple Watch and, from macOS 14.4, communication with devices connected over USB or Wi-Fi, for example Xcode with an iPhone. Under `enforceRoutes` (with split tunnelling, or without the kill switch), the device-communication exemption does not apply: that traffic follows the tunnel's routes. |
 | System Settings | macOS always lets the user disconnect the VPN from System Settings, the VPN menu or `scutil`; FuzeVPN treats it as an explicit Disconnect (see [turning FuzeVPN off outside the application](#turning-fuzevpn-off-outside-the-application)). Connecting from there works only with the kill switch and when no Disconnect came first; otherwise connect in the application. macOS may show the refused start. |
 | Multiple users | All macOS accounts share one VPN configuration, extension and restore record. Logging out of macOS or switching users leaves the connection and its settings in place for everyone. The window identifies a connection from another account, hides its server and cannot show its exact split tunnelling list. It checks ownership on each healthy tunnel observation, normally every four seconds. Automatic reconnect, cancellation, local device removal and **Sign out of account** cannot take over another account’s session. **Sign out and forget this device** can end another account’s connection when the window already showed it and the same session can still be verified. **Disconnect** can also release a saved rule or an unidentified session. When a session identifier is available, a change of connection or routes before the command invalidates that choice, even on the same desktop. The app checks the profile and active connection again before asking macOS to stop. While a session is starting or ending, it checks only the profile, unless the window had already identified the session. These checks, saving the rule and stopping the VPN are separate operations. A simultaneous change from another desktop, including through Screen Sharing, can still race a system operation. A rule saved before a change was detected can already be off. |
+| First Disconnect during a recovery | While the extension recovers a connection by itself, or just after its session or its routes changed, the first **Disconnect** can be refused, because the session it was meant for has changed. The session goes on: press **Disconnect** again. |
 | Stop outside the application while it is closed | The application does not look up an earlier refusal by itself at launch, so that an old error does not turn protection off: it reads the last error only after a status notification (whether macOS sends one at launch remains to be checked, see the [port status](porting-status.md#to-validate-on-a-mac)). Without the kill switch, a stop made while the application is not running is not seen by it. With the kill switch, the extension keeps refusing on-demand's attempts, and the application sees the stop at the first one made while it runs. In both cases the connection at launch is not refused, unless another VPN configuration was enabled meanwhile; one that resumes a session the application saw running is refused by the extension (see [on-demand restore](#on-demand-restore)). |
 | Stealth with the application closed for long | Only the application renews the access to the Stealth entries, which has an end date. When the Mac restarts, or the extension ends, after that date and before FuzeVPN was opened again, the extension replays the last access it received. If the server refuses it (not known yet, see the [port status](porting-status.md#to-validate-on-a-mac)), the attempts go on every 5 minutes and, with the kill switch, traffic stays blocked until FuzeVPN is opened, which can connect with a new access. **Open FuzeVPN at login** avoids the wait. |
 | Stages | macOS never reports the Windows stages <!-- unreported-stages -->`adapter_pending` and `routes_apply`<!-- /unreported-stages -->. `adapter_create`, for AmneziaWG only, means that the extension could not find or use the `utun` interface of the tunnel. |
@@ -832,9 +836,8 @@ connection in FuzeVPN asks to add it again.
 
 1. Disconnect.
 2. In the **macOS** section of the settings, choose **Uninstall network
-   extension**. The application turns on-demand off, stops the session,
-   removes the VPN configuration and asks macOS to deactivate the extension;
-   macOS may ask for confirmation. Once macOS accepts removal, FuzeVPN also
+   extension**. The application turns on-demand off, removes the VPN
+   configuration and asks macOS to deactivate the extension; macOS may ask for confirmation. Once macOS accepts removal, FuzeVPN also
    removes its login item. If the result includes a warning about opening at
    login, check **System Settings → General → Login Items** and turn off
    FuzeVPN there. FuzeVPN asks for the extension again only when you connect.

@@ -12,9 +12,9 @@
 FuzeVPN est un client VPN pour macOS 13 Ventura et versions ultérieures,
 distribué sous la forme d’une application universelle pour les Mac à puce
 Apple et les Mac Intel. Il prend en charge WireGuard, AmneziaWG, OpenVPN et le
-mode Stealth, avec une interface en 70 langues. La connexion au service
-FuzeVPN nécessite un compte FuzeVPN et un abonnement éligible. La publication
-de ce client n’inclut pas le serveur du service.
+mode Furtif (Stealth), avec une interface en 70 langues. La connexion au
+service FuzeVPN nécessite un compte FuzeVPN et un abonnement éligible. La
+publication de ce client n’inclut pas le serveur du service.
 
 L’application partage son interface Flutter avec
 [FuzeVPN pour Windows](https://github.com/FuzeVPN/windows-app). L’interface
@@ -29,8 +29,8 @@ diagnostics locaux.
 
 **Réglages → Connexion → Protocole VPN** propose **Automatique** (par défaut),
 **WireGuard**, **OpenVPN**, **AmneziaWG** lorsqu’un serveur le propose, et
-**Stealth**. Automatique essaie WireGuard direct, puis AmneziaWG, puis
-Stealth ; il s’arrête à la première connexion qui fonctionne et conserve le
+**Furtif**. Automatique essaie WireGuard direct, puis AmneziaWG, puis
+Furtif ; il s’arrête à la première connexion qui fonctionne et conserve le
 serveur choisi. Sur le même réseau et le même serveur, il essaie d’abord,
 pendant 24 heures au plus, le dernier protocole qui a fonctionné. OpenVPN se
 choisit manuellement. Le comportement est celui de Windows ;
@@ -72,6 +72,8 @@ sources Windows 1.4.7, avec ces différences :
 - le tunnel fractionné par domaine suit les réponses DNS comme sous Windows,
   mais atteint les domaines inclus par des adresses de substitution, en IPv4
   seulement ;
+- pas de réglages séparés pour la protection DNS et la protection WebRTC :
+  toutes deux suivent les routes du VPN ;
 - le kill switch repose sur le framework VPN de macOS ; la page
   [protection réseau](docs/network-protection.md) précise ce qu’il couvre.
 
