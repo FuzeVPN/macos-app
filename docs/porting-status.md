@@ -18,8 +18,8 @@ a first release, and the decisions that depend on the FuzeVPN API.
 
 ## How it has been checked
 
-The rows about the CI describe its runs on macOS. A change of the Dart, Swift,
-Go or Objective-C++ code has to pass them again before it reaches `main`.
+The rows about the CI describe its last run on macOS. Any change of the Dart,
+Swift, Go or Objective-C++ code has to pass them again.
 
 | Check | Result |
 | --- | --- |
@@ -843,7 +843,7 @@ with the kill switch, then without:
   seconds that the VPN was connected from another account and that its protection
   cannot be confirmed. The rule stays on
   (`scutil --nc show FuzeVPN`), and B's session comes back with the network;
-- the same blocked state, with a debug build whose saves fail: a **Disconnect**
+- the same state, with a debug build whose saves fail: a **Disconnect**
   by A, then the network again, without a user switch. The session of B that
   on-demand starts is ended within a few seconds. After a user switch to B, who
   connects, B's session stays. Again without a user switch, but with B logged in
