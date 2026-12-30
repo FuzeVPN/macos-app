@@ -174,8 +174,16 @@ func TestStealthSessionsFollowEachOther(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stopTestRelay(t, instance, guard, port)
+	// Xray already runs: change its outbound only while the manager has none.
+	manager := instance.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if err := manager.RemoveHandler(t.Context(), stealthOutboundTag); err != nil {
+		t.Fatal(err)
+	}
 	brief := &briefOutbound{Handler: guard.Handler, progress: make(chan struct{}, 1)}
 	guard.Handler = brief
+	if err := manager.AddHandler(t.Context(), guard); err != nil {
+		t.Fatal(err)
+	}
 	device := dialRelay(t, guard, port)
 	// The UDP queue can drop a burst before a busy receiver is scheduled.
 	// Pace short bursts by completions until the minimum has been exercised,
