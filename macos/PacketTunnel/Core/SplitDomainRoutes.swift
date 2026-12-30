@@ -79,7 +79,7 @@ final class SplitDomainRoutes {
     }
 
     /// Serial: the loop of a closed gate ends before the next one starts.
-    private let queue = DispatchQueue(label: "com.fuzevpn.mac.tunnel.domains", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.fuzevpn.app.tunnel.domains", qos: .userInitiated)
     private let lock = NSLock()
     /// The oldest first. Kept without a gate for the next tunnel of `scope`.
     private var learned: [IpPrefix] = []

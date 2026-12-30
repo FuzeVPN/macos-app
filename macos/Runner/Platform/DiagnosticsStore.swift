@@ -428,7 +428,7 @@ enum DiagnosticsModel {
 // MARK: - Key
 
 /// The AES-256 key of the queue: 32 random bytes in the data-protection
-/// Keychain (service `com.fuzevpn.mac.diagnostics-store`, account `v1`).
+/// Keychain (service `com.fuzevpn.app.diagnostics-store`, account `v1`).
 enum DiagnosticsKey {
     private static let item = KeychainItem(service: KeychainService.diagnosticsStore, account: "v1")
 

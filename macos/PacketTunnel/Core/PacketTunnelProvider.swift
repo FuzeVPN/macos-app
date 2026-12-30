@@ -26,10 +26,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, TunnelHost {
     let cancellation = ConnectCancellation()
     let drain = StandbyDrain()
     let pathObserver = PathObserver()
-    let workQueue = DispatchQueue(label: "com.fuzevpn.mac.tunnel.work", qos: .userInitiated)
-    let statusQueue = DispatchQueue(label: "com.fuzevpn.mac.tunnel.status", qos: .userInitiated,
+    let workQueue = DispatchQueue(label: "com.fuzevpn.app.tunnel.work", qos: .userInitiated)
+    let statusQueue = DispatchQueue(label: "com.fuzevpn.app.tunnel.status", qos: .userInitiated,
                                     attributes: .concurrent)
-    private let settingsQueue = DispatchQueue(label: "com.fuzevpn.mac.tunnel.settings", qos: .userInitiated)
+    private let settingsQueue = DispatchQueue(label: "com.fuzevpn.app.tunnel.settings", qos: .userInitiated)
 
     // Created once in init, after super.init (they refer to the provider).
     private(set) var resolver: DirectResolver!

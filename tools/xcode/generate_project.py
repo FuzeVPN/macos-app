@@ -35,7 +35,7 @@ OUTPUT = MACOS / "Runner.xcodeproj" / "project.pbxproj"
 SCHEME = MACOS / "Runner.xcodeproj" / "xcshareddata" / "xcschemes" / "Runner.xcscheme"
 
 APP_PRODUCT = "FuzeVPN.app"
-EXTENSION_PRODUCT = "com.fuzevpn.mac.tunnel.systemextension"
+EXTENSION_PRODUCT = "com.fuzevpn.app.tunnel.systemextension"
 
 SOURCE_SUFFIXES = {
     ".swift": "sourcecode.swift",
@@ -752,7 +752,7 @@ def build() -> str:
             "CURRENT_PROJECT_VERSION": "1",
             "GENERATE_INFOPLIST_FILE": "YES",
             "MARKETING_VERSION": "1.0",
-            "PRODUCT_BUNDLE_IDENTIFIER": "com.fuzevpn.mac.RunnerTests",
+            "PRODUCT_BUNDLE_IDENTIFIER": "com.fuzevpn.app.RunnerTests",
             "PRODUCT_NAME": "$(TARGET_NAME)",
             "SWIFT_VERSION": "5.0",
             "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/FuzeVPN.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/FuzeVPN",
@@ -770,7 +770,7 @@ def build() -> str:
             "GENERATE_INFOPLIST_FILE": "YES",
             "INFOPLIST_FILE": "",
             "MARKETING_VERSION": "1.0",
-            "PRODUCT_BUNDLE_IDENTIFIER": "com.fuzevpn.mac.TunnelTests",
+            "PRODUCT_BUNDLE_IDENTIFIER": "com.fuzevpn.app.TunnelTests",
             "PRODUCT_MODULE_NAME": "TunnelTests",
             "PRODUCT_NAME": "TunnelTests",
             "PROVISIONING_PROFILE_SPECIFIER": "",

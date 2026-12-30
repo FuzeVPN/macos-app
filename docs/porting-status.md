@@ -46,13 +46,13 @@ the unified log:
 
 ```sh
 sudo tcpdump -ni en0 not arp and not port 67 and not port 68
-log stream --info --predicate 'subsystem BEGINSWITH "com.fuzevpn.mac"'
+log stream --info --predicate 'subsystem BEGINSWITH "com.fuzevpn.app"'
 ```
 
 To end the extension without the application, as a crash does:
 
 ```sh
-sudo pkill -9 -f com.fuzevpn.mac.tunnel
+sudo pkill -9 -f com.fuzevpn.app.tunnel
 ```
 
 ### 1. Build and development signing
@@ -197,7 +197,7 @@ any traffic.
   Disconnect/Connect cycles and after the previous test, run:
 
   ```sh
-  sudo lsof -nP -p "$(pgrep -d, -f com.fuzevpn.mac.tunnel)" | grep utun_control
+  sudo lsof -nP -p "$(pgrep -d, -f com.fuzevpn.app.tunnel)" | grep utun_control
   ```
 
   The extension must show one unit, or two (the engine's duplicate descriptor)
@@ -361,9 +361,9 @@ physical interface:
   change; if saving it off while the session runs restarts the session or fails,
   remove it from the release.
 - Freeze the extension while connected (`sudo pkill -STOP -f
-  com.fuzevpn.mac.tunnel`), wait until the window says that the state can no
+  com.fuzevpn.app.tunnel`), wait until the window says that the state can no
   longer be confirmed, then click **Disconnect**, which fails. Let the extension
-  run again (`sudo pkill -CONT -f com.fuzevpn.mac.tunnel`), or let macOS end it:
+  run again (`sudo pkill -CONT -f com.fuzevpn.app.tunnel`), or let macOS end it:
   within 10 seconds the window shows the real state, disconnected, blocked or
   connected, and never an interruption that the user did not cause. Note how
   long macOS takes to end the session.

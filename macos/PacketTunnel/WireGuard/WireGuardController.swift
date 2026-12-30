@@ -109,7 +109,7 @@ final class WireGuardController: EngineController {
     let services: WireGuardServices
 
     let lock = NSLock()
-    let runtimeQueue = DispatchQueue(label: "com.fuzevpn.mac.tunnel.wireguard.runtime", qos: .utility)
+    let runtimeQueue = DispatchQueue(label: "com.fuzevpn.app.tunnel.wireguard.runtime", qos: .utility)
     /// Serializes the path updates of the relay and of the tunnel: each reads
     /// the interface while holding it, so that the last update applies the
     /// latest path.

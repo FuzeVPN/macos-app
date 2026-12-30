@@ -16,7 +16,7 @@ final class StandbyDrain {
     /// Bound of one read burst, so that the queue stays responsive.
     private static let burst = 512
 
-    private let queue = DispatchQueue(label: "com.fuzevpn.mac.tunnel.drain", qos: .utility)
+    private let queue = DispatchQueue(label: "com.fuzevpn.app.tunnel.drain", qos: .utility)
     private let buffer: UnsafeMutableRawPointer
     private var source: DispatchSourceRead?
     private var descriptor: Int32 = -1

@@ -10,7 +10,7 @@ import os
 
 /// Loggers of the extension. Messages carry fixed identifiers only.
 enum TunnelLog {
-    static let subsystem = "com.fuzevpn.mac.tunnel"
+    static let subsystem = "com.fuzevpn.app.tunnel"
     static let provider = Logger(subsystem: subsystem, category: "provider")
     static let engine = Logger(subsystem: subsystem, category: "engine")
     static let wireguard = Logger(subsystem: subsystem, category: "wireguard")

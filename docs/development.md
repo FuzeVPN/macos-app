@@ -225,8 +225,8 @@ included:
    `Signing.local.xcconfig.example` (it is ignored by Git). For daily work
    set `FUZE_SIGNING = development` with an **Apple Development** identity
    and development provisioning profiles that include the Network Extension
-   (Packet Tunnel) and System Extension capabilities, for `com.fuzevpn.mac`
-   and `com.fuzevpn.mac.tunnel` under your team. Development profiles grant
+   (Packet Tunnel) and System Extension capabilities, for `com.fuzevpn.app`
+   and `com.fuzevpn.app.tunnel` under your team. Development profiles grant
    `packet-tunnel-provider`, which `Runner/Development.entitlements` and
    `PacketTunnel/PacketTunnel-Development.entitlements` request; the
    Developer ID files request `packet-tunnel-provider-systemextension`.

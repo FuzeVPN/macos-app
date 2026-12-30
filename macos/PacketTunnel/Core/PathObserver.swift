@@ -45,7 +45,7 @@ final class PathObserver {
 
     /// Created by each start(): a cancelled monitor never runs again.
     private var monitor: NWPathMonitor?
-    private let queue = DispatchQueue(label: "com.fuzevpn.mac.tunnel.path")
+    private let queue = DispatchQueue(label: "com.fuzevpn.app.tunnel.path")
     private let lock = NSLock()
     private var state = State()
     private var interface: NWInterface?
@@ -176,7 +176,7 @@ final class PathObserver {
             release: { Unmanaged<Link>.fromOpaque($0).release() },
             copyDescription: nil)
         let created = withExtendedLifetime(link) {
-            SCDynamicStoreCreate(nil, "com.fuzevpn.mac.tunnel.path" as CFString, { _, _, info in
+            SCDynamicStoreCreate(nil, "com.fuzevpn.app.tunnel.path" as CFString, { _, _, info in
                 guard let info = info else { return }
                 Unmanaged<Link>.fromOpaque(info).takeUnretainedValue().observer?.scheduleAddressCheck()
             }, &context)

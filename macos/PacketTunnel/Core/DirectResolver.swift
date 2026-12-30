@@ -139,7 +139,7 @@ final class DirectResolver {
         let patterns = ["State:/Network/Service/[^/]+/IPv[46]", "State:/Network/Service/[^/]+/DNS",
                         "Setup:/Network/Service/[^/]+/DNS"]
         guard if_nametoindex(path.interfaceName) == path.interfaceIndex,
-              let store = SCDynamicStoreCreate(nil, "com.fuzevpn.mac.tunnel.dns" as CFString, nil, nil),
+              let store = SCDynamicStoreCreate(nil, "com.fuzevpn.app.tunnel.dns" as CFString, nil, nil),
               let records = SCDynamicStoreCopyMultiple(store, nil, patterns as CFArray)
                 as? [String: [String: Any]] else { return nil }
         return serviceResolvers(interfaceName: path.interfaceName, records: records)

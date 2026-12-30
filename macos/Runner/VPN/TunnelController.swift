@@ -948,7 +948,7 @@ final class TunnelController {
            !value.isEmpty, !value.contains("$(") {
             return value
         }
-        return (Bundle.main.bundleIdentifier ?? "com.fuzevpn.mac") + ".tunnel"
+        return (Bundle.main.bundleIdentifier ?? "com.fuzevpn.app") + ".tunnel"
     }()
 
     enum Timeout {
@@ -1009,7 +1009,7 @@ final class TunnelController {
         case failed(TunnelError, trusted: Bool)
     }
 
-    private let log = Logger(subsystem: "com.fuzevpn.mac", category: "tunnel")
+    private let log = Logger(subsystem: "com.fuzevpn.app", category: "tunnel")
 
     // Main-queue state.
     private var manager: NETunnelProviderManager?

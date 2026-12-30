@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //
 // `com.fuzevpn/secure_store`: the Dart secure store, one data-protection
-// Keychain item per key (service `com.fuzevpn.mac.secure-store`, account =
+// Keychain item per key (service `com.fuzevpn.app.secure-store`, account =
 // key). Same contract as the Windows `secure_store_channel.cpp`: fixed key
 // list, String values, `null` for an absent value, the same error codes and
 // messages. Keychain calls run in FIFO order on one serial queue, which Dart

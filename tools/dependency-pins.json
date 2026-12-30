@@ -447,8 +447,8 @@
       "arm64",
       "x86_64"
     ],
-    "bundle_identifier": "com.fuzevpn.mac",
-    "tunnel_bundle_identifier": "com.fuzevpn.mac.tunnel",
+    "bundle_identifier": "com.fuzevpn.app",
+    "tunnel_bundle_identifier": "com.fuzevpn.app.tunnel",
     "app_name": "FuzeVPN"
   },
   "tray_manager_upstream": {

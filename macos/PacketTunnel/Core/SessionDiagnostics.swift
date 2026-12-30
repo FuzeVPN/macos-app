@@ -314,7 +314,7 @@ extension PacketTunnelProvider {
     }
 
     private static func dynamicStoreValue(_ key: String) -> [String: Any]? {
-        guard let store = SCDynamicStoreCreate(nil, "com.fuzevpn.mac.tunnel.diagnostics" as CFString, nil, nil) else {
+        guard let store = SCDynamicStoreCreate(nil, "com.fuzevpn.app.tunnel.diagnostics" as CFString, nil, nil) else {
             return nil
         }
         return SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any]

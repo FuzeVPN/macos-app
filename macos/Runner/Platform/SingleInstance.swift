@@ -37,7 +37,7 @@ final class SingleInstance {
             state = .failed
             return state
         }
-        let directory = support.appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.fuzevpn.mac",
+        let directory = support.appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.fuzevpn.app",
                                                        isDirectory: true)
         do {
             try FileManager.default.createDirectory(

@@ -28,10 +28,10 @@ stays in the trace file and is left out of the diagnostic.
 
 | Trace | Location |
 | --- | --- |
-| Application trace | `~/Library/Containers/com.fuzevpn.mac/Data/Library/Logs/FuzeVPN/diagnostic.log` (the application is sandboxed; `~/Library/Logs/FuzeVPN/` inside its container), private to the account, rotated at a bounded size |
-| Native trace mirror | `~/Library/Containers/com.fuzevpn.mac/Data/Library/Application Support/FuzeVPN/native_diagnostic.log` (0600) |
+| Application trace | `~/Library/Containers/com.fuzevpn.app/Data/Library/Logs/FuzeVPN/diagnostic.log` (the application is sandboxed; `~/Library/Logs/FuzeVPN/` inside its container), private to the account, rotated at a bounded size |
+| Native trace mirror | `~/Library/Containers/com.fuzevpn.app/Data/Library/Application Support/FuzeVPN/native_diagnostic.log` (0600) |
 | Network extension trace | inside the extension's root-only container; the application reads its tail through the `session.trace` request and keeps the mirror above, so a diagnostic still works when the extension is down. The mirror is refreshed when a diagnostic is collected, when a session comes up and before the application stops one, a failed connection included |
-| Pending diagnostics store | `~/Library/Containers/com.fuzevpn.mac/Data/Library/Application Support/FuzeVPN/DiagnosticsPending/`, AES-GCM encrypted with a key kept in the Keychain |
+| Pending diagnostics store | `~/Library/Containers/com.fuzevpn.app/Data/Library/Application Support/FuzeVPN/DiagnosticsPending/`, AES-GCM encrypted with a key kept in the Keychain |
 
 The native trace keeps at most 64 KiB and 128 events, in a closed vocabulary,
 `NativeTraceVocabulary` (`macos/Shared/TunnelIPC.swift`): free text, paths and
@@ -210,12 +210,12 @@ Windows converts them to the version-1 words before sending.
 ## System logs
 
 The application and the extension also write to the unified log, without
-secrets or addresses, under the subsystems `com.fuzevpn.mac` and
-`com.fuzevpn.mac.tunnel`:
+secrets or addresses, under the subsystems `com.fuzevpn.app` and
+`com.fuzevpn.app.tunnel`:
 
 ```sh
-log show --last 30m --info --predicate 'subsystem BEGINSWITH "com.fuzevpn.mac"'
-log stream --info --predicate 'subsystem == "com.fuzevpn.mac.tunnel"'
+log show --last 30m --info --predicate 'subsystem BEGINSWITH "com.fuzevpn.app"'
+log stream --info --predicate 'subsystem == "com.fuzevpn.app.tunnel"'
 ```
 
 System extension and VPN configuration events come from macOS itself:

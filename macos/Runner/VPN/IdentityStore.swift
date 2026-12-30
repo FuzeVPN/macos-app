@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //
 // Engine identities of the current macOS user, in the data-protection
-// Keychain (service com.fuzevpn.mac.identity, this device only, never
+// Keychain (service com.fuzevpn.app.identity, this device only, never
 // synchronized). Windows keeps the same values in DPAPI CurrentUser files
 // (wireguard_tunnel.cpp, openvpn_core_module.cpp); the record semantics are
 // the same:
@@ -26,7 +26,7 @@ import Security
 // MARK: - Keychain
 
 enum IdentityKeychain {
-    static let service = "com.fuzevpn.mac.identity"
+    static let service = "com.fuzevpn.app.identity"
 
     enum ReadResult {
         case found(Data)

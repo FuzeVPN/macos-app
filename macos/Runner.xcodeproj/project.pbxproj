@@ -116,7 +116,7 @@
 		B31D40845C3B484A6C6833CE /* StandardValues.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B63842CE2EAB8CB4AB75B6A /* StandardValues.swift */; };
 		B421896BD276444883A90AA0 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D71420FCB1A6646A8FCB0F64 /* NetworkExtension.framework */; };
 		B455B83DAEFBCB6D8CADC99D /* VpnActivityObserver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 991FB83B05ABEBCFAED212B2 /* VpnActivityObserver.swift */; };
-		B56D874D80E80B0282AA2DFF /* com.fuzevpn.mac.tunnel.systemextension in Embed System Extensions */ = {isa = PBXBuildFile; fileRef = 1E9D37E71E041623F3F6A725 /* com.fuzevpn.mac.tunnel.systemextension */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B56D874D80E80B0282AA2DFF /* com.fuzevpn.app.tunnel.systemextension in Embed System Extensions */ = {isa = PBXBuildFile; fileRef = 1E9D37E71E041623F3F6A725 /* com.fuzevpn.app.tunnel.systemextension */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		B660EF9C2EC825516B05E12C /* CSRBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65D4F82A63826702D38F71D8 /* CSRBuilder.swift */; };
 		B84358D02FCB394C1F73EF38 /* TunnelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBFE5BB7E74E7AB3AC3B2BD5 /* TunnelController.swift */; };
 		B9B5077DE8154C5EFBCD480A /* OpenVpnController.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBEE23C1E56626D1A296E451 /* OpenVpnController.swift */; };
@@ -189,7 +189,7 @@
 			dstSubfolderSpec = 16;
 			name = "Embed System Extensions";
 			files = (
-				B56D874D80E80B0282AA2DFF /* com.fuzevpn.mac.tunnel.systemextension in Embed System Extensions */,
+				B56D874D80E80B0282AA2DFF /* com.fuzevpn.app.tunnel.systemextension in Embed System Extensions */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -218,7 +218,7 @@
 		185E95708413B0963D8AF574 /* FZOpenVPNClient.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = FZOpenVPNClient.mm; sourceTree = "<group>"; };
 		1C38C5D46AD5FEA6BD9CBA47 /* PacketTunnel-Development.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "PacketTunnel-Development.entitlements"; sourceTree = "<group>"; };
 		1D0B3A23397D42B0A4EF1627 /* libresolv.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libresolv.tbd; path = usr/lib/libresolv.tbd; sourceTree = SDKROOT; };
-		1E9D37E71E041623F3F6A725 /* com.fuzevpn.mac.tunnel.systemextension */ = {isa = PBXFileReference; explicitFileType = "wrapper.system-extension"; includeInIndex = 0; path = com.fuzevpn.mac.tunnel.systemextension; sourceTree = BUILT_PRODUCTS_DIR; };
+		1E9D37E71E041623F3F6A725 /* com.fuzevpn.app.tunnel.systemextension */ = {isa = PBXFileReference; explicitFileType = "wrapper.system-extension"; includeInIndex = 0; path = com.fuzevpn.app.tunnel.systemextension; sourceTree = BUILT_PRODUCTS_DIR; };
 		224D92B161712AE9C6BB37FD /* SessionDiagnostics.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SessionDiagnostics.swift; sourceTree = "<group>"; };
 		277216D2F84332CB9260154C /* FZOpenVPNProfile.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = FZOpenVPNProfile.hpp; sourceTree = "<group>"; };
 		2CFBD74B2D5D253D33D595B0 /* NotificationPresenter.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = NotificationPresenter.swift; sourceTree = "<group>"; };
@@ -412,7 +412,7 @@
 			children = (
 				33CC10ED2044A3C60003C045 /* FuzeVPN.app */,
 				331C80D5294CF71000263BE5 /* RunnerTests.xctest */,
-				1E9D37E71E041623F3F6A725 /* com.fuzevpn.mac.tunnel.systemextension */,
+				1E9D37E71E041623F3F6A725 /* com.fuzevpn.app.tunnel.systemextension */,
 				F157FE75AC98A3D7CAEC60B4 /* TunnelTests.xctest */,
 			);
 			name = Products;
@@ -652,7 +652,7 @@
 			);
 			name = PacketTunnel;
 			productName = PacketTunnel;
-			productReference = 1E9D37E71E041623F3F6A725 /* com.fuzevpn.mac.tunnel.systemextension */;
+			productReference = 1E9D37E71E041623F3F6A725 /* com.fuzevpn.app.tunnel.systemextension */;
 			productType = "com.apple.product-type.system-extension";
 		};
 		1434DDC8A761C340ED8A873E /* TunnelTests */ = {
@@ -1060,7 +1060,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "";
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.fuzevpn.mac.TunnelTests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.fuzevpn.app.TunnelTests;
 				PRODUCT_MODULE_NAME = TunnelTests;
 				PRODUCT_NAME = TunnelTests;
 				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -1075,7 +1075,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.fuzevpn.mac.RunnerTests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.fuzevpn.app.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/FuzeVPN.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/FuzeVPN";
@@ -1089,7 +1089,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.fuzevpn.mac.RunnerTests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.fuzevpn.app.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/FuzeVPN.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/FuzeVPN";
@@ -1103,7 +1103,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.fuzevpn.mac.RunnerTests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.fuzevpn.app.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/FuzeVPN.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/FuzeVPN";
@@ -1358,7 +1358,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "";
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.fuzevpn.mac.TunnelTests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.fuzevpn.app.TunnelTests;
 				PRODUCT_MODULE_NAME = TunnelTests;
 				PRODUCT_NAME = TunnelTests;
 				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -1376,7 +1376,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "";
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.fuzevpn.mac.TunnelTests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.fuzevpn.app.TunnelTests;
 				PRODUCT_MODULE_NAME = TunnelTests;
 				PRODUCT_NAME = TunnelTests;
 				PROVISIONING_PROFILE_SPECIFIER = "";

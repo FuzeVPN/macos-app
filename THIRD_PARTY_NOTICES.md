@@ -9,7 +9,7 @@ The public source repository applies MPL-2.0 to FuzeVPN-authored material only.
 Third-party material retains its original licence; see `LICENSING.md` for the
 source-repository scope and trademark policy.
 
-The network extension (`com.fuzevpn.mac.tunnel.systemextension`) links every
+The network extension (`com.fuzevpn.app.tunnel.systemextension`) links every
 engine statically: no third-party dynamic library, driver or kernel extension
 is installed.
 

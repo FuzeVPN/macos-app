@@ -25,7 +25,7 @@ final class OpenVpnChannel {
     private static var registered: [AnyObject] = []
 
     private let controller = TunnelController.shared
-    private let log = Logger(subsystem: "com.fuzevpn.mac", category: "openvpn")
+    private let log = Logger(subsystem: "com.fuzevpn.app", category: "openvpn")
 
     /// The active identity was replaced or deleted since the last successful
     /// import (GetCsr's `reconnect_cache.reset()`): the extension's reconnect

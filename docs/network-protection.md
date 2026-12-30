@@ -830,7 +830,7 @@ connection in FuzeVPN asks to add it again.
    systemextensionsctl list
    ```
 
-   The FuzeVPN extension is listed as `com.fuzevpn.mac.tunnel` with its state
+   The FuzeVPN extension is listed as `com.fuzevpn.app.tunnel` with its state
    (for example `[activated enabled]` or `[activated waiting for user]`).
 
 ## Removing FuzeVPN
@@ -862,6 +862,6 @@ It offers **Disconnect**, which gives the network back without the extension
 and without an account.
 
 Developers with system extension developer mode can also run
-`systemextensionsctl uninstall <Team ID> com.fuzevpn.mac.tunnel`; on a normal
+`systemextensionsctl uninstall <Team ID> com.fuzevpn.app.tunnel`; on a normal
 Mac this command requires System Integrity Protection to be disabled, so use
 the steps above instead.

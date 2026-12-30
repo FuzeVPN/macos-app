@@ -9,7 +9,7 @@ the reference everywhere else.
 ```
 FuzeVPN.app (user, sandboxed)                      root, sandboxed
 +--------------------------------------+          +-----------------------------------+
-| Flutter interface (lib/)             |          | com.fuzevpn.mac.tunnel            |
+| Flutter interface (lib/)             |          | com.fuzevpn.app.tunnel            |
 |   method channels                    |          |   .systemextension                |
 | Runner (macos/Runner, Swift)         |  start   | FuzeTunnel.PacketTunnelProvider   |
 |   VPN/       TunnelController,       | -------> |   Core/      session, routes,     |
@@ -26,11 +26,11 @@ FuzeVPN.app (user, sandboxed)                      root, sandboxed
 
 | Item | Value |
 | --- | --- |
-| Application | `FuzeVPN.app`, bundle identifier `com.fuzevpn.mac`, macOS 13.0 or later, universal (arm64 and x86_64) |
-| Network extension | `Contents/Library/SystemExtensions/com.fuzevpn.mac.tunnel.systemextension`, bundle identifier `com.fuzevpn.mac.tunnel`, Swift module `FuzeTunnel`, principal class `FuzeTunnel.PacketTunnelProvider` |
-| Application group | `<Team ID>.com.fuzevpn.mac`, used only for the extension's Mach service name; no shared container |
-| Keychain (application only) | data-protection keychain, `AfterFirstUnlockThisDeviceOnly`, never synchronized: `com.fuzevpn.mac.secure-store` (Dart secure store), `com.fuzevpn.mac.identity` (engine identities) |
-| Unified logging | subsystems `com.fuzevpn.mac` (application) and `com.fuzevpn.mac.tunnel` (extension); no secret or address is ever logged |
+| Application | `FuzeVPN.app`, bundle identifier `com.fuzevpn.app`, macOS 13.0 or later, universal (arm64 and x86_64) |
+| Network extension | `Contents/Library/SystemExtensions/com.fuzevpn.app.tunnel.systemextension`, bundle identifier `com.fuzevpn.app.tunnel`, Swift module `FuzeTunnel`, principal class `FuzeTunnel.PacketTunnelProvider` |
+| Application group | `<Team ID>.com.fuzevpn.app`, used only for the extension's Mach service name; no shared container |
+| Keychain (application only) | data-protection keychain, `AfterFirstUnlockThisDeviceOnly`, never synchronized: `com.fuzevpn.app.secure-store` (Dart secure store), `com.fuzevpn.app.identity` (engine identities) |
+| Unified logging | subsystems `com.fuzevpn.app` (application) and `com.fuzevpn.app.tunnel` (extension); no secret or address is ever logged |
 | VPN configuration | one `NETunnelProviderManager` named **FuzeVPN** |
 
 Both bundles use the hardened runtime and the App Sandbox. The application

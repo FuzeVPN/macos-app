@@ -181,7 +181,7 @@ build_revision="$(git -C "$root" rev-parse HEAD)"
 team=ABCDE12345
 certificate="$("$python" -I -c 'import hashlib; print(hashlib.sha1(b"certificate in use").hexdigest().upper())')"
 renewed="$(printf '%040d' 1)"
-extension=Contents/Library/SystemExtensions/com.fuzevpn.mac.tunnel.systemextension
+extension=Contents/Library/SystemExtensions/com.fuzevpn.app.tunnel.systemextension
 
 # write_plist <file> <Python expression>
 write_plist() {
@@ -208,14 +208,14 @@ make_application() {
   ln -s A "$frameworks/FlutterMacOS.framework/Versions/Current"
   ln -s Versions/Current/FlutterMacOS "$frameworks/FlutterMacOS.framework/FlutterMacOS"
   make_binary "$app/Contents/MacOS/FuzeVPN" "$intel"
-  make_binary "$app/$extension/Contents/MacOS/com.fuzevpn.mac.tunnel" "$intel"
-  chmod 755 "$app/Contents/MacOS/FuzeVPN" "$app/$extension/Contents/MacOS/com.fuzevpn.mac.tunnel"
-  write_plist "$app/Contents/Info.plist" "{'CFBundleIdentifier': 'com.fuzevpn.mac', 'CFBundleExecutable': 'FuzeVPN',
+  make_binary "$app/$extension/Contents/MacOS/com.fuzevpn.app.tunnel" "$intel"
+  chmod 755 "$app/Contents/MacOS/FuzeVPN" "$app/$extension/Contents/MacOS/com.fuzevpn.app.tunnel"
+  write_plist "$app/Contents/Info.plist" "{'CFBundleIdentifier': 'com.fuzevpn.app', 'CFBundleExecutable': 'FuzeVPN',
     'CFBundleShortVersionString': '$version', 'CFBundleVersion': '$build_number', 'LSMinimumSystemVersion': '13.0',
     'FuzeBuildRevision': '$build_revision'}"
-  write_plist "$app/$extension/Contents/Info.plist" "{'CFBundleIdentifier': 'com.fuzevpn.mac.tunnel',
-    'CFBundleExecutable': 'com.fuzevpn.mac.tunnel', 'CFBundleShortVersionString': '$version', 'CFBundleVersion': '$build_number',
-    'FuzeOpenVpnEnabled': 'YES', 'NetworkExtension': {'NEMachServiceName': '.com.fuzevpn.mac.tunnel', 'NEProviderClasses': {
+  write_plist "$app/$extension/Contents/Info.plist" "{'CFBundleIdentifier': 'com.fuzevpn.app.tunnel',
+    'CFBundleExecutable': 'com.fuzevpn.app.tunnel', 'CFBundleShortVersionString': '$version', 'CFBundleVersion': '$build_number',
+    'FuzeOpenVpnEnabled': 'YES', 'NetworkExtension': {'NEMachServiceName': '.com.fuzevpn.app.tunnel', 'NEProviderClasses': {
       'com.apple.networkextension.packet-tunnel': 'FuzeTunnel.PacketTunnelProvider'}}}"
 }
 
@@ -224,7 +224,7 @@ make_application() {
 cat > "$work/bin/sign-as-xcode" <<STUB
 #!/usr/bin/env bash
 set -euo pipefail
-PlistBuddy -c 'Set :NetworkExtension:NEMachServiceName $team.com.fuzevpn.mac.tunnel' "\$1/$extension/Contents/Info.plist"
+PlistBuddy -c 'Set :NetworkExtension:NEMachServiceName $team.com.fuzevpn.app.tunnel' "\$1/$extension/Contents/Info.plist"
 for bundle in "\$1/$extension" "\$1"; do
   identifier="\$(plutil -extract CFBundleIdentifier raw -o - "\$bundle/Contents/Info.plist")"
   cp "$work/\$identifier.profile" "\$bundle/Contents/embedded.provisionprofile"
@@ -243,16 +243,16 @@ make_profile() {
       'com.apple.developer.networking.networkextension': ['packet-tunnel-provider-systemextension', 'dns-proxy-systemextension']}})"
 }
 
-for identifier in com.fuzevpn.mac com.fuzevpn.mac.tunnel; do
+for identifier in com.fuzevpn.app com.fuzevpn.app.tunnel; do
   make_profile "$work/$identifier.profile" "$identifier"
   write_plist "$work/$identifier.entitlements" "{'com.apple.application-identifier': '$team.$identifier',
     'com.apple.developer.team-identifier': '$team',
     'com.apple.security.app-sandbox': True, 'com.apple.security.network.client': True,
     'com.apple.security.network.server': True, 'com.apple.security.get-task-allow': True,
-    'com.apple.security.application-groups': ['$team.com.fuzevpn.mac'],
+    'com.apple.security.application-groups': ['$team.com.fuzevpn.app'],
     'com.apple.developer.networking.networkextension': ['packet-tunnel-provider-systemextension'],
-    **({'keychain-access-groups': ['$team.com.fuzevpn.mac'], 'com.apple.developer.system-extension.install': True}
-       if '$identifier' == 'com.fuzevpn.mac' else {})}"
+    **({'keychain-access-groups': ['$team.com.fuzevpn.app'], 'com.apple.developer.system-extension.install': True}
+       if '$identifier' == 'com.fuzevpn.app' else {})}"
 done
 
 export FAKE_BUILT="$work/built/FuzeVPN.app"
@@ -272,7 +272,7 @@ check_bundle() { bash "$root/tools/check-bundle.sh" "$work/FuzeVPN.app" "$@"; }
 start "The application and tunnel must both be executable after a transfer"
 make_application "$work"
 for program in "$work/FuzeVPN.app/Contents/MacOS/FuzeVPN" \
-    "$work/FuzeVPN.app/$extension/Contents/MacOS/com.fuzevpn.mac.tunnel"; do
+    "$work/FuzeVPN.app/$extension/Contents/MacOS/com.fuzevpn.app.tunnel"; do
   chmod 644 "$program"
   stops_with "missing execute permission on" check_bundle
   stops_with "missing execute permission on" check_bundle --signed
@@ -593,8 +593,8 @@ sign() {
 prepare() {
   start "$1"
   make_application "$unsigned"
-  make_profile "$work/profiles/PROFILE_APP" com.fuzevpn.mac
-  make_profile "$work/profiles/PROFILE_TUNNEL" com.fuzevpn.mac.tunnel
+  make_profile "$work/profiles/PROFILE_APP" com.fuzevpn.app
+  make_profile "$work/profiles/PROFILE_TUNNEL" com.fuzevpn.app.tunnel
   # security also lists the expired certificate that this one renews.
   cat > "$FAKE_STATE/identities" <<IDENTITIES
 Policy: Code Signing
@@ -622,10 +622,10 @@ app="$unsigned/FuzeVPN.app"
 cmp -s "$work/profiles/PROFILE_APP" "$app/Contents/embedded.provisionprofile" || fail "no application profile"
 cmp -s "$work/profiles/PROFILE_TUNNEL" "$app/$extension/Contents/embedded.provisionprofile" || fail "no extension profile"
 [[ "$(PlistBuddy -c 'Print :NetworkExtension:NEMachServiceName' "$app/$extension/Contents/Info.plist")" \
-  == "$team.com.fuzevpn.mac.tunnel" ]] || fail "the Mach service does not name the team"
+  == "$team.com.fuzevpn.app.tunnel" ]] || fail "the Mach service does not name the team"
 expect_calls 4 "codesign --force --sign $certificate --timestamp --options runtime"
 codesign --display --entitlements - --xml "$app" > "$work/entitlements"
-grep -qF "<string>$team.com.fuzevpn.mac</string>" "$work/entitlements" || fail "the entitlements do not name the team"
+grep -qF "<string>$team.com.fuzevpn.app</string>" "$work/entitlements" || fail "the entitlements do not name the team"
 grep -qF 'com.apple.application-identifier' "$work/entitlements" || fail "no application identifier"
 if grep -qF '$(' "$work/entitlements"; then fail "build settings are left in the entitlements"; fi
 
@@ -637,15 +637,15 @@ refuses() {
   grep -qF "the provisioning profile $3 cannot be used" "$work/output" || fail "the message does not name $3"
   expect_calls 0 'codesign --force'
 }
-refuses "An expired profile is refused before signing" "it expired on 2020" PROFILE_TUNNEL com.fuzevpn.mac.tunnel \
+refuses "An expired profile is refused before signing" "it expired on 2020" PROFILE_TUNNEL com.fuzevpn.app.tunnel \
   "profile.update(ExpirationDate=datetime.datetime(2020, 1, 1))"
-refuses "Exchanged profiles are refused before signing" "not for com.fuzevpn.mac" PROFILE_APP com.fuzevpn.mac.tunnel ""
+refuses "Exchanged profiles are refused before signing" "not for com.fuzevpn.app" PROFILE_APP com.fuzevpn.app.tunnel ""
 refuses "A profile without the certificate is refused before signing" "does not hold the signing certificate" \
-  PROFILE_APP com.fuzevpn.mac "profile.update(DeveloperCertificates=[b'certificate it renews'])"
+  PROFILE_APP com.fuzevpn.app "profile.update(DeveloperCertificates=[b'certificate it renews'])"
 refuses "A development profile is refused before signing" "is a development profile" \
-  PROFILE_APP com.fuzevpn.mac "profile.update(ProvisionedDevices=['this Mac'])"
+  PROFILE_APP com.fuzevpn.app "profile.update(ProvisionedDevices=['this Mac'])"
 refuses "A profile without a capability is refused before signing" \
-  "does not grant com.apple.developer.networking.networkextension" PROFILE_TUNNEL com.fuzevpn.mac.tunnel \
+  "does not grant com.apple.developer.networking.networkextension" PROFILE_TUNNEL com.fuzevpn.app.tunnel \
   "profile['Entitlements'].pop('com.apple.developer.networking.networkextension')"
 
 prepare "A secret that is not a profile is refused before signing"
@@ -680,11 +680,11 @@ app_signature="$app/.signature"
 tunnel_signature="$app/$extension/.signature"
 cp "$app_signature" "$work/app.signature"
 cp "$tunnel_signature" "$work/tunnel.signature"
-PlistBuddy -c "Set :com.apple.application-identifier $team.com.fuzevpn.mac.tunnel" "$app_signature"
-PlistBuddy -c "Set :com.apple.application-identifier $team.com.fuzevpn.mac" "$tunnel_signature"
-stops_with "com.fuzevpn.mac has an incorrect signed entitlement: com.apple.application-identifier" notarize
+PlistBuddy -c "Set :com.apple.application-identifier $team.com.fuzevpn.app.tunnel" "$app_signature"
+PlistBuddy -c "Set :com.apple.application-identifier $team.com.fuzevpn.app" "$tunnel_signature"
+stops_with "com.fuzevpn.app has an incorrect signed entitlement: com.apple.application-identifier" notarize
 cp "$work/app.signature" "$app_signature"
-stops_with "com.fuzevpn.mac.tunnel has an incorrect signed entitlement: com.apple.application-identifier" notarize
+stops_with "com.fuzevpn.app.tunnel has an incorrect signed entitlement: com.apple.application-identifier" notarize
 cp "$work/tunnel.signature" "$tunnel_signature"
 
 wrong_entitlement() {
@@ -704,7 +704,7 @@ wrong_entitlement "$app_signature" com.apple.developer.system-extension.install 
 wrong_entitlement "$app_signature" com.apple.developer.system-extension.install 1
 wrong_entitlement "$app_signature" keychain-access-groups '["wrong"]'
 wrong_entitlement "$tunnel_signature" com.apple.developer.team-identifier '"ABCDE54321"'
-wrong_entitlement "$tunnel_signature" com.apple.security.application-groups "\"$team.com.fuzevpn.mac\""
+wrong_entitlement "$tunnel_signature" com.apple.security.application-groups "\"$team.com.fuzevpn.app\""
 wrong_entitlement "$tunnel_signature" com.apple.developer.networking.networkextension '"packet-tunnel-provider-systemextension"'
 wrong_entitlement "$tunnel_signature" com.apple.security.app-sandbox false
 wrong_entitlement "$app_signature" com.apple.developer.applesignin '["Default"]' unexpected
@@ -713,7 +713,7 @@ printf 'ABCDE54321\n' > "$FAKE_STATE/extension-team"
 stops_with "signed by team ABCDE54321, expected $team" notarize
 rm "$FAKE_STATE/extension-team"
 cp "$app/Contents/embedded.provisionprofile" "$app/$extension/Contents/embedded.provisionprofile"
-stops_with "not for com.fuzevpn.mac.tunnel" notarize
+stops_with "not for com.fuzevpn.app.tunnel" notarize
 submissions 0
 
 prepare "Audit - naming a DMG identity does not sign the unsigned application"

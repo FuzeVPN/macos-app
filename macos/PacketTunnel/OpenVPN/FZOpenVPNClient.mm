@@ -221,7 +221,7 @@ class PacketBridge final : public std::enable_shared_from_this<PacketBridge> {
   public:
     explicit PacketBridge(NEPacketTunnelFlow *flow)
         : flow_(flow),
-          queue_(dispatch_queue_create("com.fuzevpn.mac.tunnel.openvpn.bridge", DISPATCH_QUEUE_SERIAL)),
+          queue_(dispatch_queue_create("com.fuzevpn.app.tunnel.openvpn.bridge", DISPATCH_QUEUE_SERIAL)),
           buffer_(kBridgeBufferBytes),
           outbound_(kBridgeBufferBytes) {}
 

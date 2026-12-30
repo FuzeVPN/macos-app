@@ -814,7 +814,7 @@ final class RestoreRecordTests: XCTestCase {
         XCTAssertFalse(record.exists)
     }
 
-    private let marker = "com.fuzevpn.mac.openvpn-refusals"
+    private let marker = "com.fuzevpn.app.openvpn-refusals"
 
     func testOpenVpnStopFlushesAQueuedRefusalBeforeTheNextProviderStarts() throws {
         try checkOpenVpnStop(unreadable: false)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //
 // Activation and deactivation of the packet tunnel system extension
-// (com.fuzevpn.mac.tunnel) embedded in Contents/Library/SystemExtensions.
+// (com.fuzevpn.app.tunnel) embedded in Contents/Library/SystemExtensions.
 // The application asks for the activation at launch, unless the user
 // uninstalled the extension, again before the first prepare or connect, and
 // after a session start that failed. An installed extension of another version
@@ -34,7 +34,7 @@ final class SystemExtensionActivator: NSObject {
     private var activationRequest: OSSystemExtensionRequest?
     private var deactivationRequest: OSSystemExtensionRequest?
     private var deactivationWaiters: [(Result<ExtensionRemoval, TunnelError>) -> Void] = []
-    private let log = Logger(subsystem: "com.fuzevpn.mac", category: "system-extension")
+    private let log = Logger(subsystem: "com.fuzevpn.app", category: "system-extension")
 
     /// UserDefaults key: the user uninstalled the extension from the
     /// settings and has not connected since.

@@ -13,9 +13,9 @@ import Security
 
 enum KeychainService {
     /// Dart secure store (`com.fuzevpn/secure_store`).
-    static let secureStore = "com.fuzevpn.mac.secure-store"
+    static let secureStore = "com.fuzevpn.app.secure-store"
     /// AES-GCM key of the pending diagnostics queue.
-    static let diagnosticsStore = "com.fuzevpn.mac.diagnostics-store"
+    static let diagnosticsStore = "com.fuzevpn.app.diagnostics-store"
 }
 
 struct KeychainItem {

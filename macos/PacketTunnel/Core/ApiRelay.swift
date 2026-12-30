@@ -200,7 +200,7 @@ final class ApiRelay {
         }
     }
 
-    private let queue = DispatchQueue(label: "com.fuzevpn.mac.tunnel.relay")
+    private let queue = DispatchQueue(label: "com.fuzevpn.app.tunnel.relay")
     private let dial: (Network.NWEndpoint.Host) -> NWConnection
     private let token = ApiRelayGreeting.newToken()
     private var listener: NWListener?

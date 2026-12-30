@@ -163,7 +163,7 @@ final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
     /// reads the identifier.
     private static func openSystemSettings() {
         let pane = "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
-        let identifier = Bundle.main.bundleIdentifier ?? "com.fuzevpn.mac"
+        let identifier = Bundle.main.bundleIdentifier ?? "com.fuzevpn.app"
         guard let url = URL(string: "\(pane)?id=\(identifier)") else { return }
         _ = NSWorkspace.shared.open(url)
     }

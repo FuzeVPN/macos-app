@@ -21,7 +21,7 @@ final class WireGuardChannel {
     private static var registered: [AnyObject] = []
 
     private let controller = TunnelController.shared
-    private let log = Logger(subsystem: "com.fuzevpn.mac", category: "wireguard")
+    private let log = Logger(subsystem: "com.fuzevpn.app", category: "wireguard")
 
     static func register(with messenger: FlutterBinaryMessenger) {
         let channel = FlutterMethodChannel(name: channelName, binaryMessenger: messenger)

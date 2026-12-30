@@ -245,7 +245,7 @@ private extension OpenVpnActivationArguments {
 /// restore lease. An atomic replacement gets a fresh inode without markers,
 /// even if it saves the same profile or reuses the same request ID.
 private enum OpenVpnRefusalMarker {
-    private static let name = "com.fuzevpn.mac.openvpn-refusals"
+    private static let name = "com.fuzevpn.app.openvpn-refusals"
     private static let digestBytes = 32
     private static let maximumBytes = 65_536
 

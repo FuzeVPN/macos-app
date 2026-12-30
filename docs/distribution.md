@@ -114,7 +114,7 @@ See [removing FuzeVPN](network-protection.md#removing-fuzevpn): disconnect,
 use **Uninstall network extension** in the **macOS** section of the settings
 (or in the sign-in window), choose **Sign out and forget this device**, quit
 and move the application to the Trash. Keychain items and the container of the
-application (`~/Library/Containers/com.fuzevpn.mac`) stay after it:
+application (`~/Library/Containers/com.fuzevpn.app`) stay after it:
 **Sign out of account** only deletes the session, and keeps the WireGuard,
 AmneziaWG and OpenVPN keys. **Sign out and forget this device** erases those of
 the account signed in: repeat it for each account used on this Mac.

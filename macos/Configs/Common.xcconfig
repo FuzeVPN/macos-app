@@ -2,7 +2,7 @@
 // extension. Signing identities are kept out of the repository: copy
 // Signing.local.xcconfig.example to Signing.local.xcconfig and fill it in.
 
-FUZE_BUNDLE_ID = com.fuzevpn.mac
+FUZE_BUNDLE_ID = com.fuzevpn.app
 FUZE_TUNNEL_BUNDLE_ID = $(FUZE_BUNDLE_ID).tunnel
 
 // System extensions and their apps share an application group whose name

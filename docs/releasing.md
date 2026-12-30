@@ -25,11 +25,11 @@ A release Mac runs macOS 15.3 or later, which the pinned Xcode 16.4 needs.
 2. A **Developer ID Application** certificate with its private key, exported as
    a password-protected `.p12` for CI.
 3. Two explicit App IDs:
-   - `com.fuzevpn.mac` with the **System Extension** and **Network
+   - `com.fuzevpn.app` with the **System Extension** and **Network
      Extensions** capabilities;
-   - `com.fuzevpn.mac.tunnel` with **Network Extensions**.
+   - `com.fuzevpn.app.tunnel` with **Network Extensions**.
 
-   The application group `<Team ID>.com.fuzevpn.mac` uses the macOS
+   The application group `<Team ID>.com.fuzevpn.app` uses the macOS
    team-prefixed form and needs no registration.
 4. Two **Developer ID** provisioning profiles, one per App ID, that include the
    Network Extension entitlement `packet-tunnel-provider-systemextension`
@@ -205,8 +205,8 @@ runs `tools/check-bundle.sh --signed` to verify the result.
   Only the application requests
   `com.apple.developer.system-extension.install`. Both targets request
   `packet-tunnel-provider-systemextension` and share the application group
-  `<Team ID>.com.fuzevpn.mac`. The extension uses
-  `<Team ID>.com.fuzevpn.mac.tunnel` for `NEMachServiceName`. Neither target
+  `<Team ID>.com.fuzevpn.app`. The extension uses
+  `<Team ID>.com.fuzevpn.app.tunnel` for `NEMachServiceName`. Neither target
   has `get-task-allow`.
 - The application and the extension have the same version and build number.
 - The application and tunnel executables have execute permission. The
