@@ -213,6 +213,31 @@ any traffic.
 With the kill switch on, with and without split tunnelling, `tcpdump` on the
 physical interface:
 
+- first connection on a Mac where no VPN was ever added, such as a virtual
+  machine put back to that state before each attempt. A single public report,
+  about another VPN client on macOS 26 and 27, saw macOS write the first
+  configuration again about 50 ms after its save, without `includeAllNetworks`,
+  and keep the next save. FuzeVPN reads a new configuration half a second after
+  its save and saves it once more if it changed; this was only tried with a
+  simulated macOS. Log every change of
+  `/Library/Preferences/com.apple.networkextension.plist` with its time
+  (`stat -f %Fm`) and its `IncludeAllNetworks` and `EnforceRoutes` (`sudo
+  plutil -p`), and note how long after the first save macOS writes again, and
+  whether it does so after the second one. The unified log shows `macOS changed
+  the new configuration` when FuzeVPN saves it once more. At the end,
+  `IncludeAllNetworks` must be on for FuzeVPN, or `EnforceRoutes` with split
+  tunnelling or without the kill switch. If macOS writes later than half a
+  second after the first save, that wait has to change. Not covered: a change
+  after that read or after the second save. The connection can then be refused
+  with a weaker session left up, never announced as connected in the
+  simulation; the window says that the protection cannot be confirmed and asks
+  for a Disconnect. A session that someone starts outside FuzeVPN during the
+  second save itself is refused too, but can then pass for protected:
+  Disconnect before connecting again. One started before that save leaves the
+  changed configuration saved, with its rule on, until the next connection or
+  Disconnect; if it ends by itself, as it does without the kill switch, the
+  refusal has no message. Two accounts that connect for the first time within
+  the same half second can also cancel the first one;
 - resume from the blocking state while the rule is on: `startVPNTunnel` with
   options succeeds, also when an on-demand start comes first (the prepare or the
   connection is then sent to that session), and nothing leaves in clear;

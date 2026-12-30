@@ -3347,10 +3347,16 @@ final class TunnelController {
     }
 
     /// Applies `configure`, saves and reloads (NE requires the reload before
-    /// a start), as ConfigurationSave.
+    /// a start), as ConfigurationSave. Another VPN client saw macOS 26 and 27
+    /// write the first configuration of a Mac again, about 50 ms after its
+    /// save and without includeAllNetworks, and keep the next save. This was
+    /// never tried with this application. So a new configuration is read half
+    /// a second after its save, or once `attempt` is cancelled, and saved once
+    /// more if macOS changed it.
     private func saveConfiguration(
         _ manager: NETunnelProviderManager,
         stage: String,
+        attempt: ConnectAttempt? = nil,
         invalidationRead: UInt64? = nil,
         retryStale: Bool = true,
         refused: ((TunnelError) -> Void)? = nil,
@@ -3406,7 +3412,10 @@ final class TunnelController {
                             if invalidationRead == nil { self.managerSaved = true }
                             self.didSaveProfile(from: previousProfile, to: submittedProfile)
                         }
-                        done(error)
+                        guard isNew, error == nil else { done(error); return }
+                        self.waitForStatus(manager, timeout: 0.5, attempt: attempt, decide: { _, _ in .pending }) { _ in
+                            done(nil)
+                        }
                     }
                 }
             },
@@ -3439,8 +3448,27 @@ final class TunnelController {
             case .saved:
                 // A successful write can also race another writer's change
                 // before loadFromPreferences answers. It is not our plan.
-                guard current(), submitted == ConfigurationContext(manager) else {
-                    completion(TunnelError("connection_cancelled"))
+                let read = ConfigurationContext(manager)
+                guard current(), submitted == read else {
+                    // Not saved again if this was cancelled, or if someone
+                    // removed, disabled or took the configuration meanwhile.
+                    // Nor under a session: it may run with what macOS had
+                    // written, and would then pass for protected.
+                    guard isNew, current(), attempt?.isCancelled == false,
+                          !TunnelController.isRunning(self.environment.status(manager)),
+                          read.enabled, read.values == submitted?.values else {
+                        completion(TunnelError("connection_cancelled"))
+                        return
+                    }
+                    self.log.info("macOS changed the new configuration: saving it again")
+                    let unprotected = TunnelError.stage("network_protection_failed", "ne_options_mismatch")
+                    self.saveConfiguration(manager, stage: stage, configure: configure) { error in
+                        // Changed again, or a session started outside the
+                        // application may run with what macOS had written.
+                        // Nobody cancelled: the window says so.
+                        let started = TunnelController.isRunning(self.environment.status(manager))
+                        completion(started || error?.code == "connection_cancelled" ? unprotected : error)
+                    }
                     return
                 }
                 completion(nil)
@@ -3545,7 +3573,7 @@ final class TunnelController {
         // On-demand stays off until the session runs: an on-demand start
         // would race this start and lose its first request.
         saveConfiguration(
-            manager, stage: "vpn_configuration",
+            manager, stage: "vpn_configuration", attempt: attempt,
             configure: { self.configure($0, plan: plan, onDemand: false) }
         ) { error in
             if let error = error {

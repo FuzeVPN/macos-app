@@ -4421,3 +4421,143 @@ extension RunnerTests {
         }
     }
 }
+
+extension RunnerTests {
+    /// Another VPN client saw macOS write the first configuration of a Mac
+    /// again, about 50 ms after its save, without what holds the traffic, and
+    /// keep the next save. Each outcome: error, saves, starts, and whether the
+    /// session started with the protection of the plan.
+    func testAFirstConfigurationThatMacOSWritesAgainIsSavedOnceMore() throws {
+        let expected = [
+            // One save, then the one that turns the rule on.
+            "kept": "done 2 1 true",
+            "kept, split": "done 2 1 true",
+            "kept, no kill switch": "done 1 1 true",
+            "rewritten": "done 3 1 true",
+            "rewritten, split": "done 3 1 true",
+            "rewritten, no kill switch": "done 2 1 true",
+            "rewritten at once": "done 3 1 true",
+            // Never started with less, nor over a session that may have taken
+            // less, and said: nobody cancelled it.
+            "rewritten twice": "network_protection_failed 2 0 false",
+            "rewritten, started outside": "network_protection_failed 2 0 false",
+            // Nor saved over what someone did meanwhile. Put right, it would
+            // vouch for a session that took less.
+            "rewritten, session up": "connection_cancelled 1 0 false",
+            "rewritten, cancelled": "connection_cancelled 1 0 false",
+            "rewritten, removed": "connection_cancelled 1 0 false",
+            "rewritten, other account": "connection_cancelled 1 0 false",
+            "refused": "vpn_permission_denied 1 0 false",
+        ]
+        var outcomes: [String: String] = [:]
+        let settled = try expected.keys.map { scenario -> XCTestExpectation in
+            let done = expectation(description: scenario)
+            try firstConnection(scenario) { outcomes[scenario] = $0; done.fulfill() }
+            return done
+        }
+        wait(for: settled, timeout: 10)
+        for (scenario, outcome) in expected { XCTAssertEqual(outcomes[scenario], outcome, scenario) }
+    }
+
+    private func firstConnection(_ scenario: String, completion: @escaping (String) -> Void) throws {
+        let fixture = try RunnerSessionFixture()
+        fixture.installed = false
+        fixture.status = .disconnected
+        fixture.command = .success(.null)
+        var protection: [String: JSONValue] = ["killSwitch": .bool(!scenario.hasSuffix("no kill switch"))]
+        if scenario.hasSuffix("split") {
+            protection["splitTunnelMode"] = .string("exclude")
+            protection["splitTunnelRoutes"] = .array([.string("192.0.2.0/24")])
+        }
+        let plan = SessionPlan(owner: .wireguard, protection: try XCTUnwrap(ProtectionOptions.decode(protection)))
+        // What the preferences hold, its version, and the one last read here.
+        let stored = NETunnelProviderManager()
+        var (version, known, reads, held) = (0, 0, 0, false)
+        func copy(_ source: NETunnelProviderManager, to target: NETunnelProviderManager) {
+            target.protocolConfiguration = source.protocolConfiguration?.copy() as? NEVPNProtocol
+            target.isEnabled = source.isEnabled
+            target.onDemandRules = source.onDemandRules
+            target.isOnDemandEnabled = source.isOnDemandEnabled
+            known = version
+        }
+        func write(_ change: (NETunnelProviderProtocol) -> Void) {
+            let settings = stored.protocolConfiguration as! NETunnelProviderProtocol
+            change(settings)
+            stored.protocolConfiguration = settings
+            version += 1
+        }
+        func rewrite() { write { $0.includeAllNetworks = false; $0.enforceRoutes = false } }
+        func holds() -> Bool {
+            stored.protocolConfiguration?.includeAllNetworks == plan.includeAllNetworks &&
+                stored.protocolConfiguration?.enforceRoutes == plan.enforceRoutes
+        }
+        func later(_ delay: TimeInterval, _ work: @escaping () -> Void) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+        var controller: TunnelController!
+        controller = fixture.controller { environment in
+            environment.save = { manager, done in
+                fixture.saves += 1
+                // Until the session is up, macOS can start nothing by itself.
+                let up = fixture.starts == 1 && fixture.status == .connected
+                XCTAssertEqual(manager.isOnDemandEnabled, up, "\(scenario), save \(fixture.saves)")
+                guard scenario != "refused", version == known else {
+                    done(NSError(domain: "NEVPNErrorDomain", code: version == known ? 5 : 4))
+                    return
+                }
+                if fixture.saves == 2, scenario.hasSuffix("started outside") { fixture.status = .connected }
+                version += 1
+                copy(manager, to: stored)
+                fixture.manager = manager
+                fixture.installed = true
+                if scenario == "rewritten at once" && fixture.saves == 1 || scenario == "rewritten twice" { rewrite() }
+                done(nil)
+                if fixture.saves > 1 {
+                    // Only the first save of a configuration waits.
+                    let before = reads
+                    later(0.25) { XCTAssertGreaterThan(reads, before, scenario) }
+                }
+                guard fixture.saves == 1, scenario.hasPrefix("rewritten") else { return }
+                if !scenario.hasSuffix("at once") && !scenario.hasSuffix("twice") { later(0.05, rewrite) }
+                later(0.1) {
+                    if scenario.hasSuffix("removed") { stored.isEnabled = false }
+                    if scenario.hasSuffix("session up") { fixture.status = .connected }
+                    if scenario.hasSuffix("other account") {
+                        write { $0.providerConfiguration?[TunnelIPC.configurationUserKey] = "other" }
+                    }
+                    if scenario.hasSuffix("cancelled") {
+                        let before = reads
+                        controller.cancelConnect(family: .wireguard) { XCTAssertTrue($0) }
+                        // The wait is over at once.
+                        XCTAssertEqual(reads, before + 1)
+                    }
+                }
+            }
+            environment.reload = { manager, done in
+                reads += 1
+                copy(stored, to: manager)
+                done(nil)
+            }
+            environment.start = { _, _ in
+                fixture.starts += 1
+                fixture.status = .connecting
+                // The session takes what the preferences hold.
+                later(0.1) { held = holds(); fixture.status = .connected }
+            }
+        }
+        let request = ConnectRequest(
+            plan: plan, prepare: TunnelRequest(method: "wireguard.prepareConnection", args: .object([:])),
+            method: "wireguard.connect", arguments: .object([:]), secret: nil)
+        XCTAssertTrue(controller.enqueue { done in
+            let attempt = controller.beginAttempt(.wireguard)
+            controller.connect(request, automaticResume: false, attempt: attempt) { result in
+                var error: TunnelError?
+                if case .failure(let failure) = result { error = failure }
+                controller.endAttempt(attempt)
+                done()
+                completion("\(error?.code ?? "done") \(fixture.saves) \(fixture.starts) \(held)")
+                controller = nil
+            }
+        })
+    }
+}
