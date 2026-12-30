@@ -31,6 +31,12 @@ A release Mac runs macOS 15.3 or later, which the pinned Xcode 16.4 needs.
 
    The application group `<Team ID>.com.fuzevpn.app` uses the macOS
    team-prefixed form and needs no registration.
+
+   FuzeVPN for iOS uses the same two App IDs. Turn on the capabilities of both
+   platforms before creating any profile: changing an App ID makes its existing
+   profiles invalid, those of iOS included. Before the first iOS release, turn
+   off its availability on Apple silicon Macs in App Store Connect: a Mac must
+   not hold two applications with the same identifier.
 4. Two **Developer ID** provisioning profiles, one per App ID, that include the
    Network Extension entitlement `packet-tunnel-provider-systemextension`
    (Developer ID profiles use the `-systemextension` values). Xcode refuses
