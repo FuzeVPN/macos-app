@@ -340,14 +340,16 @@ physical interface:
   window shows **Disconnected** without reconnecting, also with the launch
   connection on.
 - With the kill switch on, end the extension while connected (`sudo pkill -KILL
-  -f com.fuzevpn.mac.tunnel`), then **Disconnect** at once, before the window
-  shows the change: the VPN does not come back. If a new session already
-  answers, the click is refused: click again.
+  -f com.fuzevpn.app.tunnel`), then **Disconnect** at once, before the window
+  shows the change: the VPN does not come back, also when the click comes a few
+  seconds later, while the rule starts a new session or just after.
 - Open the application and press **Disconnect** while the extension replays the
   record (server unreachable): the session ends within a few seconds, not after
   the end of the attempt, also when the record is an OpenVPN connection and the
-  application prepares a WireGuard one. A first click can be refused (see the
-  [known limitations](network-protection.md#known-limitations)): click again.
+  application prepares a WireGuard one. One click is enough, also between two
+  attempts and at the moment when the server answers again. The session of
+  another account can need a second one, and so can a rare case with this one
+  (see the [known limitations](network-protection.md#known-limitations)).
 - A **Disconnect** that macOS does not save, with a debug build that answers
   NEVPNError 5 for the `on_demand_disable` stage, with and without split
   tunnelling: the session ends all the same, on-demand's starts are refused, and
@@ -772,8 +774,7 @@ Unless said otherwise, with the application quit.
   Published pseudocode of iOS shows both; nothing was measured on macOS. Then
   let the Mac sleep for a few minutes: an object loaded before and one loaded
   after may differ by the whole sleep. **Disconnect** must work at the first
-  click each time, without `connection_cancelled`, except during a recovery (see
-  the [known limitations](network-protection.md#known-limitations)).
+  click each time, without `connection_cancelled`.
 - An OpenVPN session outlives its network: Wi-Fi off for 10 s, 45 s and 10 min,
   then the Internet access cut at the router for 5 min with Wi-Fi still on, each
   with and without the kill switch, with the application closed, then open with

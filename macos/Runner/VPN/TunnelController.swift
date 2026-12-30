@@ -1919,10 +1919,14 @@ final class TunnelController {
         expectedSessionGeneration: String? = nil,
         completion: @escaping (TunnelError?) -> Void
     ) {
+        // A recovery or the rule can replace the session of this account at
+        // any moment. Its saved configuration, compared before every step, is
+        // enough to stop it. Only another account's must be the one displayed.
         performDisconnect(
             family: family, stopTimeoutCode: stopTimeoutCode,
             onlyCurrentUser: onlyCurrentUser, sharedSession: sharedSession,
-            expectedSessionGeneration: expectedSessionGeneration, required: nil, completion: completion)
+            expectedSessionGeneration: onlyCurrentUser ? nil : expectedSessionGeneration,
+            required: nil, completion: completion)
     }
 
     private func performDisconnect(
@@ -1999,10 +2003,7 @@ final class TunnelController {
                     completion(error.code == "runtime_owned_by_another_user" ? error : unavailable)
                     return
                 }
-                // Without a session, nothing replaced the one displayed. A stop
-                // limited to this account still turns its rule off.
-                if let expected = expectedSessionGeneration, live != nil || !onlyCurrentUser,
-                   live?.sessionGeneration != expected {
+                if let expected = expectedSessionGeneration, live?.sessionGeneration != expected {
                     completion(TunnelError("connection_cancelled"))
                     return
                 }
@@ -2082,8 +2083,9 @@ final class TunnelController {
                                 return
                             }
                             // The release itself may replace routes with the
-                            // standby plan. The activation must still match.
-                            guard status.mutationGeneration == activation.generation,
+                            // standby plan. The activation must still match,
+                            // except for this account (see disconnect).
+                            guard onlyCurrentUser || status.mutationGeneration == activation.generation,
                                   !beforeMessage || expectedSessionGeneration == nil ||
                                       status.sessionGeneration == expectedSessionGeneration else {
                                 reject(TunnelError("connection_cancelled"))
@@ -2150,8 +2152,11 @@ final class TunnelController {
                                     }
                                 }
                                 if case .failure(let error) = reply {
+                                    // After a recovery, the stop still ends
+                                    // the new session of this account.
                                     if error.code == "runtime_status_unavailable" ||
-                                        error.code == "runtime_owned_by_another_user" || error.code == "connection_cancelled" {
+                                        error.code == "runtime_owned_by_another_user" ||
+                                        (error.code == "connection_cancelled" && !onlyCurrentUser) {
                                         self.releaseOwed = false
                                         abandoned = error
                                         done(error)
