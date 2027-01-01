@@ -198,7 +198,8 @@ record of the same identity when the extension has nothing cached (Stealth
 runs a full connection, AmneziaWG uses its saved profile), always with the
 protection settings that the application prepared last; if that fails, the
 application runs a full connection, while a cancellation or a stop of the
-session ends the reconnection as cancelled.
+session ends that attempt as cancelled. With the kill switch on, another one
+follows within 5 minutes unless FuzeVPN was turned off.
 
 The access that a Stealth connection uses ends after some days. The
 application renews it while it runs and gives the new one to the extension,
@@ -295,6 +296,27 @@ fails is notified, and its notification replaces the previous one; the later
 attempts are not. The Windows client stops after the five attempts and waits
 for such an event or the user.
 
+Behind the kill switch, with or without exclusions, traffic does not stay
+blocked without any attempt due either: after a connection that the user asked
+for and that failed, an attempt that ended as cancelled, or this option turned
+on meanwhile, one attempt follows every 5 minutes, without a notification. It
+aims at the server selected in the window. After a server change that failed,
+the first one may still ask the extension for its last tunnel: the next one then
+goes to the server selected. A **Try again** that fails meanwhile and a wake
+start the five attempts again. A network change does not, nor does a session
+that macOS starts again between two attempts: an attempt that gives up each time
+would start the next one itself. When the session ends with the attempt and
+macOS then starts it again, the next attempt follows within seconds, each time.
+When the answer to the first connection of this Mac was lost and the account
+does not list it, each attempt only reads that list again: **Try again** adds
+this Mac. The answers that only the user can settle end these attempts as well.
+None starts once the server chosen has left the list, where the window asks for
+another one, nor after a
+**Disconnect**, a stop made outside the application or the removal of this Mac
+from the account, while a server change is followed, over the session of
+another macOS account, nor without an account, except for a tunnel that the
+extension may resume without one.
+
 Without the kill switch, nothing is blocked between two attempts and the main
 button connects at once. The window then says that FuzeVPN will try again by
 itself, and offers **Disconnect** beside it, as the menu bar does: it ends the
@@ -380,8 +402,9 @@ waits for it to end. Another server chosen meanwhile takes its place: the
 automatic reconnection then connects to that one.
 
 Traffic stays blocked in between with the kill switch on. A refusal of the
-account (subscription, session) or a failure of this Mac waits for the user.
-A **Disconnect** ends any of this at once. Without the kill switch, nothing is
+account (subscription, session) waits for the user. So does a failure of this
+Mac without the kill switch; behind it, the slow attempts follow. A
+**Disconnect** ends any of this at once. Without the kill switch, nothing is
 blocked while the service carries the change out: the window and the menu bar
 then offer that **Disconnect** beside the main button.
 

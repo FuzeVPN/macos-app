@@ -1860,7 +1860,7 @@ class AppController extends ChangeNotifier {
       errorMessage == connectionCancelledBlockedMessage;
 
   /// A dismissed Windows elevation prompt or an interrupted native connect
-  /// ends the attempt without a failure alert, fallback or automatic retry.
+  /// ends the attempt without a failure alert, fallback or immediate retry.
   /// A prepared kill switch stays until explicit Disconnect, and
   /// [_restoreRetainedNetworkProtection] confirms what the runtime kept.
   Future<void> _settleCancelledConnect(
@@ -4200,7 +4200,43 @@ class AppController extends ChangeNotifier {
       // Nothing came back meanwhile, or only for a moment: the automatic
       // reconnect resumes a vanished session once on-demand had its chance.
       _scheduleAutomaticReconnect();
+    } else if (_blockedWithoutAttempt) {
+      // At the slow pace, which a network change does not hasten: an attempt
+      // that gives up each time would otherwise start the next one itself.
+      _automaticReconnectIntent = _retainedProtectionProtocol;
+      // The runtime only resumes the last tunnel, on the server that still has
+      // this device when the service refused to move it to the one chosen.
+      final held = _currentStealthLocation;
+      if (held != null &&
+          !_selectionSuggested &&
+          selectedLocation?.id != held.id) {
+        _locationChosenWhileDown ??= selectedLocation;
+      }
+      _automaticReconnectAttempts = _reconnectDelays.length;
+      _connectivityCycleRestarts = _connectivityCycleRestartLimit;
+      _scheduleAutomaticReconnect();
     }
+  }
+
+  /// The kill switch blocks the traffic, the user did not stop the VPN, and
+  /// nothing is left to bring it back: no attempt, no server change that
+  /// connects when it ends, and no answer that only the user can give.
+  bool get _blockedWithoutAttempt {
+    final protocol = _retainedProtectionProtocol;
+    return _automaticReconnectIntent == null &&
+        automaticReconnectEnabled &&
+        protocol != null &&
+        _mayReconnect(protocol) &&
+        _blockedForRetry &&
+        // The end of the sign-in decides of the attempts it paused.
+        !_session.signInInProgress &&
+        !isLocationMigrationActive &&
+        _migration.awaitedTarget == null &&
+        _openVpnProfileRefusal == null &&
+        // The window asks for another server.
+        !_locationSelectionUnavailable &&
+        deviceEnrollmentIssue != _deviceRemovedIssue &&
+        !_reconnectNeedsUser.contains(deviceEnrollmentIssue?.kind);
   }
 
   Future<void> _checkTunnelHealth() async {

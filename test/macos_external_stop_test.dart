@@ -82,6 +82,12 @@ class _SystemWireGuard extends fixtures.ProbeWireGuard {
   /// The network leads nowhere: every resume and every connection fails.
   bool outage = false;
 
+  /// The resumes and the connections asked for.
+  int get attempts => reconnectCalls + connects.length;
+
+  /// What a resume or a connection answers during the [outage].
+  String outageCode = 'wireguard_connection_timeout';
+
   /// The extension ends during the next connect, and its session with it.
   bool crashDuringConnect = false;
 
@@ -188,7 +194,7 @@ class _SystemWireGuard extends fixtures.ProbeWireGuard {
     }
     _admit(automatic: true);
     await reconnectGate?.future;
-    if (outage) throw PlatformException(code: 'wireguard_connection_timeout');
+    if (outage) throw PlatformException(code: outageCode);
     if (!cacheAvailable) return false;
     latched = false;
     connected = true;
@@ -215,7 +221,7 @@ class _SystemWireGuard extends fixtures.ProbeWireGuard {
       protectionActive = false;
       throw PlatformException(code: 'tunnel_start_failed');
     }
-    if (outage) throw PlatformException(code: 'wireguard_connection_timeout');
+    if (outage) throw PlatformException(code: outageCode);
     await super.connect(configuration);
   }
 
@@ -525,6 +531,8 @@ Future<_Harness> _start({
   bool ofAnotherAccount = false,
   bool sessionKillSwitch = true,
   bool signedIn = true,
+  bool hung = false,
+  bool offline = false,
   String? extensionError,
   DiagnosticsController? diagnostics,
   DateTime Function()? now,
@@ -536,9 +544,10 @@ Future<_Harness> _start({
     ..excludesRange = excludesRange
     ..latched = latched
     ..stopBeforeConnect = stopBeforeConnect
+    ..hung = hung
     ..ownedByAnotherUser = ofAnotherAccount;
-  final openVpn = _SystemOpenVpn(wireGuard);
-  final api = fixtures.ProbeApi();
+  final openVpn = _SystemOpenVpn(wireGuard)..hung = hung;
+  final api = fixtures.ProbeApi()..offline = offline;
   final window = _ExtensionWindow(extensionError);
   final store = signedIn
       ? (_Store(
@@ -929,6 +938,113 @@ void _reconnectTests() {
       expect(window.notifications, hasLength(1));
     }
     tray.dispose();
+    h.app.dispose();
+  });
+
+  testWidgets('the attempts that follow a first connection that failed repeat '
+      'no notification', (tester) async {
+    _mockTray();
+    final h = await _start();
+    final window = _TrayWindow();
+    final tray = TrayController(h.app, window: window);
+    await tray.initialize();
+    h.wireGuard.outage = true;
+    await _runCommand(tester, h.app.quickConnect());
+    expect(h.app.vpnStatus, VpnStatus.blocked);
+    expect(window.notifications, hasLength(1));
+    window.notifications.clear();
+    final attempts = h.wireGuard.attempts;
+
+    await _elapse(tester, const Duration(minutes: 11));
+    expect(
+      h.wireGuard.attempts - attempts,
+      PlatformFeatures.isMacOS ? 2 : 0,
+    );
+    expect(window.notifications, isEmpty);
+
+    if (PlatformFeatures.isMacOS) {
+      h.wireGuard.outage = false;
+      await _elapse(tester, const Duration(minutes: 5));
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      expect(window.notifications, hasLength(1));
+    }
+    tray.dispose();
+    h.app.dispose();
+  });
+
+  testWidgets('an attempt that gives up each time keeps the slow pace, without '
+      'a notification', (tester) async {
+    _mockTray();
+    final h = await _start(now: tester.binding.clock.now);
+    final window = _TrayWindow();
+    final tray = TrayController(h.app, window: window);
+    await tray.initialize();
+    h.wireGuard.outage = true;
+    await _runCommand(tester, h.app.quickConnect());
+    expect(h.app.vpnStatus, VpnStatus.blocked);
+    window.notifications.clear();
+    final attempts = h.wireGuard.attempts;
+
+    // Every attempt also causes a network event once it has ended.
+    h.wireGuard.outageCode = connectionCancelledCode;
+    for (var minute = 0; minute < 16; minute++) {
+      await _elapse(tester, const Duration(seconds: 54));
+      await h.window.listener!(WindowsConnectivityEvent.networkAvailable);
+      await _elapse(tester, const Duration(seconds: 6));
+    }
+    expect(
+      h.wireGuard.attempts - attempts,
+      PlatformFeatures.isMacOS ? 3 : 0,
+    );
+    expect(h.app.vpnStatus, VpnStatus.blocked);
+    expect(window.notifications, isEmpty);
+    tray.dispose();
+    h.app.dispose();
+  });
+
+  testWidgets('a stop outside the application after a first connection that '
+      'failed is final', (tester) async {
+    final h = await _start();
+    h.wireGuard.outage = true;
+    await _runCommand(tester, h.app.quickConnect());
+    expect(h.app.vpnStatus, VpnStatus.blocked);
+    final connects = h.wireGuard.connectCalls;
+
+    h.wireGuard
+      ..outage = false
+      ..stopOutsideApp();
+    await _elapse(tester, _dropConfirmed);
+    // On-demand starts the session again at once, and is refused.
+    h.wireGuard.protectionActive = true;
+    await _elapse(tester, const Duration(seconds: 4));
+    h.wireGuard.protectionActive = false;
+    await _elapse(tester, const Duration(minutes: 11));
+    expect(h.wireGuard.reconnectCalls, 0);
+    expect(h.wireGuard.connectCalls, connects);
+    if (PlatformFeatures.isMacOS) {
+      expect(h.app.vpnStatus, VpnStatus.disconnected);
+      expect(h.app.stoppedOutsideApp, isTrue);
+    }
+    h.app.dispose();
+  });
+
+  testWidgets('a window opened under the kill switch goes on once its engine '
+      'and the service answer late', (tester) async {
+    final h = await _start(standby: true, hung: true, offline: true);
+    expect(h.app.vpnStatus, VpnStatus.error);
+    await _elapse(tester, _second);
+    h.wireGuard.hung = false;
+    h.openVpn.hung = false;
+    await _elapse(tester, const Duration(minutes: 6));
+    if (PlatformFeatures.isMacOS) {
+      // The engine resumes its tunnel without the account.
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      expect(h.app.profile, isNull);
+      expect(h.app.errorMessage, isNull);
+    } else {
+      expect(h.app.vpnStatus, VpnStatus.blocked);
+    }
+    expect(h.wireGuard.disconnectCalls, 0);
     h.app.dispose();
   });
 

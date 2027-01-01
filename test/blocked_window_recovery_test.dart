@@ -48,6 +48,14 @@ Future<DeviceLab> _enrolled(
   return lab;
 }
 
+/// The service refuses every move to [serverB], which is full.
+void _refuseServerB(DeviceLab lab) {
+  lab.server.beforeRequest['register ${serverB.id}'] = () {
+    _refuseServerB(lab);
+    throw refusal(HttpStatus.conflict, 'server_full');
+  };
+}
+
 void _expectBlocked(DeviceLab lab) {
   expect(lab.app.vpnStatus, VpnStatus.blocked, reason: lab.app.errorMessage);
   expect(lab.app.canDisconnectVpn, isTrue);
@@ -254,6 +262,275 @@ void main() {
       expect(lab.bridge.disconnectCalls, 0);
       lab.close();
     });
+
+    /// A connection asked for under the kill switch that no server answered,
+    /// with no tunnel lost before it.
+    Future<DeviceLab> failed(
+      WidgetTester tester, {
+      bool excludesRanges = false,
+    }) async {
+      final lab = await _enrolled(tester, preference: 'wireguard');
+      await _run(tester, lab.app.disconnectVpn());
+      lab.bridge
+        ..disconnectCalls = 0
+        ..excludesRanges = excludesRanges;
+      lab.server.silent.add(serverA.id);
+      await _run(tester, lab.app.quickConnect());
+      // Windows reports no exclusion: its block is full.
+      expect(
+        lab.app.vpnStatus,
+        excludesRanges && PlatformFeatures.isMacOS
+            ? VpnStatus.error
+            : VpnStatus.blocked,
+        reason: lab.app.errorMessage,
+      );
+      return lab;
+    }
+
+    for (final excludesRanges in [false, true]) {
+      for (final woken in [false, true]) {
+        testWidgets('a first connection that failed is tried again '
+            '${woken ? 'after a wake' : 'within five minutes'} '
+            '(exclusions: $excludesRanges)', (tester) async {
+          final lab = await failed(tester, excludesRanges: excludesRanges);
+          final attempts = lab.bridge.attempts.length;
+          lab.server.silent.clear();
+          await _elapse(tester, const Duration(minutes: 4));
+          expect(lab.bridge.attempts, hasLength(attempts));
+
+          if (woken) {
+            lab.now = lab.now.add(const Duration(minutes: 4));
+            await _run(
+              tester,
+              lab.window.listener!(WindowsConnectivityEvent.systemResumed),
+            );
+          }
+          await _elapse(tester, Duration(seconds: woken ? 5 : 70));
+          if (PlatformFeatures.endlessReconnect) {
+            expect(lab.app.vpnStatus, VpnStatus.connected);
+          } else {
+            expect(lab.bridge.attempts, hasLength(attempts));
+          }
+          expect(lab.bridge.protectionActive, isTrue);
+          expect(lab.bridge.disconnectCalls, 0);
+          lab.close();
+        });
+      }
+    }
+
+    for (final preference in ['auto', 'stealth', 'wireguard']) {
+      for (final (then, silent) in [
+        for (final then in ['', ', after Try again', ', after the option'])
+          for (final silent in [false, true]) (then, silent),
+      ]) {
+        testWidgets('the attempts that follow a connection that failed go to '
+            'the server chosen for it ($preference$then, '
+            '${silent ? 'silent' : 'full'})', (tester) async {
+          final lab = await _enrolled(tester, preference: preference);
+          // Full, the service refuses the move: it has the device where it
+          // was. Silent, it has moved it.
+          if (silent) {
+            lab.server.silent.add(serverB.id);
+          } else {
+            _refuseServerB(lab);
+          }
+          if (then == ', after the option') {
+            // The tunnel was lost: the extension could still resume it.
+            await _run(tester, lab.app.setAutomaticReconnect(false));
+            lab.bridge.connected = false;
+            await _elapse(tester, const Duration(seconds: 30));
+            await lab.app.prepareLocationChange(serverB);
+            await _run(tester, lab.app.retryConnection());
+            await _run(tester, lab.app.setAutomaticReconnect(true));
+          } else {
+            // A Disconnect leaves nothing to resume.
+            await _run(tester, lab.app.disconnectVpn());
+            lab.bridge
+              ..disconnectCalls = 0
+              ..resumesNothing = true;
+            await _run(tester, lab.app.selectLocation(serverB));
+            await _run(tester, lab.app.quickConnect());
+            if (then.isNotEmpty) {
+              await _elapse(tester, const Duration(seconds: 10));
+              await _run(tester, lab.app.retryConnection());
+            }
+          }
+          _expectBlocked(lab);
+
+          // The server that the user left would still accept the device.
+          await _elapse(tester, const Duration(minutes: 5, seconds: 20));
+          _expectBlocked(lab);
+          expect(lab.app.selectedLocation?.id, serverB.id);
+
+          lab.server
+            ..silent.clear()
+            ..beforeRequest.clear();
+          // A silent server may be tried in two attempts: the resume of the
+          // last tunnel, then the connection.
+          await _elapse(tester, Duration(minutes: silent ? 11 : 6));
+          if (PlatformFeatures.endlessReconnect) {
+            expect(lab.app.vpnStatus, VpnStatus.connected);
+            expect(lab.app.tunnelLocationId, serverB.id);
+            expect(lab.computers.single.location, serverB.id);
+            expect(lab.app.errorMessage, isNull);
+          } else {
+            _expectBlocked(lab);
+          }
+          expect(lab.bridge.disconnectCalls, 0);
+          lab.close();
+        });
+      }
+    }
+
+    for (final preference in ['auto', 'stealth', 'wireguard']) {
+      testWidgets('no attempt leaves for the previous server once the one '
+          'chosen is full and gone from the list ($preference)', (
+        tester,
+      ) async {
+        final lab = await _enrolled(tester, preference: preference);
+        await _run(tester, lab.app.disconnectVpn());
+        lab.bridge.disconnectCalls = 0;
+        await _run(tester, lab.app.selectLocation(serverB));
+        _refuseServerB(lab);
+        lab.server.hidden.add(serverB.id);
+        await _run(tester, lab.app.quickConnect());
+        _expectBlocked(lab);
+        expect(lab.app.selectedLocation, isNull);
+        final message = lab.app.errorMessage;
+        final attempts = lab.bridge.attempts.length;
+
+        await _elapse(tester, const Duration(minutes: 11));
+        _expectBlocked(lab);
+        expect(lab.app.errorMessage, message);
+        expect(
+          lab.app.deviceEnrollmentIssue?.kind,
+          DeviceEnrollmentIssueKind.serverFull,
+        );
+        expect(lab.bridge.attempts, hasLength(attempts));
+        lab.close();
+      });
+    }
+
+    for (final reopened in [false, true]) {
+      testWidgets('a tunnel resumed without the account is no failed server '
+          'change (window opened again: $reopened)', (tester) async {
+        final lab = await _enrolled(tester, preference: 'wireguard');
+        await _run(tester, lab.app.setAutomaticReconnect(false));
+        lab.server.silent.add(serverA.id);
+        lab.bridge.connected = false;
+        await _elapse(tester, const Duration(seconds: 30));
+        // Its failure makes the window forget the server of the last tunnel.
+        await _run(tester, lab.app.retryConnection());
+        lab.server.silent.clear();
+        lab.server.beforeRequest['devices'] = () =>
+            throw refusal(HttpStatus.unauthorized, 'unauthorized');
+        await _run(tester, lab.app.refreshDevices());
+        if (reopened) {
+          lab.store.automaticReconnectSetting = false;
+          lab.server.beforeRequest['me'] = () =>
+              throw refusal(HttpStatus.unauthorized, 'unauthorized');
+          await _run(tester, lab.open().initialize());
+        }
+        expect(lab.app.profile, isNull);
+        _expectBlocked(lab);
+
+        await _run(tester, lab.app.setAutomaticReconnect(true));
+        await _elapse(tester, const Duration(minutes: 6));
+        if (PlatformFeatures.endlessReconnect) {
+          expect(lab.app.vpnStatus, VpnStatus.connected);
+          expect(lab.app.errorMessage, isNot(contains('changement de serveur')));
+        } else {
+          _expectBlocked(lab);
+        }
+        lab.close();
+      });
+    }
+
+    for (final byItself in [true, false]) {
+      testWidgets('the same server back ${byItself ? 'by itself' : 'with the '
+                'next attempt'} is no failed server change', (tester) async {
+        final lab = await _enrolled(tester, preference: 'wireguard');
+        lab.store.automaticReconnectSetting = false;
+        // The window opens over the tunnel, whose server it does not know.
+        final app = lab.open();
+        await _run(tester, app.initialize());
+        expect(app.vpnStatus, VpnStatus.connected);
+        expect(app.tunnelLocationId, isNull);
+        lab.bridge.connected = false;
+        await _elapse(tester, const Duration(seconds: 30));
+        _expectBlocked(lab);
+        await _run(tester, app.setAutomaticReconnect(true));
+        await _elapse(tester, const Duration(seconds: 10));
+        if (byItself) lab.bridge.connected = true;
+        await _elapse(tester, const Duration(minutes: 6));
+        if (PlatformFeatures.endlessReconnect) {
+          expect(app.vpnStatus, VpnStatus.connected);
+          expect(app.errorMessage, isNull);
+        } else {
+          _expectBlocked(lab);
+        }
+        lab.close();
+      });
+    }
+
+    for (final (reason, change) in <(String, FutureOr<void> Function(DeviceLab))>[
+      (
+        'without the automatic reconnection',
+        (lab) => lab.app.setAutomaticReconnect(false),
+      ),
+      (
+        'after a Disconnect that failed',
+        (lab) {
+          lab.bridge.failDisconnect = true;
+          return lab.app.disconnectVpn();
+        },
+      ),
+      (
+        'after an attempt that the user cancelled',
+        (lab) async {
+          final answer = Completer<void>();
+          lab.bridge.duringHandshake = () => answer.future;
+          final retrying = lab.app.retryConnection();
+          await Future<void>.delayed(const Duration(seconds: 1));
+          expectSync(lab.app.canCancelConnection, isTrue);
+          lab.bridge.failDisconnect = true;
+          final stopping = lab.app.disconnectVpn();
+          answer.complete();
+          await Future.wait([retrying, stopping]);
+        },
+      ),
+      (
+        'behind the session of another account',
+        (lab) => lab.bridge.ownedByAnotherUser = true,
+      ),
+      (
+        'while a server change is followed',
+        (lab) => lab.app.locationMigration = LocationMigration(
+          migrationId: 'migration-1',
+          deviceId: lab.app.currentDeviceId!,
+          sourceLocationId: serverA.id,
+          targetLocationId: serverB.id,
+          status: LocationMigrationStatus.draining,
+          retryAfterSeconds: 60,
+        ),
+      ),
+    ]) {
+      testWidgets('a first connection that failed stays so $reason', (
+        tester,
+      ) async {
+        final lab = await failed(tester);
+        await _run(tester, Future.sync(() => change(lab)));
+        final attempts = lab.bridge.attempts.length;
+        final prepares = lab.bridge.prepareCalls;
+        lab.server.silent.clear();
+        await _elapse(tester, const Duration(minutes: 6));
+        expect(lab.app.vpnStatus, isNot(VpnStatus.connected));
+        expect(lab.bridge.attempts, hasLength(attempts));
+        expect(lab.bridge.prepareCalls, prepares);
+        expect(lab.bridge.protectionActive, isTrue);
+        lab.close();
+      });
+    }
 
     for (final removed in [false, true]) {
       testWidgets('a first enrollment without an answer '

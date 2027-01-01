@@ -1758,6 +1758,30 @@ void main() {
       app.dispose();
     });
 
+    testWidgets('resumes no earlier server while the service carries it out', (
+      tester,
+    ) async {
+      withHostPlatform(HostPlatform.macos);
+      final server = _Server(at: frankfurt1)..failure = _pending;
+      final openVpn = _OpenVpn()
+        ..connected = true
+        ..protectionActive = true;
+      final app = _app(server, _Store(), openVpn);
+      await app.initialize();
+      expect(app.vpnStatus, VpnStatus.connected);
+      await app.prepareLocationChange(frankfurt2);
+      await app.confirmPreparedLocationChange();
+      await elapse(tester, 360);
+      expect(app.vpnStatus, VpnStatus.blocked);
+      expect(openVpn.replays, 0);
+
+      server.at = frankfurt2;
+      await elapse(tester, 12);
+      expect(app.vpnStatus, VpnStatus.connected);
+      expect(app.tunnelLocationId, frankfurt2.id);
+      app.dispose();
+    });
+
     testWidgets('goes on after a last connection that this Mac failed, when '
         'an automatic attempt asked for the change', (tester) async {
       withHostPlatform(HostPlatform.macos);

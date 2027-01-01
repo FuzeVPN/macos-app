@@ -352,9 +352,10 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
       cancelled: _controller.connectCancelledWhileBlocked,
     );
     if (event == null) return;
-    // Each quick attempt that failed was notified already.
+    // The failure that these attempts follow was notified already.
     if (_controller.isSlowReconnectAttempt &&
         (event == VpnNotificationEvent.failedWhileBlocked ||
+            event == VpnNotificationEvent.cancelledWhileBlocked ||
             event == VpnNotificationEvent.importantError)) {
       return;
     }
