@@ -354,10 +354,11 @@ cleanup. The application reports the original local error in all cases.
 
 At launch, unless the user uninstalled the extension, and before the first
 prepare or connect, the application submits
-`OSSystemExtensionRequest.activationRequest`; a newer bundled version replaces
-the active one. It asks again after a session that did not start and gave no
-reason, because the user may have turned the extension off in System Settings
-meanwhile; an extension that is still enabled is kept. Cancelling a connection
+`OSSystemExtensionRequest.activationRequest`; a bundled extension with another
+version or build number, even an older one, replaces the active one. It asks
+again after a session that did not start and gave no reason, because the user
+may have turned the extension off in System Settings meanwhile; an extension
+that is still enabled is kept. Cancelling a connection
 leaves that wait at once, whatever macOS is doing, so that a **Disconnect** can
 run. Activation requires the application to run from `/Applications` and the
 user's approval in System Settings. A preparation or a connection can therefore
