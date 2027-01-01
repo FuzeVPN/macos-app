@@ -7,7 +7,7 @@
 // openvpn_connection_state.h, openvpn_worker_completion.h and
 // openvpn_diagnostic_state.h. The Windows command/postcondition evidence is
 // replaced by the macOS TunApplyFailure recorded in tun_builder_establish.
-// Portable C++: no platform or Core headers.
+// Portable C++ without Core headers; only the clock of Wait is of macOS.
 
 #if FUZE_WITH_OPENVPN
 
@@ -23,7 +23,14 @@
 #include <string_view>
 #include <utility>
 
+#include <time.h>
+
 namespace fuzevpn::ovpn {
+
+// Stops while the Mac sleeps, unlike steady_clock there.
+inline std::chrono::nanoseconds AwakeTime() {
+    return std::chrono::nanoseconds(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+}
 
 // A local pull-filter rejection is delivered as CLIENT_RESTART with this
 // prefix. A server asking for a normal restart must retain its retry.
@@ -152,13 +159,16 @@ struct OpenVpnConnectionState {
         terminal = true;
     }
 
+    // `maximum` counts the time awake, like the waits of the application: an
+    // attempt interrupted by a sleep keeps the rest of it.
     template <class WorkerFailed>
     bool Wait(std::unique_lock<std::mutex> &lock, std::condition_variable &ready,
               const std::function<bool()> &cancel_requested, bool *cancelled, WorkerFailed worker_failed,
-              std::chrono::steady_clock::duration maximum, std::chrono::steady_clock::duration slice) const {
+              std::chrono::steady_clock::duration maximum, std::chrono::steady_clock::duration slice,
+              const std::function<std::chrono::nanoseconds()> &awake = AwakeTime) const {
         if (cancelled) *cancelled = false;
         const auto settled = [&] { return connected || terminal || worker_failed(); };
-        const auto deadline = std::chrono::steady_clock::now() + maximum;
+        const auto deadline = awake() + maximum;
         while (true) {
             // CONNECTED may have woken this wait after a cancellation
             // arrived during the same slice. Cancellation wins.
@@ -167,7 +177,7 @@ struct OpenVpnConnectionState {
                 return false;
             }
             if (settled()) return connected && !worker_failed();
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = awake();
             if (now >= deadline) return false;
             const auto remaining = deadline - now;
             ready.wait_for(lock, remaining < slice ? remaining : slice, settled);

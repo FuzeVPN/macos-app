@@ -255,7 +255,9 @@ physical interface:
   within about 5 seconds (`on-demand rule put back`). Quit at the same moment
   ends the application only once the rule is saved;
 - put the Mac to sleep for a minute during a session start: the start goes on
-  after the wake instead of failing at once;
+  after the wake instead of failing at once. The same while OpenVPN connects to
+  a server that does not answer yet: the attempt keeps the rest of its 25
+  seconds after the wake, and succeeds if the server answers in that time;
 - make a first connection fail, without split tunnelling: from a disconnected
   application, turn Wi-Fi off, connect, wait for the error, turn Wi-Fi on and
   watch for 60 seconds. `scutil --nc status "FuzeVPN"` stays disconnected or

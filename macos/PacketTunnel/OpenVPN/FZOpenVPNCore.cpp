@@ -555,7 +555,7 @@ Outcome Engine::Impl::Connect(const ActivationInput &activation, std::string *pr
     // A cancellation during either must not start another worker.
     if (cancel_requested && cancel_requested()) return fail("connection_cancelled");
     CoreClient *const connecting = candidate.get();
-    const auto started = std::chrono::steady_clock::now();
+    const auto started = AwakeTime();
     // Taken before a failed attempt is stopped, whose events would replace
     // those of the failure.
     const auto record = [&](std::string_view failure) {
@@ -563,8 +563,7 @@ Outcome Engine::Impl::Connect(const ActivationInput &activation, std::string *pr
         if (auto state = Diagnostics()) attempt_record.state = state->Snapshot();
         attempt_record.failure = SafeOpenVpnFailure(failure);
         attempt_record.connect_ms = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)
-                .count());
+            std::chrono::duration_cast<std::chrono::milliseconds>(AwakeTime() - started).count());
         outcome.attempt = attempt_record;
     };
     {

@@ -241,6 +241,32 @@ using namespace fuzevpn::ovpn;
     XCTAssertFalse(cancelled);
 }
 
+- (void)testTheSleepOfTheMacDoesNotUseUpTheWaitOfAnAttempt {
+    OpenVpnConnectionState state;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::unique_lock<std::mutex> lock(mutex);
+    constexpr auto slice = std::chrono::milliseconds(5);
+    std::chrono::nanoseconds awake{0};
+    int polls = 0;
+    bool cancelled = true;
+    // Asleep for ten slices, more than the whole wait, then awake.
+    const bool success = state.Wait(lock, ready, [&] {
+        if (++polls > 10) awake += slice;
+        return false;
+    }, &cancelled, [] { return false; }, 3 * slice, slice, [&] { return awake; });
+    XCTAssertFalse(success);
+    XCTAssertFalse(cancelled);
+    XCTAssertTrue(awake == 3 * slice);
+
+    // The clock of an attempt is the one that sleep stops. This tells it from
+    // the other one only on a Mac that has slept since it started.
+    const double before = NSProcessInfo.processInfo.systemUptime;
+    const double now = std::chrono::duration<double>(AwakeTime()).count();
+    XCTAssertGreaterThan(now, before - 1);
+    XCTAssertLessThan(now, NSProcessInfo.processInfo.systemUptime + 1);
+}
+
 - (void)testLatePacketBatchesCannotCrossSessionsOrSocketPairs {
     using Batch = OpenVpnBridgeSession::Batch;
     OpenVpnBridgeSession bridge;
