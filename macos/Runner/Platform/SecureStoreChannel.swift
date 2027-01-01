@@ -86,42 +86,37 @@ enum SecureStore {
         let attempts: Int
     }
 
-    /// Upsert with the Windows retry budget. A concurrent add (duplicate) and
-    /// a locked keychain (interaction not allowed) are retried.
+    /// Retry only a concurrent add or a locked keychain, on the store queue.
+    private static func retry(stage: String, _ operation: () -> OSStatus) -> Failure? {
+        var status = operation()
+        var attempts = 1
+        for delay in retryDelaysMs {
+            guard status == errSecDuplicateItem || status == errSecInteractionNotAllowed else { break }
+            usleep(delay * 1000)
+            status = operation()
+            attempts += 1
+        }
+        guard status != errSecSuccess else { return nil }
+        return Failure(stage: stage, status: status, attempts: attempts)
+    }
+
     static func write(_ key: String, _ value: String) -> Failure? {
         var data = Data([formatVersion])
-        data.append(contentsOf: Array(value.utf8))
+        data.append(contentsOf: value.utf8)
         defer { data.resetBytes(in: 0..<data.count) }
         let target = item(key)
-        var status = errSecSuccess
-        for attempt in 1...(retryDelaysMs.count + 1) {
-            status = target.update(data)
-            if status == errSecItemNotFound {
-                status = target.add(data, label: "FuzeVPN")
-            }
-            if status == errSecSuccess { return nil }
-            let transient = status == errSecDuplicateItem || status == errSecInteractionNotAllowed
-            if !transient || attempt > retryDelaysMs.count {
-                return Failure(stage: "secure_store_write", status: status, attempts: attempt)
-            }
-            usleep(retryDelaysMs[attempt - 1] * 1000)
+        return retry(stage: "secure_store_write") {
+            let status = target.update(data)
+            return status == errSecItemNotFound ? target.add(data, label: "FuzeVPN") : status
         }
-        return Failure(stage: "secure_store_write", status: status, attempts: retryDelaysMs.count + 1)
     }
 
     static func delete(_ key: String) -> Failure? {
         let target = item(key)
-        var status = errSecSuccess
-        for attempt in 1...(retryDelaysMs.count + 1) {
-            status = target.delete()
-            if status == errSecSuccess || status == errSecItemNotFound { return nil }
-            let transient = status == errSecDuplicateItem || status == errSecInteractionNotAllowed
-            if !transient || attempt > retryDelaysMs.count {
-                return Failure(stage: "secure_store_delete", status: status, attempts: attempt)
-            }
-            usleep(retryDelaysMs[attempt - 1] * 1000)
+        return retry(stage: "secure_store_delete") {
+            let status = target.delete()
+            return status == errSecItemNotFound ? errSecSuccess : status
         }
-        return Failure(stage: "secure_store_delete", status: status, attempts: retryDelaysMs.count + 1)
     }
 }
 
@@ -154,7 +149,7 @@ enum UTF8Text {
 
     static func decode<C: Collection>(_ bytes: C) -> String? where C.Element == UInt8 {
         guard isValid(bytes) else { return nil }
-        return String(decoding: Array(bytes), as: UTF8.self)
+        return String(decoding: bytes, as: UTF8.self)
     }
 }
 

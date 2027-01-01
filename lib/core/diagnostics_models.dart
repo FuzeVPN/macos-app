@@ -604,6 +604,9 @@ class FrozenDiagnosticReport {
   }
   final Map<String, Object?> _json;
   final Uint8List bytes;
+  // The viewer and clipboard share one rendering of this immutable report.
+  // The queue and retries use the original canonical bytes.
+  late final String preview = const JsonEncoder.withIndent('  ').convert(_json);
   Map<String, Object?> get json => _json;
   Map<String, Object?> toJson() => _json;
   String get reportId => _json['report_id']! as String;

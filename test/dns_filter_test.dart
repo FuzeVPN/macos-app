@@ -7,6 +7,8 @@ import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/api_client.dart';
 import 'package:fuzevpn_macos/core/dns_filter.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/native_tunnel_errors.dart'
+    show otherSessionMessage;
 import 'package:fuzevpn_macos/core/secure_store.dart';
 import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/windows_update_controller.dart';
@@ -24,6 +26,7 @@ class _Api extends fixtures.ProbeApi {
 
   /// The service applies the next change, and its answer is lost.
   Object? lostAnswer;
+  void Function()? onAnswerLost;
   var held = _off;
   Object? readError;
 
@@ -50,6 +53,7 @@ class _Api extends fixtures.ProbeApi {
     if (lostAnswer case final error?) {
       lostAnswer = null;
       held = DnsFilterSettings(adBlocking: enabled, available: true);
+      onAnswerLost?.call();
       return Future.error(error);
     }
     return _next(DnsFilterSettings(adBlocking: enabled, available: true));
@@ -58,6 +62,7 @@ class _Api extends fixtures.ProbeApi {
 
 class _Store extends fixtures.ProbeStore {
   String? savedToken = 'synthetic-token';
+  void Function()? onTokenRead;
 
   @override
   Future<SecuritySettings> securitySettings() async =>
@@ -66,7 +71,11 @@ class _Store extends fixtures.ProbeStore {
   Future<SplitTunnelSettings> splitTunnelSettings() async =>
       SplitTunnelSettings.disabled;
   @override
-  Future<String?> token() async => savedToken;
+  Future<String?> token() async {
+    onTokenRead?.call();
+    return savedToken;
+  }
+
   @override
   Future<void> clearToken() async => savedToken = null;
 }
@@ -74,6 +83,17 @@ class _Store extends fixtures.ProbeStore {
 class _NoUpdates extends WindowsUpdateController {
   @override
   Future<void> checkForUpdates() async {}
+}
+
+class _ChangingOwner extends AppController {
+  _ChangingOwner(_Api api, _Store store) : super(api: api, store: store) {
+    profile = fixtures.account;
+  }
+
+  bool otherSession = false;
+
+  @override
+  bool get runtimeOwnedByAnotherUser => otherSession;
 }
 
 AppController _controller(_Api api, [_Store? store]) => AppController(
@@ -146,6 +166,77 @@ void main() {
       expect(app.dnsFilter, _on);
       expect(app.adBlockingShown, isTrue);
       expect(app.isLoadingDnsFilter, isFalse);
+    });
+
+    for (final writing in [false, true]) {
+      final method = writing ? 'PUT' : 'GET';
+      test('aucun $method si le VPN change de propriétaire pendant la lecture '
+          'du jeton', () async {
+        final api = _Api();
+        final store = _Store();
+        final app = _ChangingOwner(api, store)..dnsFilter = _off;
+        addTearDown(app.dispose);
+        store.onTokenRead = () => app.otherSession = true;
+
+        if (writing) {
+          await app.setAdBlocking(true);
+        } else {
+          await app.refreshDnsFilter();
+        }
+
+        expect(api.reads, isEmpty);
+        expect(api.writes, isEmpty);
+        expect(app.dnsFilter, _off);
+        expect(app.dnsFilterErrorMessage, otherSessionMessage);
+        expect(app.isLoadingDnsFilter, isFalse);
+        expect(app.isSavingDnsFilter, isFalse);
+        expect(app.adBlockingShown, isFalse);
+      });
+    }
+
+    test('un changement de propriétaire après le PUT empêche la relecture '
+        'sans affirmer que le changement a échoué', () async {
+      final api = _Api();
+      final app = _ChangingOwner(api, _Store());
+      addTearDown(app.dispose);
+      await app.refreshDnsFilter();
+      api
+        ..lostAnswer = const SocketException('synthetic')
+        ..onAnswerLost = () => app.otherSession = true;
+
+      await app.setAdBlocking(true);
+
+      expect(api.writes, [true]);
+      expect(api.reads, hasLength(1));
+      expect(app.dnsFilter, _off);
+      expect(app.isSavingDnsFilter, isFalse);
+      expect(app.dnsFilterErrorMessage, contains('n’a pas pu être confirmé'));
+
+      app.otherSession = false;
+      await app.refreshDnsFilter();
+      expect(api.reads, hasLength(2));
+      expect(app.dnsFilter, _on);
+      expect(app.dnsFilterErrorMessage, isNull);
+    });
+
+    test('une relecture bloquée ne confirme pas une écriture perdue', () async {
+      final api = _Api();
+      final app = _ChangingOwner(api, _Store());
+      addTearDown(app.dispose);
+      await app.refreshDnsFilter();
+      api
+        ..lostAnswer = const SocketException('synthetic')
+        ..onAnswerLost = () => app.otherSession = true;
+      await app.setAdBlocking(true);
+      await app.refreshDnsFilter();
+      expect(api.reads, hasLength(1));
+      expect(app.adBlockingShown, isFalse);
+
+      app.otherSession = false;
+      await app.setAdBlocking(false);
+      await app.setAdBlocking(false);
+      expect(api.writes, [true, false]);
+      expect(app.dnsFilterErrorMessage, isNull);
     });
 
     test('affiche la valeur demandée pendant l’enregistrement', () async {

@@ -167,6 +167,49 @@ void main() {
       expect(applied, 1);
     });
 
+    test('a synchronous listener queues its change after the first', () async {
+      final store = _Store();
+      final events = <String>[];
+      late final AppPreferences value;
+      late final Future<bool> second;
+      var queued = false;
+
+      Future<bool> save(ThemeMode mode) => value.persistExperience(
+        () {
+          events.add('write ${mode.name}');
+          return store.saveThemeMode(mode.name);
+        },
+        () {
+          events.add('apply ${mode.name}');
+          value.themeMode = mode;
+        },
+        'failure',
+      );
+
+      value = AppPreferences(
+        store: store,
+        window: const _Window('pc'),
+        isDisposed: () => false,
+        notify: () {
+          if (queued) return;
+          queued = true;
+          second = save(ThemeMode.system);
+        },
+      );
+
+      final first = save(ThemeMode.dark);
+      expect(value.experienceWritesPending, 2);
+      expect(await Future.wait([first, second]), [true, true]);
+      expect(events, [
+        'write dark',
+        'apply dark',
+        'write system',
+        'apply system',
+      ]);
+      expect(value.themeMode, ThemeMode.system);
+      expect(value.experienceWritesPending, 0);
+    });
+
     test('an experience write that fails keeps the old value', () async {
       final value = preferences(_Store()..failWrites = true);
       final saved = await value.persistExperience(

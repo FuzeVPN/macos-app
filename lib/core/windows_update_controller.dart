@@ -30,13 +30,11 @@ enum WindowsUpdateStatus {
 enum _UpdateOperation { check, prepare, install, discard }
 
 class WindowsUpdateController extends ChangeNotifier {
-  WindowsUpdateController({ApiClient? api, WindowsUpdateBridge? bridge})
-    : _api = api ?? ApiClient(),
-      _ownsApi = api == null,
-      _bridge = bridge ?? const WindowsUpdateBridge();
+  WindowsUpdateController({this._api, WindowsUpdateBridge? bridge})
+    : _bridge = bridge ?? const WindowsUpdateBridge();
 
-  final ApiClient _api;
-  final bool _ownsApi;
+  final ApiClient? _api;
+  ApiClient? _ownedApi;
   final WindowsUpdateBridge _bridge;
   WindowsUpdateStatus _status = WindowsUpdateStatus.idle;
   WindowsUpdateStatus get status => _status;
@@ -348,10 +346,13 @@ class WindowsUpdateController extends ChangeNotifier {
     bool revalidate = false,
   }) async {
     final environment = _environment!;
+    // macOS only needs the installation mode. Open a separate client for
+    // public manifests on the first update check and reuse it for retries.
+    final api = _api ?? (_ownedApi ??= ApiClient());
     final candidate = await _tracePhase<WindowsUpdateRelease?>(
       'manifest',
       'update_check',
-      () => _api.latestWindowsUpdate(
+      () => api.latestWindowsUpdate(
         arch: environment.arch,
         package: environment.package,
         revalidate: revalidate,
@@ -878,7 +879,7 @@ class WindowsUpdateController extends ChangeNotifier {
     if (_disposed) return;
     _disposed = true;
     _generation++;
-    if (_ownsApi) _api.close();
+    _ownedApi?.close();
     if (_operation == null) unawaited(_discardAfterDispose());
     super.dispose();
   }

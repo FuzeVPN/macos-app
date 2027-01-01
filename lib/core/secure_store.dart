@@ -34,39 +34,26 @@ class SecuritySettings {
       '${automaticReconnect ? 1 : 0}';
 
   static SecuritySettings? tryParse(String? value) {
-    final parts = value?.split('|');
-    if (parts == null) return null;
-    if (parts.length == 5 && parts.first == 'v3') {
-      final values = parts.skip(1).map(_parseBoolean).toList();
-      if (values.any((value) => value == null)) return null;
-      return SecuritySettings(
-        killSwitch: values[0]!,
-        dnsProtection: values[1]!,
-        webRtcProtection: values[2]!,
-        automaticReconnect: values[3]!,
-      );
-    }
-    if (parts.length == 6 && parts.first == 'v2') {
-      final values = parts.skip(1).map(_parseBoolean).toList();
-      if (values.any((value) => value == null)) return null;
-      return SecuritySettings(
-        killSwitch: values[0]!,
-        dnsProtection: values[1]!,
-        webRtcProtection: values[3]!,
-        automaticReconnect: values[4]!,
-      );
-    }
-    if (parts.length == 5 && parts.first == 'v1') {
-      final values = parts.skip(1).map(_parseBoolean).toList();
-      if (values.any((value) => value == null)) return null;
-      return SecuritySettings(
-        killSwitch: values[0]!,
-        dnsProtection: values[1]!,
-        webRtcProtection: true,
-        automaticReconnect: values[3]!,
-      );
-    }
-    return null;
+    if (value == null || value.isEmpty) return null;
+    final parts = value.split('|');
+    // Indices in the flags after the version. The old IPv6 flag at index 2
+    // in v1 and v2 still has to be valid. WebRTC defaults to on in v1.
+    final layout = switch ((parts.first, parts.length)) {
+      ('v1', 5) => (webRtc: null, reconnect: 3),
+      ('v2', 6) => (webRtc: 3, reconnect: 4),
+      ('v3', 5) => (webRtc: 2, reconnect: 3),
+      _ => null,
+    };
+    if (layout == null) return null;
+    final flags = parts.skip(1).map(_parseBoolean).toList(growable: false);
+    if (flags.any((flag) => flag == null)) return null;
+    final webRtc = layout.webRtc;
+    return SecuritySettings(
+      killSwitch: flags[0]!,
+      dnsProtection: flags[1]!,
+      webRtcProtection: webRtc == null || flags[webRtc]!,
+      automaticReconnect: flags[layout.reconnect]!,
+    );
   }
 
   static bool? _parseBoolean(String value) => switch (value) {
@@ -434,17 +421,14 @@ class SecureStore {
   Future<void> clearStealthCache() => _delete(_stealthCache);
 
   Future<StoredLocationMigration?> locationMigration() async {
-    final state = await _read(_migrationState);
+    final state = await _migrationRecord();
     if (state != null) {
-      final value = jsonDecode(state);
-      if (value is! Map<String, dynamic> ||
-          value['version'] != 1 ||
-          !value.containsKey('migration')) {
+      if (!state.containsKey('migration')) {
         throw const FormatException(
           'Reprise de changement de serveur invalide.',
         );
       }
-      final migration = value['migration'];
+      final migration = state['migration'];
       if (migration == null) return null;
       if (migration is! Map<String, dynamic>) {
         throw const FormatException(

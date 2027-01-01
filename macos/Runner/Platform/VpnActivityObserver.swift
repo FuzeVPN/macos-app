@@ -16,6 +16,7 @@ final class VpnActivityObserver {
 
     private var activity: NSObjectProtocol?
     private var hold = ActivityHold()
+    private var holdTimer: DispatchWorkItem?
     private var managers: [NETunnelProviderManager] = []
     private var observers: [NSObjectProtocol] = []
     private var lastStatus: NEVPNStatus?
@@ -68,11 +69,20 @@ final class VpnActivityObserver {
             ProcessInfo.processInfo.endActivity(current)
             activity = nil
         }
-        guard let remaining = remaining else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
+        guard let remaining = remaining else {
+            holdTimer?.cancel()
+            holdTimer = nil
+            return
+        }
+        // Repeated status notifications share the same end-of-session deadline.
+        guard holdTimer == nil else { return }
+        let timer = DispatchWorkItem { [weak self] in
             guard let self = self, let status = self.lastStatus else { return }
+            self.holdTimer = nil
             self.updateActivity(engaged: TunnelManagerProbe.isEngaged(status))
         }
+        holdTimer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: timer)
     }
 
     private func refreshMirror() {

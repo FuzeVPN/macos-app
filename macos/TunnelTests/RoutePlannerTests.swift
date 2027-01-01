@@ -56,6 +56,19 @@ final class RoutePlannerTests: XCTestCase {
         }
     }
 
+    func testNormalizationKeepsAdjacentRangesInBothFamilies() {
+        let prefixes = [
+            "2001:db8:0:1::1", "192.0.2.255", "2001:db8:0:2::/64",
+            "2001:db8::/64", "192.0.2.0/24", "2001:db8::/63",
+            "192.0.2.0/25", "2001:db8::/63", "192.0.3.0/24",
+        ].map { IpPrefix.make($0) }
+        let normalized = IpPrefix.normalize(prefixes)
+        XCTAssertEqual(texts(normalized), [
+            "192.0.2.0/24", "192.0.3.0/24", "2001:db8::/63", "2001:db8:0:2::/64",
+        ])
+        XCTAssertEqual(IpPrefix.normalize(normalized), normalized)
+    }
+
     func testSubtractionKeepsTheRestOfTheRange() {
         let rest = IpPrefix.subtract([IpPrefix.make("10.0.0.0/8")], [IpPrefix.make("10.64.0.0/10")])
         XCTAssertEqual(texts(rest), ["10.128.0.0/9", "10.0.0.0/10"])
@@ -271,6 +284,21 @@ final class RoutePlannerTests: XCTestCase {
     }
 
     // MARK: Plan in force
+
+    func testOnlyTheFirstSettingsReplyCounts() {
+        let error = NSError(domain: "Synthetic refusal", code: 9)
+        let success = PlanInForce.waitForSettings(timeout: 1) { reply in
+            reply(nil)
+            reply(error)
+        }
+        XCTAssertNil(success)
+
+        let refusal = PlanInForce.waitForSettings(timeout: 1) { reply in
+            reply(error)
+            reply(nil)
+        }
+        XCTAssertEqual((refusal as NSError?)?.code, 9)
+    }
 
     func testStandbyRequiresItsOwnTimelyAcknowledgement() throws {
         let protection = try options(mode: "include", ranges: ["203.0.113.0/24"])

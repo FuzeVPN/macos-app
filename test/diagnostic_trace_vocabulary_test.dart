@@ -682,6 +682,8 @@ void main() {
           r'(?:loaded|manager), stage: "(\w+)"',
           r'configurationError\(\w+, stage: "(\w+)"',
           r'Failure\(stage: "(\w+)"',
+          // SecureStore passes the caller's stage through its retry loop.
+          r'\bretry\(stage:\s*"(\w+)"',
           r'stage:@"(\w+)"',
         ]) {
           stages.addAll(
@@ -716,6 +718,7 @@ void main() {
           'network_settings',
           'message_size',
           'secure_store_write',
+          'secure_store_delete',
           'server_authorization',
           'openvpn_native_exception',
           'routes_apply',

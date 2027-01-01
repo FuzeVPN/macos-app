@@ -39,7 +39,9 @@ extension LocationMigrationFlow on AppController {
   /// OpenVPN change stored earlier is over, whatever is still said of it.
   void _forgetStoredLocationMigration() {
     if (isLocationMigrationActive) return;
-    if (_migration.resumingId != null) {
+    // A read can already hold the old marker while awaiting the session.
+    // Invalidate that read too, before clearing the durable copy.
+    if (_migration.resumingId != null || _migration.markerReads > 0) {
       _migration.cancelPolling();
       _migration.resumingId = null;
     }
@@ -88,7 +90,7 @@ extension LocationMigrationFlow on AppController {
   /// service check or while the choice was being saved. A server that holds
   /// this device may be full and therefore absent from discovery.
   Location? _currentDestination(Location request) {
-    final listed = locations.where((node) => node.id == request.id).firstOrNull;
+    final listed = _listedLocation(request.id);
     if (listed != null) return listed;
     if (request.id == _fullLocationId) return null;
     if (!_devicePlacedOn(request)) {
@@ -213,8 +215,7 @@ extension LocationMigrationFlow on AppController {
     final current = _currentStealthLocation;
     final previous = current == null || current.id == target.id
         ? null
-        : locations.where((item) => item.id == current.id).firstOrNull ??
-              current;
+        : _listedLocation(current.id) ?? current;
     if (sourceProtocol != null &&
         !await _serviceCanChangeLocation(
           needsAccount:
@@ -913,10 +914,19 @@ extension LocationMigrationFlow on AppController {
     final String? token;
     final StoredLocationMigration? pendingMarker;
     try {
-      token = await _safe<String?>(_accessToken());
       pendingMarker = await _safe<StoredLocationMigration?>(
         _store.locationMigration(),
       );
+      // Most launches have no migration. Only reopen the session for a
+      // matching marker, keeping the read reserved through both awaits.
+      final needsToken =
+          pendingMarker != null &&
+          activeProfile != null &&
+          pendingMarker.userId == activeProfile.userId &&
+          pendingMarker.deviceId == currentDeviceId &&
+          epoch == _migration.epoch &&
+          _isCurrentSession(sessionEpoch, activeProfile.userId);
+      token = needsToken ? await _safe<String?>(_accessToken()) : null;
     } finally {
       _migration.markerReads--;
     }
@@ -964,7 +974,7 @@ extension LocationMigrationFlow on AppController {
       // catalogue selection then predates this recovered, durable choice.
       if (_migration.chosenLocationId == saved.id &&
           (selectedLocation?.id ?? _unavailableLocationId) != saved.id) {
-        final chosen = locations.where((node) => node.id == saved.id).firstOrNull;
+        final chosen = _listedLocation(saved.id);
         if (chosen == null) {
           _markUnavailableLocation(saved.id);
           if (saved.refused) _fullLocationId = saved.id;
@@ -982,9 +992,7 @@ extension LocationMigrationFlow on AppController {
       _notify();
       return;
     }
-    final target = locations
-        .where((item) => item.id == marker.targetLocationId)
-        .firstOrNull;
+    final target = _listedLocation(marker.targetLocationId);
     _migration.restoredProtocols = marker.targetProtocols;
     pendingTargetLocation = target ??
         (pendingTargetLocation?.id == marker.targetLocationId
@@ -1034,9 +1042,7 @@ extension LocationMigrationFlow on AppController {
         migration.status == LocationMigrationStatus.activating) {
       _migration.observed = true;
     }
-    final advertised = locations
-        .where((item) => item.id == migration.targetLocationId)
-        .firstOrNull;
+    final advertised = _listedLocation(migration.targetLocationId);
     if (advertised?.protocolsAdvertised == true ||
         pendingTargetLocation?.id != migration.targetLocationId) {
       pendingTargetLocation = advertised;
@@ -1082,10 +1088,7 @@ extension LocationMigrationFlow on AppController {
   }
 
   String _locationName(String locationId) =>
-      locations
-          .where((item) => item.id == locationId)
-          .firstOrNull
-          ?.displayName.trim() ??
+      _listedLocation(locationId)?.displayName.trim() ??
       '';
 
   /// Polls the server's migration until it ends (see
@@ -1172,7 +1175,7 @@ extension LocationMigrationFlow on AppController {
   /// capabilities to its legacy WireGuard default, never to an explicit
   /// withdrawal. A stored list is usable only for this marker's destination.
   Location? _readyLocation(String targetId) {
-    final listed = locations.where((item) => item.id == targetId).firstOrNull;
+    final listed = _listedLocation(targetId);
     final device = _deviceRegistry.current?.location;
     final confirmed = device?.id == targetId ? device : null;
     final pending = pendingTargetLocation?.id == targetId
@@ -1310,8 +1313,7 @@ extension LocationMigrationFlow on AppController {
           if (!stillCurrent()) return;
           if (restoreListed) {
             _applyLocation(
-              locations.where((node) => node.id == listed.id).firstOrNull ??
-                  listed,
+              _listedLocation(listed.id) ?? listed,
               operationId: operationId,
             );
           }

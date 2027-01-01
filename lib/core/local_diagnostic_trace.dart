@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -24,7 +25,7 @@ class LocalDiagnosticTrace {
     Iterable<String> currentLines = const [],
     bool includePersisted = true,
   }) async {
-    final events = <Map<String, Object?>>[];
+    final unique = <String, Map<String, Object?>>{};
     var status = 'absent';
     var truncated = false;
     var discarded = 0;
@@ -39,7 +40,7 @@ class LocalDiagnosticTrace {
         status = 'rejected';
       } else {
         if (!includePersisted && status == 'absent') status = 'ok';
-        events.add(event);
+        unique[jsonEncode(event)] = event;
       }
     }
 
@@ -100,11 +101,11 @@ class LocalDiagnosticTrace {
 
     // This queue is bounded independently of the injected iterable. Preserve
     // only its latest lines without constructing an unbounded intermediate list.
-    final recent = <String>[];
+    final recent = ListQueue<String>();
     for (final line in currentLines) {
-      recent.add(line);
+      recent.addLast(line);
       if (recent.length > maximumEvents) {
-        recent.removeAt(0);
+        recent.removeFirst();
         truncated = true;
         discarded++;
       }
@@ -113,22 +114,16 @@ class LocalDiagnosticTrace {
       acceptLine(line);
     }
 
-    final unique = <String, Map<String, Object?>>{};
-    for (final event in events) {
-      unique[jsonEncode(event)] = event;
-    }
-    final ordered = unique.values.toList()
+    // The deduplication key also breaks ties without re-encoding each pair.
+    final ordered = unique.entries.toList()
       ..sort((a, b) {
-        final timestamp = (a['timestamp'] as String).compareTo(
-          b['timestamp'] as String,
+        final timestamp = (a.value['timestamp'] as String).compareTo(
+          b.value['timestamp'] as String,
         );
-        return timestamp != 0
-            ? timestamp
-            : jsonEncode(a).compareTo(jsonEncode(b));
+        return timestamp != 0 ? timestamp : a.key.compareTo(b.key);
       });
-    if (ordered.length > maximumEvents) {
-      final dropped = ordered.length - maximumEvents;
-      ordered.removeRange(0, dropped);
+    final dropped = math.max(0, ordered.length - maximumEvents);
+    if (dropped > 0) {
       discarded += dropped;
       truncated = true;
     }
@@ -136,7 +131,7 @@ class LocalDiagnosticTrace {
       'status': status,
       'truncated': truncated,
       'discarded_lines': discarded,
-      'events': ordered,
+      'events': [for (final entry in ordered.skip(dropped)) entry.value],
     };
   }
 

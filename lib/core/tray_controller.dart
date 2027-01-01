@@ -19,6 +19,18 @@ import 'window_bridge.dart';
 /// What the menu's connection item does, as decided when that menu was built.
 enum _ConnectionItemIntent { connect, stop, retryVerification, verifyAccount }
 
+// AppKit replaces every menu item, including one the user is pointing at.
+// Compare the visible menu and its action before allocating new item IDs.
+typedef _TrayMenuState = ({
+  int generation,
+  AppLanguage language,
+  String status,
+  _ConnectionItemIntent intent,
+  String connectionLabel,
+  bool disabled,
+  bool offersForcedStop,
+});
+
 // Compare the facts in a connection notice independently of the language
 // and the generation of an otherwise identical set of routes.
 typedef _ConnectionNotice = ({String message, LocationName? location});
@@ -63,6 +75,7 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
   ({_NoticeKind kind, _ConnectionNotice? connected})? _lastNotification;
   // The badge the plugin last accepted; null to send it again.
   TrayIconBadge? _appliedBadge;
+  _TrayMenuState? _appliedMenu;
   // The intent of the connection item in the menu Windows currently holds.
   // A click acts on it, never on a toggle evaluated at click time: a menu
   // that went stale can then neither start nor stop the VPN the wrong way.
@@ -106,8 +119,11 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
     try {
       await _setIcon();
       if (generation != _generation) return;
-      await tray.trayManager.setToolTip('FuzeVPN');
-      if (generation != _generation) return;
+      // On macOS the first refresh sets the full VoiceOver label directly.
+      if (!PlatformFeatures.isMacOS) {
+        await tray.trayManager.setToolTip('FuzeVPN');
+        if (generation != _generation) return;
+      }
       _isReady = true;
       await _refreshMenu();
       if (generation != _generation || !_isReady) return;
@@ -516,8 +532,16 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
             VpnStatus.disconnected => strings.text('VPN : non protégé'),
           };
 
-    await tray.trayManager.setToolTip('FuzeVPN — $status');
-    if (!_isReady || generation != _generation) return;
+    // On Windows setToolTip also probes and restores the Explorer icon.
+    // A replacement icon must receive its own tooltip and menu.
+    final previous = _appliedMenu;
+    if (previous == null ||
+        previous.generation != generation ||
+        previous.language != strings.language ||
+        previous.status != status) {
+      await tray.trayManager.setToolTip('FuzeVPN — $status');
+      if (!_isReady || generation != _generation) return;
+    }
 
     // The icon itself shows the state, not only its tooltip.
     final badge = trayIconBadgeFor(
@@ -529,16 +553,48 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
           (_controller.tunnelScopeUnknown || _controller.tunnelHasExceptions),
     );
     if (badge != _appliedBadge) {
+      TrayIconBadge? accepted;
       try {
         await tray.trayManager.setIconBadge(badge.channelValue);
-        _appliedBadge = badge;
+        accepted = badge;
       } catch (_) {
         // The plugin keeps and retries the icon itself; the badge is sent
         // again with the next refresh. Never a reason to drop the tray.
-        _appliedBadge = null;
       }
       if (!_isReady || generation != _generation) return;
+      _appliedBadge = accepted;
     }
+
+    final connectionLabel = switch (intent) {
+      _ConnectionItemIntent.retryVerification ||
+      _ConnectionItemIntent.verifyAccount => strings.text('Réessayer'),
+      _ConnectionItemIntent.stop => strings.text('Déconnecter'),
+      _ConnectionItemIntent.connect =>
+        canQuickConnect
+            ? strings.text('Connexion rapide')
+            : strings.text('Se connecter'),
+    };
+    final disabled =
+        (isBusy && !canCancel) ||
+        _controller.runtimeOwnedByAnotherUser ||
+        // The controller ignores Connect during a sign-in. At launch it
+        // still reads the account, and may connect by itself.
+        (intent == _ConnectionItemIntent.connect &&
+            (_controller.isSigningIn || !_controller.isInitialized)) ||
+        (intent == _ConnectionItemIntent.verifyAccount &&
+            _controller.isVerifyingSavedSession);
+    final menu = PlatformFeatures.isMacOS
+        ? (
+            generation: generation,
+            language: strings.language,
+            status: status,
+            intent: intent,
+            connectionLabel: connectionLabel,
+            disabled: disabled,
+            offersForcedStop: offersForcedStop,
+          )
+        : null;
+    if (menu != null && menu == previous) return;
 
     // Recorded in the same turn as the menu it describes replaces the
     // previous one: clicks are resolved against that menu.
@@ -551,25 +607,8 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
           tray.MenuItem.separator(),
           tray.MenuItem(
             key: 'connection',
-            label: switch (intent) {
-              _ConnectionItemIntent.retryVerification ||
-              _ConnectionItemIntent.verifyAccount => strings.text('Réessayer'),
-              _ConnectionItemIntent.stop => strings.text('Déconnecter'),
-              _ConnectionItemIntent.connect =>
-                canQuickConnect
-                    ? strings.text('Connexion rapide')
-                    : strings.text('Se connecter'),
-            },
-            disabled:
-                (isBusy && !canCancel) ||
-                _controller.runtimeOwnedByAnotherUser ||
-                // The controller ignores Connect during a sign-in. At launch
-                // it still reads the account, and connects by itself if the
-                // user chose so.
-                (intent == _ConnectionItemIntent.connect &&
-                    (_controller.isSigningIn || !_controller.isInitialized)) ||
-                (intent == _ConnectionItemIntent.verifyAccount &&
-                    _controller.isVerifyingSavedSession),
+            label: connectionLabel,
+            disabled: disabled,
           ),
           if (offersForcedStop)
             tray.MenuItem(
@@ -587,6 +626,7 @@ class TrayController with tray.TrayListener, WidgetsBindingObserver {
         ],
       ),
     );
+    if (_isReady && generation == _generation) _appliedMenu = menu;
   }
 
   @override

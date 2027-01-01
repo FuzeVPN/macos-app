@@ -420,34 +420,30 @@ extension AppLanguageLocale on AppLanguage {
       this == AppLanguage.hebrew ||
       this == AppLanguage.pashto;
 
+  // Persisted identifiers and the legacy, script and region aliases we read.
+  static final _byStorageValue = <String, AppLanguage>{
+    for (final language in AppLanguage.values) language.storageValue: language,
+    'pt': AppLanguage.brazilianPortuguese,
+    'no': AppLanguage.norwegian,
+    'nn': AppLanguage.norwegian,
+    'tl': AppLanguage.filipino,
+    'iw': AppLanguage.hebrew,
+    'pa_Guru': AppLanguage.punjabi,
+    'az_Latn': AppLanguage.azerbaijani,
+    'uz_Latn': AppLanguage.uzbek,
+    'sr_Cyrl': AppLanguage.serbian,
+    'ha_Latn': AppLanguage.hausa,
+    'zh': AppLanguage.simplifiedChinese,
+    'zh_TW': AppLanguage.traditionalChinese,
+    'zh_HK': AppLanguage.traditionalChinese,
+    'zh_MO': AppLanguage.traditionalChinese,
+    'zh_CN': AppLanguage.simplifiedChinese,
+    'zh_SG': AppLanguage.simplifiedChinese,
+  };
+
   static AppLanguage fromStorage(String? value) {
-    final normalized = value?.replaceAll('-', '_');
-    if (normalized == 'pt') return AppLanguage.brazilianPortuguese;
-    if (normalized == 'no' || normalized == 'nn') return AppLanguage.norwegian;
-    if (normalized == 'tl') return AppLanguage.filipino;
-    if (normalized == 'iw') return AppLanguage.hebrew;
-    for (final (code, script, language) in [
-      ('pa', 'Guru', AppLanguage.punjabi),
-      ('az', 'Latn', AppLanguage.azerbaijani),
-      ('uz', 'Latn', AppLanguage.uzbek),
-      ('sr', 'Cyrl', AppLanguage.serbian),
-      ('ha', 'Latn', AppLanguage.hausa),
-    ]) {
-      if (normalized == '${code}_$script') return language;
-    }
-    if (normalized == 'zh') return AppLanguage.simplifiedChinese;
-    if (normalized == 'zh_TW' ||
-        normalized == 'zh_HK' ||
-        normalized == 'zh_MO') {
-      return AppLanguage.traditionalChinese;
-    }
-    if (normalized == 'zh_CN' || normalized == 'zh_SG') {
-      return AppLanguage.simplifiedChinese;
-    }
-    for (final language in AppLanguage.values) {
-      if (language.storageValue == normalized) return language;
-    }
-    return AppLanguage.system;
+    if (value == null) return AppLanguage.system;
+    return _byStorageValue[value.replaceAll('-', '_')] ?? AppLanguage.system;
   }
 
   /// This language or, for [AppLanguage.system], the one the system asks for.
@@ -766,10 +762,18 @@ class AppStrings {
 }
 
 class AppLocalizations {
-  const AppLocalizations(this.locale);
+  const AppLocalizations(this.locale) : _strings = null;
+
+  // The delegate resolves the language once for all texts in this locale.
+  AppLocalizations._resolved(AppLanguage language)
+    : locale = language.locale!,
+      _strings = AppStrings.forLanguage(language);
+
   final Locale locale;
+  final AppStrings? _strings;
   AppStrings get strings =>
-      AppStrings.forLanguage(AppLanguageLocale.fromLocale(locale));
+      _strings ?? AppStrings.forLanguage(AppLanguageLocale.fromLocale(locale));
+
   static AppLocalizations of(BuildContext context) =>
       Localizations.of<AppLocalizations>(context, AppLocalizations)!;
   static const delegate = _AppLocalizationsDelegate();
@@ -785,7 +789,7 @@ class _AppLocalizationsDelegate
   @override
   Future<AppLocalizations> load(Locale locale) async {
     await initializeAppDateFormatting();
-    return AppLocalizations(AppStrings.resolveLocale(locale));
+    return AppLocalizations._resolved(AppLanguageLocale.fromLocale(locale));
   }
 
   @override

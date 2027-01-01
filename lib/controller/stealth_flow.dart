@@ -141,7 +141,7 @@ extension StealthFlow on AppController {
     // The device list can arrive after discovery. Resolve its confirmed
     // server now for every protocol, even if discovery never runs again.
     if (_awaitingReconnectServer && wanted != null) {
-      final listed = locations.where((node) => node.id == wanted).firstOrNull;
+      final listed = _listedLocation(wanted);
       if (listed != null) {
         selectedLocation = listed;
         _locationSelectionUnavailable = false;
