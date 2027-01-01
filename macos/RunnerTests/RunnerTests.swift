@@ -2744,6 +2744,57 @@ final class RunnerTests: XCTestCase {
         }
     }
 
+    /// No account can use it any more: a new identity or a reset goes over
+    /// it, and every other key stays.
+    func testADamagedAmneziaWgKeyIsReplaced() throws {
+        let item = IdentityStore.amneziaWgIdentityItem
+        let keptFirst = IdentityStore.keptItem(item, of: "account-a")
+        let keptSecond = IdentityStore.keptItem(item, of: "account-b")
+        let first = try XCTUnwrap(identityRecords(of: "account-a")[item])
+        let second = try XCTUnwrap(identityRecords(of: "account-b")[item])
+        var broken = try XCTUnwrap(JSONSerialization.jsonObject(with: first) as? [String: Any])
+        broken["privateKey"] = "damaged"
+        for damaged in [Data("damaged".utf8), try JSONSerialization.data(withJSONObject: broken)] {
+            var stored = [item: damaged, keptSecond: second]
+            let items = IdentityItems(
+                read: { item in
+                    guard let data = stored[item] else { return .missing }
+                    return .found(data)
+                },
+                write: { item, data in
+                    stored[item] = data
+                    return errSecSuccess
+                },
+                delete: { item in
+                    stored.removeValue(forKey: item)
+                    return errSecSuccess
+                }
+            )
+            func publicKey(create: Bool = true, engineRunning: Bool = false) -> String? {
+                IdentityStore.amneziaWgIdentity(
+                    account: "account-a", create: create, engineRunning: engineRunning, items: items
+                )?.publicKey
+            }
+
+            // Only when a new identity is asked for, and nothing runs.
+            XCTAssertNil(publicKey(create: false))
+            XCTAssertNil(publicKey(engineRunning: true))
+            XCTAssertEqual(stored, [item: damaged, keptSecond: second])
+            let created = try XCTUnwrap(publicKey())
+            XCTAssertEqual(publicKey(create: false), created)
+            XCTAssertEqual(stored[keptSecond], second)
+
+            // The key kept for the account comes before a new one.
+            stored = [item: damaged, keptFirst: first, keptSecond: second]
+            XCTAssertNotNil(publicKey())
+            XCTAssertEqual(stored, [item: first, keptSecond: second])
+
+            stored = [item: damaged, keptSecond: second]
+            XCTAssertTrue(IdentityStore.resetAmneziaWg(account: "account-a", items: items))
+            XCTAssertEqual(stored, [keptSecond: second])
+        }
+    }
+
     func testADamagedIdentityStaysForItsReader() {
         let damaged = Data("damaged".utf8)
         var stored = [IdentityStore.openVpnActiveItem: damaged]
