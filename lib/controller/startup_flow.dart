@@ -45,8 +45,9 @@ extension _StartupFlow on AppController {
       await _loadStealthCache();
     }
     // Preserve only the launch request that was deferred by an unavailable
-    // service. A later preference change or an explicit retry is not a request
-    // to connect automatically.
+    // service, or on macOS by a VPN configuration that could not be read. A
+    // later preference change or an explicit retry is not a request to connect
+    // automatically.
     // A connectivity hint received during this startup deferred it too (see
     // [_handleWindowsConnectivityEvent]).
     if (currentStartupSession()) {
@@ -55,7 +56,9 @@ extension _StartupFlow on AppController {
           _canAutoConnectOnLaunch &&
           (_deferredStartupAutoConnect ||
               (_runtimeVerificationPending &&
-                  _runtimeVerificationFailureCode == 'broker_unavailable'));
+                  (PlatformFeatures.sharedVpnConfiguration ||
+                      _runtimeVerificationFailureCode ==
+                          'broker_unavailable')));
     }
     _traceControllerPhase(
       'startup',

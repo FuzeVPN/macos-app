@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/api_client.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/core/secure_store.dart';
 import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/windows_update_controller.dart';
@@ -15,6 +16,7 @@ import 'package:fuzevpn_macos/l10n/generated_catalogs.dart';
 import 'package:fuzevpn_macos/main.dart';
 
 import 'support/audit_fixtures.dart' as fixture;
+import 'support/desktop_platforms.dart';
 
 const _unknownProtectionMessage =
     'FuzeVPN ne peut pas vérifier l’état du VPN. Réessayez la vérification.';
@@ -231,6 +233,16 @@ class _SignInController extends AppController {
   Future<void> initialize() async {}
 }
 
+/// On macOS, the launch waits for native preferences that answer nothing here.
+Future<void> _initialize(WidgetTester tester, AppController app) async {
+  var done = false;
+  unawaited(app.initialize().whenComplete(() => done = true));
+  for (var tick = 0; tick < 100 && !done; tick++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+  expect(done, isTrue);
+}
+
 Future<void> _pumpApp(WidgetTester tester, AppController controller) async {
   tester.view.physicalSize = const Size(1280, 900);
   tester.view.devicePixelRatio = 1;
@@ -416,6 +428,30 @@ void main() {
       },
     );
   }
+
+  testWidgets('macOS: a launch connects once the VPN configuration that could '
+      'not be read at first is', (tester) async {
+    withHostPlatform(HostPlatform.macos);
+    final wg = _StartupWireGuard()..statusUnavailable = true;
+    final ov = _StartupOpenVpn()..statusUnavailable = true;
+    final app = _makeController(
+      api: _StartupApi(),
+      store: _StartupStore()..autoConnect = true,
+      wireguard: wg,
+      openVpn: ov,
+    );
+    await _initialize(tester, app);
+    expect(app.runtimeVerificationPending, isTrue);
+    expect(wg.prepareCalls + wg.connectCalls, 0);
+
+    wg.statusUnavailable = ov.statusUnavailable = false;
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump();
+    expect(app.runtimeVerificationPending, isFalse);
+    expect(app.vpnStatus, VpnStatus.connected);
+    expect(wg.connectCalls, 1);
+    app.dispose();
+  });
 
   for (final cancellation in ['disabled', 'explicit retry', 'sign out']) {
     testWidgets('delayed launch is cancelled by $cancellation', (tester) async {
