@@ -3198,7 +3198,9 @@ final class TunnelController {
     }
 
     /// A single running session takes precedence, then an armed rule, then
-    /// a profile that has not been released. Ties cannot authorize a command.
+    /// a profile that has not been released. Between equals, the one that is
+    /// enabled: macOS enables one VPN configuration at a time. Ties that
+    /// remain cannot authorize a command.
     /// Invalidation and uninstall still need the complete set of managers.
     private func loadManagers(
         create: Bool,
@@ -3227,7 +3229,9 @@ final class TunnelController {
                 let running = ours.filter { TunnelController.isRunning(self.environment.status($0)) }
                 let armed = ours.filter(Self.isRuleArmed)
                 let unreleased = ours.filter { !Self.isMarkedReleased($0) }
-                let candidates = [running, armed, unreleased, ours].first { !$0.isEmpty } ?? []
+                let candidates = [
+                    running, armed, unreleased.filter { $0.isEnabled }, unreleased, ours.filter { $0.isEnabled }, ours,
+                ].first { !$0.isEmpty } ?? []
                 guard candidates.count <= 1 else {
                     self.manager = nil
                     self.managerSaved = false
