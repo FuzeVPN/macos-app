@@ -5589,13 +5589,19 @@ class AppController extends ChangeNotifier {
       } else if (!accountEnded &&
           (_failedLocationChange != null ||
               (protocol == VpnProtocol.openVpn &&
-                  _openVpnRenewalDueForReconnect))) {
+                  (_openVpnRenewalDueForReconnect ||
+                      (_nativeResumeUnanswered && canConnectToTarget))))) {
         // The broker would replay its cached certificate without any date
         // check: one due for renewal is renewed through the control plane
         // first. A server change left nothing to replay. Like
         // [retryConnection], this never disconnects first: the
         // native prepare rebuilds a retained kill switch candidate-first, so
         // traffic stays blocked until the new tunnel is up.
+        if (protocol == VpnProtocol.openVpn) {
+          // A silent server may have another profile. The attempt after this
+          // one resumes again: only a resume works without the service.
+          _nativeResumeUnanswered = false;
+        }
         await _startDeviceConnection(
           identityWasReset: false,
           forcedProtocol: protocol,
@@ -5796,7 +5802,9 @@ class AppController extends ChangeNotifier {
       }
       if (resuming &&
           error is PlatformException &&
-          AutomaticFlow._failedStoredTransport(error.code)) {
+          (AutomaticFlow._failedStoredTransport(error.code) ||
+              error.code == 'openvpn_no_server_response' ||
+              error.code == 'openvpn_connection_timeout')) {
         _nativeResumeUnanswered = true;
       }
       await _restoreNetworkStateAfterFailedDisconnect(
@@ -8500,7 +8508,13 @@ class AppController extends ChangeNotifier {
         event: 'native_connect_started',
       );
       if (!_acceptConnectionOperation(operationId)) return;
-      _knownTunnelLocationIds.remove(VpnProtocol.openVpn);
+      // On macOS the next attempt may resume the saved profile, which still
+      // leads to the same server after a failure on it.
+      if (!PlatformFeatures.endlessReconnect ||
+          _knownTunnelLocationIds[VpnProtocol.openVpn] !=
+              _requestedLocation?.id) {
+        _knownTunnelLocationIds.remove(VpnProtocol.openVpn);
+      }
       await _changingApiPath(_openVpn.importAndConnect(activation));
       if (!_acceptConnectionOperation(operationId)) return;
       // importAndConnect succeeds only after OpenVPN Core emitted CONNECTED,

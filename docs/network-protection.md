@@ -369,6 +369,11 @@ When the FuzeVPN service cannot be reached, or cannot renew it for now, the
 attempt goes on with the current certificate, which is still valid, and the
 renewal stays due.
 
+When no server answers an OpenVPN tunnel resumed from its saved profile, the
+next attempt asks the FuzeVPN service for the profile again: the address or the
+key of the server may have changed. The one after resumes the saved profile
+again, and so on, since only that works while the service cannot be reached.
+
 Without the kill switch, a standby only leads from a preparation (**IPv4
 only**, or a change of server) to its connection. If the application has asked
 nothing for 3 minutes (it was quit in between), the extension ends the session.
