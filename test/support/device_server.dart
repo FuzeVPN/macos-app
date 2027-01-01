@@ -14,6 +14,7 @@ import 'package:fuzevpn_macos/core/api_client.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/core/secure_store.dart';
+import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/stealth_cache.dart';
 import 'package:fuzevpn_macos/core/stealth_models.dart';
 import 'package:fuzevpn_macos/core/windows_update_controller.dart';
@@ -496,11 +497,15 @@ class DeviceStore extends ProbeStore {
   Future<String?> Function()? readLocation;
   StealthCache? cache;
   bool automaticReconnectSetting = true;
+  SplitTunnelSettings splitTunnel = SplitTunnelSettings.disabled;
   bool failRemovalRead = false;
   bool failRemovalWrite = false;
   bool failEnrollmentClear = false;
   bool failDeviceRead = false;
   bool failOwnerRead = false;
+
+  @override
+  Future<SplitTunnelSettings> splitTunnelSettings() async => splitTunnel;
 
   @override
   Future<String?> removedDeviceAccount() async {

@@ -12,6 +12,7 @@ import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/api_client.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/platform_features.dart';
+import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/tray_controller.dart';
 import 'package:fuzevpn_macos/core/window_bridge.dart';
 import 'package:fuzevpn_macos/core/windows_update_controller.dart';
@@ -252,6 +253,135 @@ void _tests() {
     });
   });
 
+  group('a server that does not answer a launch with the account loaded', () {
+    // On Windows, the user tries again.
+    bool goesOn() => PlatformFeatures.endlessReconnect;
+    for (final preference in ['wireguard', 'auto', 'stealth', 'amneziawg']) {
+      for (final killSwitch in [true, false]) {
+        testWidgets('is connected to once it does ($preference, kill switch: '
+            '$killSwitch)', (tester) async {
+          final lab = await _enrolledOffline(
+            tester,
+            preference: preference,
+            killSwitch: killSwitch,
+          );
+          lab.server.offline = false;
+          await _run(tester, lab.open().initialize());
+          expect(lab.app.profile, accountA);
+          expect(
+            lab.app.vpnStatus,
+            killSwitch ? VpnStatus.blocked : VpnStatus.error,
+          );
+          expect(lab.app.reconnectsByItself, goesOn() && !killSwitch);
+
+          lab.server.silent.clear();
+          // Behind the kill switch, the next slow attempt.
+          await _elapse(
+            tester,
+            killSwitch
+                ? const Duration(minutes: 5, seconds: 10)
+                : const Duration(seconds: 10),
+          );
+          expect(
+            lab.app.vpnStatus,
+            goesOn()
+                ? VpnStatus.connected
+                : killSwitch
+                ? VpnStatus.blocked
+                : VpnStatus.error,
+            reason: lab.app.errorMessage,
+          );
+          if (goesOn()) expect(lab.app.tunnelLocationId, serverA.id);
+          lab.close();
+        });
+      }
+    }
+
+    testWidgets('is tried once without the automatic reconnection', (
+      tester,
+    ) async {
+      final lab = await _enrolledOffline(tester, automaticReconnect: false);
+      lab.server.offline = false;
+      await _run(tester, lab.open().initialize());
+      expect(lab.app.reconnectsByItself, isFalse);
+      final attempts = lab.bridge.attempts.length;
+      await _networkBack(tester, lab);
+      await _elapse(tester, const Duration(minutes: 11));
+      expect(lab.bridge.attempts, hasLength(attempts));
+      lab.close();
+    });
+
+    testWidgets('stays off after a Disconnect between two attempts', (
+      tester,
+    ) async {
+      final lab = await _enrolledOffline(tester);
+      lab.server.offline = false;
+      await _run(tester, lab.open().initialize());
+      await _run(tester, lab.app.disconnectVpn());
+      final attempts = lab.bridge.attempts.length;
+      await _networkBack(tester, lab);
+      await _elapse(tester, const Duration(minutes: 11));
+      expect(lab.bridge.attempts, hasLength(attempts));
+      expect(lab.app.vpnStatus, isNot(VpnStatus.connected));
+      lab.close();
+    });
+
+    for (final (cause, fail) in <(String, void Function(DeviceLab lab))>[
+      (
+        'the VPN configuration was refused',
+        (lab) => lab.bridge.duringHandshake = () =>
+            throw PlatformException(code: 'vpn_permission_denied'),
+      ),
+      ('the subscription ended', (lab) => lab.server.subscribed = false),
+      (
+        'the server saved lost the protocol chosen',
+        (lab) => lab.server.catalogueOverrides[serverA.id] = const Location(
+          id: 'source',
+          city: 'Source',
+          countryCode: 'DE',
+          displayName: 'Source',
+          supportedProtocols: {VpnProtocol.openVpn},
+        ),
+      ),
+      ('the server saved is gone', (lab) => lab.store.location = 'withdrawn'),
+      (
+        'the split tunnel excludes the protocol chosen',
+        (lab) => lab.store
+          ..preference = 'amneziawg'
+          ..splitTunnel = const SplitTunnelSettings(
+            enabled: true,
+            mode: SplitTunnelMode.exclude,
+            excludedRanges: [],
+            includedRanges: [],
+            allowLocalNetwork: false,
+          ),
+      ),
+      (
+        'the protocol chosen needs an update',
+        (lab) {
+          lab.store
+            ..preference = 'stealth'
+            ..cache = null;
+          lab.bridge.stealthVersion = '20.1.1';
+        },
+      ),
+    ]) {
+      testWidgets('is not asked for again when $cause', (tester) async {
+        final lab = await _enrolledOffline(tester);
+        lab.server.offline = false;
+        fail(lab);
+        await _run(tester, lab.open().initialize());
+        expect(lab.app.profile, accountA);
+        expect(lab.app.vpnStatus, VpnStatus.error);
+        expect(lab.app.reconnectsByItself, isFalse);
+        final attempts = lab.bridge.attempts.length;
+        await _elapse(tester, const Duration(minutes: 11));
+        expect(lab.bridge.attempts, hasLength(attempts));
+        lab.close();
+      });
+    }
+  });
+
   group('the menu item', () {
     testWidgets('waits for the end of the launch', (tester) async {
       final menus = _mockTray();
@@ -358,21 +488,22 @@ Future<void> _run(WidgetTester tester, Future<void> command) async {
   expect(done, isTrue);
 }
 
-/// A computer that connected to [serverA] once, now without a network nor a
-/// kill switch.
+/// A computer that connected to [serverA] once, now without a network, nor a
+/// kill switch unless [killSwitch] says so.
 Future<DeviceLab> _enrolledOffline(
   WidgetTester tester, {
   String preference = 'wireguard',
+  bool killSwitch = false,
   bool automaticReconnect = true,
 }) async {
   final lab = DeviceLab();
   // Without a session, the runner has nothing to resume.
   lab.bridge
-    ..appliedKillSwitch = false
+    ..appliedKillSwitch = killSwitch
     ..resumesNothing = true;
   lab.store
     ..preference = preference
-    ..killSwitchSetting = false
+    ..killSwitchSetting = killSwitch
     ..automaticReconnectSetting = automaticReconnect;
   await _run(tester, lab.open().initialize());
   await _run(tester, lab.app.selectLocation(serverA));

@@ -331,11 +331,15 @@ the account first. After each attempt, an account still unchecked is checked
 again. An account that the service then refuses ends them, except for a tunnel
 that the kill switch may resume without one.
 
-Without the kill switch, they also follow a connection at launch that failed
-before the service answered: with a stored activation, it does not wait for
-the Wi-Fi to be joined. They do not when only the user can settle the failure,
-such as a refused VPN configuration. Behind the kill switch, with or without
-exclusions, loading the account resumes that connection.
+Without the kill switch, they also follow a connection at launch that failed,
+before the service answered or after: with a stored activation, it does not
+wait for the Wi-Fi to be joined, and the VPN server may not answer yet. They do
+not when only the user can settle the failure, such as a refused VPN
+configuration, a saved server that must be replaced, AmneziaWG with the split
+tunnel on or, when the service could be reached at that launch, an update that
+Stealth needs. Behind the kill switch, with or without exclusions, loading the
+account resumes that connection; when the account was loaded already, one attempt
+follows every 5 minutes, as above.
 
 Another server chosen while traffic is blocked is connected to at once, and
 the attempts that follow go to it, not to the one that was lost. While an

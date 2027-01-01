@@ -984,6 +984,9 @@ class AppController extends ChangeNotifier {
   static const _locationIncompatibleMessage =
       'Cet emplacement n’est pas compatible avec le protocole choisi. Sélectionnez un autre emplacement.';
 
+  static const _splitTunnelRefusesProtocolMessage =
+      'Désactivez le tunnel fractionné pour utiliser AmneziaWG.';
+
   /// Why a connection was refused and the Locations page opened instead,
   /// until the choice made there can connect.
   String? get locationRefusal =>
@@ -6397,12 +6400,16 @@ class AppController extends ChangeNotifier {
     final disconnect = requiresExplicitDisconnect;
     if (!requestedByUser && disconnect) return Future<void>.value();
     // With a stored activation, the launch connection does not wait for the
-    // service, nor for a network. Behind the kill switch, the account that
-    // loads later resumes it (see [_reconnectWithLoadedAccount]).
+    // service, nor for a network. On macOS a server that does not answer with
+    // the account loaded is no different. Behind the kill switch, the account
+    // that loads later resumes it (see [_reconnectWithLoadedAccount]), or the
+    // attempts of any block do (see [_blockedWithoutAttempt]).
     final early =
         !requestedByUser &&
         !killSwitchEnabled &&
-        (profile == null || !apiReachable);
+        (PlatformFeatures.endlessReconnect ||
+            profile == null ||
+            !apiReachable);
     if (early || (requestedByUser && !disconnect)) {
       return _connectBetweenAttempts(
         (operationId) => _quickConnect(operationId, disconnect: false),
@@ -6931,10 +6938,19 @@ class AppController extends ChangeNotifier {
         if (reconnecting == null || _userStoppedVpn) return;
         // Nothing announced these attempts yet: they do not follow an outcome
         // that ends them, nor a cause that no network settles, such as the
-        // VPN configuration refused, which macOS would ask for again.
+        // VPN configuration refused, which macOS would ask for again, or a
+        // server, a setting or a version that the window asks to change.
         if (launching != null &&
             (vpnStatus != VpnStatus.error ||
                 generation != _reconnectGeneration ||
+                (PlatformFeatures.endlessReconnect &&
+                    apiReachable &&
+                    const {
+                      _locationIncompatibleMessage,
+                      _locationUnavailableMessage,
+                      _splitTunnelRefusesProtocolMessage,
+                      stealthUpdateRequiredMessage,
+                    }.contains(errorMessage)) ||
                 sharedRuntimeErrorMessage(
                       _nativeConnectionFailure?.code ?? '',
                     ) !=
@@ -7331,7 +7347,7 @@ class AppController extends ChangeNotifier {
       _transitionConnection(operationId, VpnStatus.error);
       errorMessage = !_amneziaWgRuntimeAvailable
           ? 'AmneziaWG est indisponible sur cet ordinateur.'
-          : 'Désactivez le tunnel fractionné pour utiliser AmneziaWG.';
+          : _splitTunnelRefusesProtocolMessage;
       notifyListeners();
       return;
     }
