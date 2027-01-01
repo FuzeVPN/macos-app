@@ -136,13 +136,16 @@ extension _StartupFlow on AppController {
 
   /// Without the kill switch, macOS keeps the session of a tunnel that no
   /// longer works, routes included, and nothing else brings it back. An
-  /// extension that does not answer proves nothing.
+  /// extension that does not answer proves nothing: it is asked once more,
+  /// then left alone.
   Future<bool> _retainsDeadTunnel(VpnProtocol protocol) async =>
       PlatformFeatures.silentTunnelKeepsRoutes &&
       vpnStatus == VpnStatus.error &&
       !_disconnectUnconfirmed &&
       !_runtimeVerificationPending &&
-      await _safe<bool>(_isTunnelStillConnected(protocol)) == false;
+      (await _safe<bool>(_isTunnelStillConnected(protocol)) ??
+              await _safe<bool>(_isTunnelStillConnected(protocol))) ==
+          false;
 
   void _configureStartupPreferences() {
     _startupAutoConnectRequested = _preferences.savedAutoConnectOnLaunch;

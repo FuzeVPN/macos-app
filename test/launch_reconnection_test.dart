@@ -188,6 +188,21 @@ void _silent() {
     h.app.dispose();
   });
 
+  for (var read = 1; read <= 4; read++) {
+    testWidgets('opening over a silent session connects again although read '
+        '$read of the engine got no answer', (tester) async {
+      final h = await _open(
+        killSwitch: false,
+        silent: true,
+        unansweredRead: read,
+      );
+      await _elapse(tester, const Duration(seconds: 5));
+      expect(h.engine.reconnectCalls, attempts());
+      if (attempts() == 1) expect(h.app.vpnStatus, VpnStatus.connected);
+      h.app.dispose();
+    });
+  }
+
   testWidgets('opening over a silent session waits for the user without the '
       'automatic reconnection', (tester) async {
     final h = await _open(
@@ -254,6 +269,7 @@ Future<_Harness> _open({
   bool standby = false,
   bool outage = false,
   bool mute = false,
+  int? unansweredRead,
   bool automaticReconnect = true,
 }) async {
   final api = _Api()..offline = offline;
@@ -261,6 +277,7 @@ Future<_Harness> _open({
     ..connected = up
     ..silent = silent
     ..mute = mute
+    ..unansweredRead = unansweredRead
     ..outage = outage
     ..protectionActive = up || silent || standby;
   final window = ProbeWindow();
@@ -296,6 +313,10 @@ class _Engine extends ProbeWireGuard {
   /// The engine does not say whether its tunnel works.
   bool mute = false;
 
+  /// The only read of it that gets no answer, counted from the first one.
+  int? unansweredRead;
+  int _reads = 0;
+
   void stop({required bool killSwitch}) {
     connected = false;
     protectionActive = killSwitch;
@@ -324,7 +345,9 @@ class _Engine extends ProbeWireGuard {
 
   @override
   Future<bool> isConnected() async {
-    if (mute) throw PlatformException(code: 'runtime_unresponsive');
+    if (mute || ++_reads == unansweredRead) {
+      throw PlatformException(code: 'runtime_unresponsive');
+    }
     return super.isConnected();
   }
 
