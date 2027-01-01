@@ -72,7 +72,37 @@ void main() {
     };
   }
 
+  const tryAgainLater =
+      'Une connexion VPN n’a pas pu être établie. Réessayez plus tard.';
+
   desktopPlatforms(() {
+    for (final killSwitch in const [true, false]) {
+      test('WireGuard asks to try again when the OpenVPN profile of this '
+          'computer cannot be given back (kill switch $killSwitch)', () async {
+        final h = await lab(
+          preference: VpnProtocolPreference.wireGuard,
+          killSwitch: killSwitch,
+        );
+        final app = h.open();
+        await app.initialize();
+        await settle();
+        await connectTo(app, serverA);
+        await app.disconnectVpn();
+        h.computers.single.openVpn = true;
+        h.server.beforeRequest['release openvpn'] = () =>
+            throw refusal(HttpStatus.serviceUnavailable, 'node_unavailable');
+        await connectTo(app, serverB);
+        expect(h.server.beforeRequest, isEmpty, reason: 'refused once');
+        expect(app.vpnStatus, killSwitch ? VpnStatus.blocked : VpnStatus.error);
+        // Removing the device would be useless: the service only failed once.
+        expect(app.deviceEnrollmentIssue?.message, tryAgainLater);
+        expect(h.computers.single.location, serverA.id);
+        await app.retryConnection();
+        await settle();
+        expectOn(h, serverB);
+      });
+    }
+
     group('a server change whose answer is missing', () {
       for (final preference in const [
         VpnProtocolPreference.automatic,
@@ -1079,15 +1109,15 @@ void main() {
         }
       }
 
-      test('keeps the refusal of the service when the OpenVPN profile cannot '
-          'be given back', () async {
+      test('asks to try again when the OpenVPN profile cannot be given '
+          'back', () async {
         final h = await used();
         h.computers.single.openVpn = true;
         h.server.beforeRequest['release openvpn'] = () =>
             throw refusal(HttpStatus.serviceUnavailable, 'node_unavailable');
         await connectTo(h.app, serverB);
         expect(h.app.vpnStatus, isNot(VpnStatus.connected));
-        expect(h.app.deviceEnrollmentIssue, isNotNull);
+        expect(h.app.deviceEnrollmentIssue?.message, tryAgainLater);
         expect(h.computers.single.location, serverA.id);
         // The next attempt is not in the way of this one.
         await h.app.retryConnection();

@@ -7931,6 +7931,13 @@ class AppController extends ChangeNotifier {
             operationId != null && _connectCancelled(operationId)) {
           return;
         }
+        if (currentDeviceId != null) {
+          // The next attempt gives the profile back: nothing else is asked.
+          if (!_transitionConnection(operationId, VpnStatus.error)) return;
+          errorMessage = null;
+          deviceEnrollmentIssue = _connectionFailedIssue;
+          return;
+        }
       }
       if (attachmentDeviceId != null &&
           error.observedHttpStatus == HttpStatus.notFound &&

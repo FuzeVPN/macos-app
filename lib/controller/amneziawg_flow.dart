@@ -163,6 +163,14 @@ extension AmneziaWgFlow on AppController {
               operationId != null && _connectCancelled(operationId)) {
             return false;
           }
+          if (currentDeviceId != null) {
+            // As for WireGuard: a new attempt is enough.
+            if (_transitionConnection(operationId, VpnStatus.error)) {
+              errorMessage = null;
+              deviceEnrollmentIssue = AppController._connectionFailedIssue;
+            }
+            return false;
+          }
         }
       }
       await _handleDeviceEnrollmentError(
