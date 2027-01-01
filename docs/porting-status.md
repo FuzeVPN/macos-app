@@ -507,6 +507,16 @@ physical interface:
   `provider start_options_mismatch`, they arrive: it must hold the saved kill
   switch, and the window must show the traffic as blocked. The start options of
   the application must never log it.
+- Two FuzeVPN configurations: at a first connection, leave the request to add the
+  VPN configuration open, end the application with `kill -9`, open it again,
+  connect and accept both requests. Note whether **System Settings → VPN** lists
+  FuzeVPN twice and whether macOS keeps only one of them enabled. If it does, a
+  connection, a **Disconnect** and another connection work, and the CPU time of
+  FuzeVPN and of `nesessionmanager` stays low with the window open and nothing
+  connected. With both disabled by another VPN configuration, the connection and
+  **Disconnect** are refused until one is enabled or removed there. A stop in
+  System Settings may show an interruption first, then **Disconnected**: nothing
+  starts the VPN again.
 
 ### 5. Recovery
 
@@ -564,6 +574,28 @@ otherwise:
   minute once the address is allowed again. Repeat with the automatic
   reconnection off: nothing starts, and the window shows the connection again
   once the address is allowed.
+- With the kill switch on and the protocol on automatic, connect, **Disconnect**,
+  then choose another server whose address and Stealth entries are dropped at the
+  router, and connect. The window shows the traffic as blocked and tries that
+  server again every 5 minutes, never the first one. Allow them: it connects
+  there by itself. Repeat with a **Disconnect** while blocked: nothing reconnects
+  afterwards. Repeat with a server that the service refuses because it is full:
+  the window stays blocked and asks for another one if the server left the list.
+- Connected, once with each protocol, with the kill switch on and then off: drop
+  the address of another server at the router, and its Stealth entries with
+  Stealth, and choose that server. The window does not go back to the previous
+  one and keeps trying the one chosen. Allow them: it connects there by itself.
+  With the kill switch on, `tcpdump` on the physical interface shows nothing in
+  clear.
+- With OpenVPN chosen and the kill switch on, connected, change the address or
+  the key of the server on the service and stop the old one: the window resumes
+  once, then asks the service for the profile and connects. With the service out
+  of reach and the same server stopped, then started again, it connects within
+  about 10 minutes.
+- Take the `utun` of a Stealth session down (`sudo ifconfig utunN down`): its
+  engine is expected to stop after 15 seconds. Press **Disconnect** 15 to 17
+  seconds after the command, while its relay may still be closing, and repeat
+  several times: the session ends and macOS records no crash of the extension.
 
 #### Ways out of a blocked window
 
@@ -756,6 +788,12 @@ nothing in clear during any of them:
   counted, those of other applications included (a download, an SSH session, a
   video call), with the time the settings take to apply. After a sleep, or a
   change of location, the subdomains opened before change the settings no more.
+- Excluded domains: with a subdomain that is an alias (CNAME) whose TTL is longer
+  than that of its address, run `dns-sd -G v4 <subdomain>` again after the TTL of
+  the alias, with `tcpdump` on the `utun` of the tunnel. macOS is expected to ask
+  for the target by itself until that TTL plus a quarter and two seconds, 15
+  seconds at least, and not later. A new address received in that time gets its
+  excluded route.
 - A Mac with two interfaces on two private networks, **Local network access**
   on: which of the two networks answers in standby and in the tunnel, and
   whether a range typed in the exclusions changes it. Only the network of the
@@ -836,6 +874,24 @@ Unless said otherwise, with the application quit.
   seconds. Also on a home network where a hub announces a local IPv6 prefix (an
   address in `fd00::/8` on the Mac) without Internet access over IPv6. On a
   network with IPv6, no such line appears and an IPv6 entry connects.
+- On a Mac whose Internet access is a PPPoE service, note the names and the types
+  that `NWPathMonitor` gives in `availableInterfaces`, in order, and whether the
+  Ethernet interface under `ppp0` is listed without an IPv4 address. If it is
+  not, a first connection with the kill switch on succeeds with WireGuard,
+  Stealth and OpenVPN. If it is, Stealth and OpenVPN fail as the known
+  limitations say: the choice of the interface then needs a correction.
+- During an OpenVPN session, set the date of the Mac back by 3 hours, then change
+  Wi-Fi network: traffic resumes within a few seconds. The traffic counters,
+  frozen since the change of date, move again at the latest once the clock has
+  caught up.
+- With Stealth and a raw entry, while connected, drop the packets of the
+  established entry connection with a `pf` rule, without a reset and without a
+  change of interface. macOS closes it after about 75 seconds without an answer
+  and pages load again, with the application open and closed. An Internet access
+  cut at the router for about 30 seconds, with Wi-Fi still on, keeps the same
+  connection. Wi-Fi turned off closes it at once (`stealth path_changed`), and
+  another one opens when the network is back. If the delay differs, correct
+  **Frozen Stealth connection** in the known limitations.
 
 ### 8. Two macOS accounts
 
@@ -964,6 +1020,22 @@ checked with a dictionary in their place.
   no window and no Dock icon show, also after 10 seconds, and the launch
   connection starts. Opening the window from the menu bar then shows a complete
   interface.
+- Start hidden at a real login with the menu bar icon turned off in the settings,
+  while typing in another application: the window then opens by itself. Note
+  whether it takes the keyboard on macOS 14 and the current version, as it does
+  on macOS 13. If that disturbs, only the openings asked for by the user should
+  activate the application over the others.
+- With the launch connection on and the kill switch off, drop the address of the
+  server at the router, and its Stealth entries with Automatic or Stealth, and
+  open FuzeVPN: the connection fails, and the window tries again by itself until
+  they are allowed. With a server chosen while disconnected, which does not hold
+  this Mac yet and has left the list since, it asks for another one and does not
+  try again.
+- With the launch connection on, open FuzeVPN right after a login, while macOS is
+  still busy: if the window first says that the state of the VPN cannot be read,
+  it reads it again for up to about 5 minutes and connects as soon as it can.
+  After that, only the button reads it again. Note whether the button flickers at
+  each read.
 - Open FuzeVPN from the DMG, signed in, then without an account: the window, or
   the sign-in window over it, asks to quit and to copy it to Applications before
   any connection, and the red button asks to quit. With that
