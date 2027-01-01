@@ -41,6 +41,10 @@ class _Api extends fixtures.ProbeApi {
   UserProfile signsInAs = fixtures.account;
   int logins = 0;
   Object? loginError;
+  String loginToken = 'new-synthetic-token';
+
+  /// The sessions ended on the service, by the token of their sign-in.
+  final ended = <String>[];
 
   /// Holds a sign-in until it completes.
   Completer<void>? loginGate;
@@ -54,14 +58,30 @@ class _Api extends fixtures.ProbeApi {
     await loginGate?.future;
     if (loginError case final error?) throw error;
     rejected = false;
-    return const AuthSession(accessToken: 'new-synthetic-token');
+    return AuthSession(accessToken: loginToken);
   }
+
+  @override
+  Future<SessionTokens> rotateSession({
+    required bool upgrade,
+    required String token,
+    required String requestId,
+  }) async => SessionTokens(
+    accessToken: 'a' * 43,
+    expiresAt: DateTime.utc(2099),
+    refreshToken: 'refresh-of-$token',
+    refreshExpiresAt: DateTime.utc(2099),
+  );
+
+  @override
+  Future<void> logout(String refreshToken) async =>
+      ended.add(refreshToken.replaceFirst('refresh-of-', ''));
 
   @override
   Future<UserProfile> me(String token) async {
     meCalls++;
     if (rejected) throw _refused;
-    return token == 'new-synthetic-token' ? signsInAs : fixtures.account;
+    return token == loginToken ? signsInAs : fixtures.account;
   }
 
   @override
@@ -615,6 +635,39 @@ void _macOSTests() {
       expect(h.app.profile, isNull);
       expect(h.app.vpnStatus, VpnStatus.blocked);
       expect(h.wireGuard.protectionActive, isTrue);
+      h.app.dispose();
+    });
+
+    testWidgets('the session that the service opened for another account is '
+        'ended', (tester) async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const channel = MethodChannel('com.fuzevpn/secure_store');
+      final writes = <Object?>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'write') writes.add(call.arguments);
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final h = await _start(blocked: true, rejected: true, outage: true);
+      final refused = 'r' * 43;
+      h.api
+        ..signsInAs = _otherAccount
+        ..loginToken = refused;
+      expect(await _signIn(h), isFalse);
+      await tester.pump();
+      expect(h.api.ended, [refused]);
+      expect(writes, isEmpty, reason: 'its token is never stored');
+      expect(h.store.saved, isNull);
+      expect(h.app.vpnStatus, VpnStatus.blocked);
+      expect(h.wireGuard.protectionActive, isTrue);
+
+      await h.app.disconnectVpn();
+      h.api.loginToken = 's' * 43;
+      expect(await _signIn(h), isTrue);
+      await tester.pump();
+      expect(h.api.ended, [refused], reason: 'the session in use stays open');
+      expect(h.app.profile, _otherAccount);
       h.app.dispose();
     });
 

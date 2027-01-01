@@ -72,6 +72,13 @@ If both items are unavailable and the server cannot be reached, an unrecorded
 request survives only while the application is running. Local sign-out still
 requires removal of the local session.
 
+When another account signs in on macOS while the VPN of the first one is still
+in place, the service has already opened a session before the application asks
+to disconnect first. The application asks the service once to end it, and never
+stores its token. If that request fails, or if a sign-in is given up for another
+reason before its token is stored, such as an account that could not be read,
+the session stays open on the service until it expires.
+
 ## One provider session
 
 The application never applies network settings itself. `TunnelController`
