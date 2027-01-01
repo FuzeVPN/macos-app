@@ -349,9 +349,10 @@ Native unit tests, in two targets of the `Runner` scheme:
   of a connect, the API relay, the names resolved outside the tunnel, the
   changes of the physical network, the health of a WireGuard peer, the native
   trace and the session checks of the diagnostic, the OpenVPN activation
-  contract and the server checks of the OpenVPN profile. What needs a running
-  extension (network settings, packets, sockets outside the tunnel) is tested
-  on a signed build.
+  contract, the server checks of the OpenVPN profile, and the cancellation and
+  the stop of an OpenVPN attempt that no server answers (UDP port 1194 of
+  127.0.0.1, which must be free). What needs a running extension (network
+  settings, packets, sockets outside the tunnel) is tested on a signed build.
 
 ```sh
 flutter build macos --config-only --debug --no-pub
