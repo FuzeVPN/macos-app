@@ -3650,8 +3650,10 @@ final class TunnelController {
     /// it (RestorePolicy.isAbandoned), and a session that is up after all is
     /// stopped. The next prepare or connect saves the configuration again.
     /// Not for a resume, which goes on trying and which a release would
-    /// refuse, nor for a cancelled start whose session is already coming up:
-    /// the kill switch then holds it.
+    /// refuse. One that startOnce stopped because it took too long no longer
+    /// counts as a resume (stopSession): it is given up like a first start,
+    /// and the next attempt may start again. Nor for a cancelled start whose
+    /// session is already coming up: the kill switch then holds it.
     private func retireFailedStart(
         _ manager: NETunnelProviderManager,
         error: TunnelError,
