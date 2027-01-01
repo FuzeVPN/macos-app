@@ -853,6 +853,20 @@ void main() {
             unreachable ? findsOneWidget : findsNothing,
             reason: '${split.ranges}, IPv4 only: $ipv4Only',
           );
+          // The way to allow it says nothing without what it is for.
+          expect(
+            find.descendant(
+              of: note,
+              matching: find.textContaining(
+                host == HostPlatform.macos
+                    ? 'est injoignable. Pour y accéder :\n'
+                          'Tunnel fractionné › Exclure du VPN › '
+                          'Accès au réseau local'
+                    : 'est injoignable',
+              ),
+            ),
+            unreachable ? findsOneWidget : findsNothing,
+          );
           await tester.pumpWidget(const SizedBox.shrink());
         }
       });

@@ -99,6 +99,7 @@ const _connectedTexts = [
   'Connecté, le DNS hors du tunnel est toujours bloqué. Ce réglage demande aussi aux serveurs OpenVPN de bloquer le DNS hors du tunnel.',
   'Connecté, tout le trafic UDP et TCP hors du tunnel est bloqué, WebRTC compris, que ce réglage soit activé ou non.',
   'Connecté, le réseau local (imprimantes, NAS, machines virtuelles) est injoignable et les nouvelles machines virtuelles ou appareils partagés n’obtiennent pas d’adresse. Pour y accéder, utilisez le tunnel fractionné en mode exclusion avec « Accès au réseau local ».',
+  'Connecté, le réseau local (imprimantes, NAS) est injoignable. Pour y accéder :',
 ];
 
 RegExp _anyCase(String pattern) => RegExp(pattern, caseSensitive: false);
