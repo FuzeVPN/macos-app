@@ -217,6 +217,13 @@ class _DiagnosticsPanelState extends State<_DiagnosticsPanel> {
                     ),
                 ],
               ),
+              // The Web support would open on a network error of the browser
+              // that does not name its cause. Under the buttons, which stay in
+              // place when a new attempt removes it.
+              if (controller.vpnStatus == VpnStatus.blocked) ...[
+                const SizedBox(height: 16),
+                const _DiagnosticNotice(text: _webBlockedMessage),
+              ],
               if (busy) ...[
                 const SizedBox(height: 20),
                 const LinearProgressIndicator(),

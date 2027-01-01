@@ -628,7 +628,9 @@ offering it after the sign-in. On Windows, where that Disconnect is a step of
 the sign-in, the refused connection follows.
 
 The browser has no access to this relay. While traffic is blocked, the window
-says to disconnect first beside the actions that open the FuzeVPN website.
+says to disconnect first beside the actions that open the FuzeVPN website, the
+Web support included. The text leaves during an attempt to reconnect, and the
+window that opens the releases page does not show it.
 
 ## IPv4 only
 

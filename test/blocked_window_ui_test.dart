@@ -138,6 +138,20 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       app.dispose();
     });
+
+    desktopPlatforms(() {
+      testWidgets('the Web support is announced as out of reach ($status)', (
+        tester,
+      ) async {
+        final app = _BlockedController(status)..selectSection(AppSection.help);
+        await _mount(tester, app);
+        await tester.pumpAndSettle();
+        expect(find.text('Ouvrir l’assistance Web'), findsOneWidget);
+        expect(find.text(_webBlocked), blocked ? findsOneWidget : findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+        app.dispose();
+      });
+    });
   }
 
   for (final (name, change, error, retries) in [
