@@ -270,8 +270,7 @@ extension AutomaticFlow on AppController {
           (_deviceRegistry.serverEvidence == DeviceServerEvidence.confirmed &&
               _devicePlacedOn(target));
       if (!placed()) return;
-      final location =
-          locations.where((node) => node.id == target.id).firstOrNull ?? target;
+      final location = _listedLocation(target.id) ?? target;
       if (!location.supportedProtocols.contains(VpnProtocol.wireGuard)) return;
       final token = await _accessToken();
       if (!current() || token == null || currentDeviceId != device) return;

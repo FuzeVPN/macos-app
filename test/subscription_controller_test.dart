@@ -31,6 +31,18 @@ class _Api extends fixtures.ProbeApi {
   }) async => const AuthSession(accessToken: 'new-synthetic-token');
 }
 
+class _RejectedSignIn extends _Api {
+  @override
+  Future<AuthSession> login({
+    required String email,
+    required String password,
+  }) async => throw const ApiException(
+    statusCode: 401,
+    errorCode: 'invalid_credentials',
+    observedHttpStatus: 401,
+  );
+}
+
 class _Store extends fixtures.ProbeStore {
   String? savedToken = 'synthetic-token';
   Completer<void>? tokenGate;
@@ -248,6 +260,30 @@ void main() {
       expect(app.subscription, isNull);
     },
   );
+
+  test('a refused sign-in leaves billing available for the old account', () async {
+    final api = _RejectedSignIn();
+    final app = _controller(api, _Store());
+    addTearDown(app.dispose);
+    await app.refreshSubscription();
+    final previous = app.subscription;
+    final reply = Completer<Subscription>();
+    api.responses.add(reply.future);
+    final old = app.refreshSubscription();
+    await _flush();
+    expect(api.requests, hasLength(2));
+    expect(
+      await app.signIn(email: 'synthetic@example.invalid', password: 'synthetic'),
+      isFalse,
+    );
+    reply.complete(Subscription.fromJson(subscriptionJson()));
+    await old;
+    expect(app.subscription, same(previous));
+    expect(app.isLoadingSubscription, isFalse);
+    await app.refreshSubscription();
+    expect(api.requests, hasLength(3));
+    expect(app.subscription, isNot(same(previous)));
+  });
 
   test(
     'new sign-in token invalidates in-flight billing even for the same user',

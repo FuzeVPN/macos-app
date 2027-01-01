@@ -73,541 +73,547 @@ class _SettingsPageState extends State<_SettingsPage> {
     });
   }
 
+  List<Widget> _generalPanels(BuildContext context) {
+    final strings = AppLocalizations.of(context).strings;
+    return <Widget>[
+      _SettingsPanel(
+        icon: Icons.palette_outlined,
+        title: 'Général',
+        subtitle: PlatformFeatures.isMacOS
+            ? 'Apparence, langue et intégration à macOS.'
+            : 'Apparence, langue et intégration à Windows.',
+        children: [
+          Text(
+            context.tr('Apparence'),
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
+          const SizedBox(height: 12),
+          _SettingsSegmentedControl<ThemeMode>(
+            segments: [
+              ButtonSegment(
+                value: ThemeMode.light,
+                icon: const Icon(Icons.light_mode_outlined),
+                label: Text(context.tr('Clair')),
+              ),
+              ButtonSegment(
+                value: ThemeMode.dark,
+                icon: const Icon(Icons.dark_mode_outlined),
+                label: Text(context.tr('Sombre')),
+              ),
+              ButtonSegment(
+                value: ThemeMode.system,
+                icon: const Icon(Icons.settings_brightness_outlined),
+                label: Text(context.tr('Système')),
+              ),
+            ],
+            selected: {controller.themeMode},
+            onSelectionChanged: (value) => controller.setTheme(value.first),
+          ),
+          if (controller.preferenceError(PreferenceField.theme)
+              case final error?)
+            _warning(error),
+          const SizedBox(height: 20),
+          // A node of its own, or its action becomes the one of the card.
+          Semantics(
+            container: true,
+            child: DropdownButtonFormField<AppLanguage>(
+              key: _languageFieldKey,
+              initialValue: controller.language,
+              isExpanded: true,
+              itemHeight: null,
+              menuMaxHeight: 440,
+              decoration: InputDecoration(
+                labelText: context.tr('Langue'),
+                prefixIcon: const Icon(Icons.language_outlined),
+              ),
+              items: AppLanguage.sortedValues
+                  .map(
+                    (value) => DropdownMenuItem(
+                      value: value,
+                      child: Row(
+                        children: [
+                          if (value == AppLanguage.system)
+                            const Icon(Icons.language_outlined, size: 24)
+                          else
+                            _CountryFlag(
+                              countryCode: value.flagCountryCode!,
+                              width: 24,
+                              height: 16,
+                            ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              strings.languageName(value),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              textDirection: value == AppLanguage.system
+                                  ? Directionality.of(context)
+                                  : value.isRightToLeft
+                                  ? TextDirection.rtl
+                                  : TextDirection.ltr,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                  .toList(growable: false),
+              onChanged: _selectLanguage,
+            ),
+          ),
+          if (controller.languageSettingsError case final error?)
+            Padding(
+              key: _languageErrorKey,
+              padding: const EdgeInsets.only(top: 12),
+              child: Semantics(
+                key: const ValueKey('settings-language-error'),
+                container: true,
+                liveRegion: true,
+                child: Text(
+                  context.tr(error),
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.error,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+      _SettingsPanel(
+        icon: PlatformFeatures.isMacOS
+            ? Icons.laptop_mac_outlined
+            : Icons.window_outlined,
+        // Rendered "macOS" on a Mac (PlatformFeatures.adaptWording).
+        title: 'Windows',
+        subtitle: PlatformFeatures.isMacOS
+            ? 'Choisissez comment FuzeVPN fonctionne avec macOS.'
+            : 'Démarrage et notifications.',
+        edgeToEdge: true,
+        children: [
+          SwitchListTile(
+            secondary: const Icon(Icons.power_settings_new_outlined),
+            title: Text(
+              context.tr(
+                PlatformFeatures.isMacOS
+                    ? 'Lancer FuzeVPN à l’ouverture de session'
+                    : 'Lancer avec Windows',
+              ),
+            ),
+            // Without a menu bar icon, the runner opens the window.
+            subtitle:
+                PlatformFeatures.isMacOS && !controller.menuBarIconVisible
+                ? null
+                : Text(
+                    context.tr(
+                      PlatformFeatures.isMacOS
+                          ? 'FuzeVPN démarre dans la barre des menus lorsque vous ouvrez votre session.'
+                          : 'Démarre discrètement près de l’horloge, sans ouvrir la fenêtre.',
+                    ),
+                  ),
+            value: controller.launchWithWindows,
+            onChanged: controller.isUninstallingNetworkExtension
+                ? null
+                : controller.setLaunchWithWindows,
+          ),
+          if (controller.preferenceError(PreferenceField.launch)
+              case final error?)
+            _warning(error),
+          const Divider(height: 1),
+          if (PlatformFeatures.trayVisibilitySetting) ...[
+            SwitchListTile(
+              key: const ValueKey('settings-menu-bar-icon'),
+              secondary: const Icon(Icons.menu_open_outlined),
+              title: Text(
+                context.tr('Afficher l’icône dans la barre des menus'),
+              ),
+              value: controller.menuBarIconVisible,
+              onChanged: controller.setMenuBarIconVisible,
+            ),
+            if (controller.preferenceError(PreferenceField.menuBar)
+                case final error?)
+              _warning(error),
+            const Divider(height: 1),
+          ],
+          SwitchListTile(
+            secondary: const Icon(Icons.notifications_none_outlined),
+            title: Text(context.tr('Notifications Windows')),
+            subtitle: Text(
+              context.tr(
+                'Affiche uniquement les connexions, interruptions inattendues et erreurs importantes.',
+              ),
+            ),
+            value: controller.showsNotifications,
+            onChanged: controller.setWindowsNotifications,
+          ),
+          if (controller.preferenceError(PreferenceField.notifications)
+              case final error?)
+            _warning(error),
+          if (PlatformFeatures.networkExtension) ...[
+            const Divider(height: 1),
+            _NetworkExtensionTile(controller: controller),
+          ],
+        ],
+      ),
+    ];
+  }
+
+  List<Widget> _privacyPanels(BuildContext context) {
+    // A restored session can use another account's routes, or an older
+    // policy. Keep its description separate from the saved preferences.
+    final verifyingRoutes = controller.runtimeVerificationPending ||
+        !controller.showsLiveState;
+    final showAppliedRoutes = PlatformFeatures.routeBasedLeakProtection &&
+        (controller.vpnStatus == VpnStatus.connected || verifyingRoutes);
+    return <Widget>[
+      if (showAppliedRoutes) ...[
+        Card(
+          key: const ValueKey('settings-active-routing'),
+          child: ListTile(
+            leading: const Icon(Icons.alt_route_outlined),
+            title: Text(
+              context.tr(verifyingRoutes ? 'État VPN inconnu' : 'VPN connecté'),
+            ),
+            subtitle: Text(
+              verifyingRoutes
+                  ? context.tr('Portée de la protection inconnue')
+                  : [
+                      _connectionState(controller, context).description,
+                      if (controller.appliedTunnel?.appliedSplitMode ==
+                          'include')
+                        context.tr(
+                          'Certaines demandes DNS peuvent passer hors du VPN.',
+                        ),
+                    ].join('\n'),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 12, 4, 4),
+          child: Text(
+            context.tr('Réglages de la prochaine connexion'),
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
+        ),
+      ],
+      _SettingsPanel(
+        icon: Icons.shield_outlined,
+        title: 'Sécurité',
+        subtitle: PlatformFeatures.routeBasedLeakProtection
+            ? 'Sur macOS, les règles de routage du VPN s’appliquent aussi au DNS et à WebRTC.'
+            : 'Protections appliquées à votre ordinateur.',
+        edgeToEdge: true,
+        children: [
+          if (PlatformFeatures.networkExtension &&
+              controller.vpnConfigurationRequested)
+            ListTile(
+              leading: const Icon(Icons.info_outline),
+              title: Text(context.tr(vpnConfigurationRequestMessage)),
+            ),
+          SwitchListTile(
+            secondary: const Icon(Icons.shield_outlined),
+            title: Text(context.tr('Kill switch')),
+            subtitle: Text(
+              context.tr(
+                // The initial authorization and a missing extension can
+                // both leave macOS without a blocking route.
+                PlatformFeatures.isMacOS
+                    ? 'Le kill switch limite le trafic en cas de coupure. Avant son activation ou si l’extension réseau s’arrête, du trafic peut passer hors du VPN.'
+                    : 'Connecté, votre trafic reste toujours dans le tunnel. Le kill switch bloque aussi Internet pendant la connexion, la reconnexion, après une coupure, un plantage ou un redémarrage. Sans lui, rien n’est bloqué hors connexion.',
+              ),
+            ),
+            value: controller.killSwitchEnabled,
+            onChanged: controller.canChangeNetworkProtection
+                ? controller.setKillSwitch
+                : null,
+          ),
+          if (controller.securityGroupError case final error?)
+            _warning(error),
+          if (controller.securityNeedsReload &&
+              !controller.requiresExplicitDisconnect &&
+              !controller.restartsOnDemand)
+            _NetworkPreferenceRecovery(controller: controller),
+          const Divider(height: 1),
+          // The extension does not install independent rules for these
+          // preferences. Do not offer switches that imply otherwise.
+          if (PlatformFeatures.routeBasedLeakProtection)
+            ListTile(
+              key: const ValueKey('settings-vm-routing'),
+              leading: const Icon(Icons.computer_outlined),
+              title: Text(
+                context.tr(
+                  'Les machines virtuelles en mode pont contournent le VPN. En mode NAT, elles suivent les routes du Mac.',
+                ),
+              ),
+            )
+          else ...[
+            SwitchListTile(
+              secondary: const Icon(Icons.dns_outlined),
+              title: Text(context.tr('Protection DNS')),
+              subtitle: Text(
+                context.tr(
+                  'Connecté, le DNS hors du tunnel est toujours bloqué. Ce réglage demande aussi aux serveurs OpenVPN de bloquer le DNS hors du tunnel.',
+                ),
+              ),
+              value: controller.dnsProtectionEnabled,
+              onChanged: controller.canChangeNetworkProtection
+                  ? controller.setDnsProtection
+                  : null,
+            ),
+            const Divider(height: 1),
+            SwitchListTile(
+              secondary: const Icon(Icons.public_outlined),
+              title: Text(context.tr('Protection WebRTC')),
+              subtitle: Text(
+                context.tr(
+                  'Connecté, tout le trafic UDP et TCP hors du tunnel est bloqué, WebRTC compris, que ce réglage soit activé ou non.',
+                ),
+              ),
+              value: controller.webRtcProtectionEnabled,
+              onChanged: controller.canChangeNetworkProtection
+                  ? controller.setWebRtcProtection
+                  : null,
+            ),
+          ],
+          const Divider(height: 1),
+          // The routes above stop where split tunneling sends
+          // traffic outside the VPN (exclusions, or everything not
+          // listed in inclusion mode), WebRTC included.
+          Padding(
+            key: const ValueKey('settings-split-tunnel-exception'),
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
+            child: Text(
+              context.tr(
+                'Exception : le trafic que le tunnel fractionné fait passer hors du VPN utilise votre connexion habituelle, sans ces protections, WebRTC compris.',
+              ),
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          // In inclusion mode the tunnel is not the primary network
+          // service of macOS, which may ask other resolvers.
+          if (PlatformFeatures.routeBasedLeakProtection &&
+              !showAppliedRoutes &&
+              controller.splitTunnel.effectiveMode == 'include')
+            Padding(
+              key: const ValueKey('settings-split-tunnel-dns-exception'),
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+              child: Text(
+                context.tr(
+                  'Comme seules les adresses de votre liste passent par le VPN, certaines demandes DNS peuvent aussi passer en dehors.',
+                ),
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          // Only show how to allow LAN traffic when it is not already
+          // exempt. macOS does not route DHCP through the tunnel.
+          if (switch (controller.splitTunnel.effectiveMode) {
+            'include' => false,
+            'exclude' => !controller.splitTunnel.exemptsLocalAddresses(
+              ipv4Only: controller.ipv4OnlyEnabled,
+            ),
+            _ => true,
+          })
+            Padding(
+              key: const ValueKey('settings-local-network-note'),
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
+              child: Text(
+                PlatformFeatures.isMacOS
+                    ? [
+                        'Tunnel fractionné',
+                        'Exclure du VPN',
+                        'Accès au réseau local',
+                      ].map(context.tr).join(' › ')
+                    : context.tr(
+                        'Connecté, le réseau local (imprimantes, NAS, machines virtuelles) est injoignable et les nouvelles machines virtuelles ou appareils partagés n’obtiennent pas d’adresse. Pour y accéder, utilisez le tunnel fractionné en mode exclusion avec « Accès au réseau local ».',
+                      ),
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          const SizedBox(height: 16),
+          const Divider(height: 1),
+          SwitchListTile(
+            secondary: const Icon(Icons.block_outlined),
+            title: Text(context.tr('IPv4 uniquement')),
+            subtitle: Text(context.tr('Bloque l’IPv6 pendant le VPN.')),
+            value: controller.ipv4OnlyEnabled,
+            onChanged: controller.canChangeNetworkProtection
+                ? controller.setIpv4Only
+                : null,
+          ),
+          if (controller.ipv4OnlySettingsError case final error?)
+            _warning(error),
+          if (controller.requiresExplicitDisconnect ||
+              controller.restartsOnDemand)
+            Padding(
+              padding: const EdgeInsets.all(20),
+              child: Text(
+                [
+                  if (controller.restartsOnDemand) restartsOnDemandMessage,
+                  'Déconnectez le VPN pour modifier ces protections.',
+                ].map(context.tr).join(' '),
+              ),
+            ),
+          const Divider(height: 1),
+          _AdBlockerSwitch(controller: controller),
+        ],
+      ),
+      _SplitTunnelPanel(controller: controller),
+    ];
+  }
+
+  List<Widget> _connectionPanels(BuildContext context) {
+    final amneziaWgAvailable = controller.amneziaWgAvailable;
+    final stealthAvailable = controller.stealthAvailable;
+    final preference = controller.protocolPreference;
+    // Stealth is always offered. AmneziaWG is offered where a server
+    // and this build support it.
+    final choiceAvailable =
+        !controller.protocolPreferenceUnreadable &&
+        (preference != VpnProtocolPreference.amneziaWg || amneziaWgAvailable);
+    final protocolDescription = switch (preference) {
+      VpnProtocolPreference.automatic => 'FuzeVPN privilégie le dernier protocole utilisé avec succès et garde le premier qui fonctionne.',
+      VpnProtocolPreference.wireGuard => 'Le plus rapide. Connexion quasi instantanée et débits élevés, avec un chiffrement moderne : le bon choix au quotidien, pour le streaming et les jeux.',
+      VpnProtocolPreference.openVpn => 'La valeur sûre. Un protocole éprouvé depuis plus de vingt ans, audité à plusieurs reprises et reconnu pour sa fiabilité.',
+      VpnProtocolPreference.amneziaWg => 'Pour les réseaux qui bloquent WireGuard. À choisir seulement si la connexion échoue autrement : le tunnel fractionné n’y est pas disponible.',
+      VpnProtocolPreference.stealth => 'En dernier recours, pour les réseaux qui bloquent tous les VPN. Plus lent que les autres protocoles : à utiliser seulement si aucun autre ne se connecte.',
+    };
+    final protocolNotice = switch (preference) {
+      _ when controller.protocolPreferenceUnreadable =>
+        controller.connectionPreferenceNotice,
+      VpnProtocolPreference.amneziaWg when !amneziaWgAvailable =>
+        'Aucun emplacement compatible n’est disponible pour ce protocole.',
+      VpnProtocolPreference.stealth
+          when !stealthAvailable && !controller.stealthUpdateRequired =>
+        'Le mode furtif est indisponible.',
+      _ => null,
+    };
+    return <Widget>[
+      _SettingsPanel(
+        icon: Icons.sync_outlined,
+        title: 'Connexion',
+        subtitle: 'Connexion et reconnexion automatiques.',
+        edgeToEdge: true,
+        children: [
+          SwitchListTile(
+            secondary: const Icon(Icons.login_outlined),
+            title: Text(context.tr('Connexion au démarrage')),
+            subtitle: Text(
+              context.tr(
+                'Se connecte automatiquement au dernier emplacement utilisé.',
+              ),
+            ),
+            value: controller.autoConnectOnLaunch,
+            onChanged: controller.setAutoConnectOnLaunch,
+          ),
+          if (controller.preferenceError(PreferenceField.autoConnect)
+              case final error?)
+            _warning(error),
+          const Divider(height: 1),
+          SwitchListTile(
+            secondary: const Icon(Icons.sync_outlined),
+            title: Text(context.tr('Reconnexion automatique')),
+            subtitle: Text(
+              context.tr(
+                'Rétablit le VPN après une sortie de veille ou un changement de réseau.',
+              ),
+            ),
+            value: controller.automaticReconnectEnabled,
+            onChanged: controller.setAutomaticReconnect,
+          ),
+          if (controller.securityGroupError case final error?)
+            _warning(error),
+        ],
+      ),
+      _SettingsPanel(
+        icon: Icons.tune_outlined,
+        title: 'Protocole VPN',
+        subtitle: 'Choisissez le moteur VPN utilisé.',
+        children: [
+          _SettingsSegmentedControl<VpnProtocolPreference>(
+            segments: [
+              ButtonSegment(
+                value: VpnProtocolPreference.automatic,
+                label: Text(context.tr('Automatique')),
+              ),
+              const ButtonSegment(
+                value: VpnProtocolPreference.wireGuard,
+                label: Text('WireGuard'),
+              ),
+              const ButtonSegment(
+                value: VpnProtocolPreference.openVpn,
+                label: Text('OpenVPN'),
+              ),
+              if (amneziaWgAvailable)
+                const ButtonSegment(
+                  value: VpnProtocolPreference.amneziaWg,
+                  label: Text('AmneziaWG'),
+                ),
+              ButtonSegment(
+                value: VpnProtocolPreference.stealth,
+                label: Text(context.tr('Furtif')),
+              ),
+            ],
+            selected: {if (choiceAvailable) preference},
+            onSelectionChanged:
+                controller.requiresExplicitDisconnect ||
+                    controller.isConnectionBusy
+                ? null
+                : (value) => controller.setProtocolPreference(value.first),
+          ),
+          if (controller.preferenceError(PreferenceField.protocol)
+              case final error?)
+            _warning(error),
+          if (choiceAvailable) ...[
+            const SizedBox(height: 16),
+            Text(
+              context.tr(protocolDescription),
+              key: const ValueKey('protocol-description'),
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+          if (protocolNotice != null) ...[
+            const SizedBox(height: 16),
+            Text(
+              context.tr(protocolNotice),
+              key: const ValueKey('protocol-notice'),
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+          if (controller.stealthUpdateRequired) ...[
+            const SizedBox(height: 16),
+            Text(context.tr(stealthUpdateRequiredMessage)),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: TextButton.icon(
+                key: const ValueKey('stealth-show-updates'),
+                onPressed: () => _showUpdatesDialog(context, controller),
+                icon: const Icon(Icons.system_update_alt),
+                label: Text(context.tr('Mises à jour')),
+              ),
+            ),
+          ],
+        ],
+      ),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) => SafeArea(
     child: LayoutBuilder(
       builder: (context, constraints) {
-        final general = <Widget>[
-          _SettingsPanel(
-            icon: Icons.palette_outlined,
-            title: 'Général',
-            subtitle: PlatformFeatures.isMacOS
-                ? 'Apparence, langue et intégration à macOS.'
-                : 'Apparence, langue et intégration à Windows.',
-            children: [
-              Text(
-                context.tr('Apparence'),
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-              const SizedBox(height: 12),
-              _SettingsSegmentedControl<ThemeMode>(
-                segments: [
-                  ButtonSegment(
-                    value: ThemeMode.light,
-                    icon: const Icon(Icons.light_mode_outlined),
-                    label: Text(context.tr('Clair')),
-                  ),
-                  ButtonSegment(
-                    value: ThemeMode.dark,
-                    icon: const Icon(Icons.dark_mode_outlined),
-                    label: Text(context.tr('Sombre')),
-                  ),
-                  ButtonSegment(
-                    value: ThemeMode.system,
-                    icon: const Icon(Icons.settings_brightness_outlined),
-                    label: Text(context.tr('Système')),
-                  ),
-                ],
-                selected: {controller.themeMode},
-                onSelectionChanged: (value) => controller.setTheme(value.first),
-              ),
-              if (controller.preferenceError(PreferenceField.theme)
-                  case final error?)
-                _warning(error),
-              const SizedBox(height: 20),
-              // A node of its own, or its action becomes the one of the card.
-              Semantics(
-                container: true,
-                child: DropdownButtonFormField<AppLanguage>(
-                  key: _languageFieldKey,
-                  initialValue: controller.language,
-                  isExpanded: true,
-                  itemHeight: null,
-                  menuMaxHeight: 440,
-                  decoration: InputDecoration(
-                    labelText: context.tr('Langue'),
-                    prefixIcon: const Icon(Icons.language_outlined),
-                  ),
-                  items: AppLanguage.sortedValues
-                      .map(
-                        (value) => DropdownMenuItem(
-                          value: value,
-                          child: Row(
-                            children: [
-                              if (value == AppLanguage.system)
-                                const Icon(Icons.language_outlined, size: 24)
-                              else
-                                _CountryFlag(
-                                  countryCode: value.flagCountryCode!,
-                                  width: 24,
-                                  height: 16,
-                                ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  AppLocalizations.of(context).strings
-                                      .languageName(value),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  textDirection: value == AppLanguage.system
-                                      ? Directionality.of(context)
-                                      : value.isRightToLeft
-                                      ? TextDirection.rtl
-                                      : TextDirection.ltr,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      )
-                      .toList(growable: false),
-                  onChanged: _selectLanguage,
-                ),
-              ),
-              if (controller.languageSettingsError case final error?)
-                Padding(
-                  key: _languageErrorKey,
-                  padding: const EdgeInsets.only(top: 12),
-                  child: Semantics(
-                    key: const ValueKey('settings-language-error'),
-                    container: true,
-                    liveRegion: true,
-                    child: Text(
-                      context.tr(error),
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.error,
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          ),
-          _SettingsPanel(
-            icon: PlatformFeatures.isMacOS
-                ? Icons.laptop_mac_outlined
-                : Icons.window_outlined,
-            // Rendered "macOS" on a Mac (PlatformFeatures.adaptWording).
-            title: 'Windows',
-            subtitle: PlatformFeatures.isMacOS
-                ? 'Choisissez comment FuzeVPN fonctionne avec macOS.'
-                : 'Démarrage et notifications.',
-            edgeToEdge: true,
-            children: [
-              SwitchListTile(
-                secondary: const Icon(Icons.power_settings_new_outlined),
-                title: Text(
-                  context.tr(
-                    PlatformFeatures.isMacOS
-                        ? 'Lancer FuzeVPN à l’ouverture de session'
-                        : 'Lancer avec Windows',
-                  ),
-                ),
-                // Without a menu bar icon, the runner opens the window.
-                subtitle:
-                    PlatformFeatures.isMacOS && !controller.menuBarIconVisible
-                    ? null
-                    : Text(
-                        context.tr(
-                          PlatformFeatures.isMacOS
-                              ? 'FuzeVPN démarre dans la barre des menus lorsque vous ouvrez votre session.'
-                              : 'Démarre discrètement près de l’horloge, sans ouvrir la fenêtre.',
-                        ),
-                      ),
-                value: controller.launchWithWindows,
-                onChanged: controller.isUninstallingNetworkExtension
-                    ? null
-                    : controller.setLaunchWithWindows,
-              ),
-              if (controller.preferenceError(PreferenceField.launch)
-                  case final error?)
-                _warning(error),
-              const Divider(height: 1),
-              if (PlatformFeatures.trayVisibilitySetting) ...[
-                SwitchListTile(
-                  key: const ValueKey('settings-menu-bar-icon'),
-                  secondary: const Icon(Icons.menu_open_outlined),
-                  title: Text(
-                    context.tr('Afficher l’icône dans la barre des menus'),
-                  ),
-                  value: controller.menuBarIconVisible,
-                  onChanged: controller.setMenuBarIconVisible,
-                ),
-                if (controller.preferenceError(PreferenceField.menuBar)
-                    case final error?)
-                  _warning(error),
-                const Divider(height: 1),
-              ],
-              SwitchListTile(
-                secondary: const Icon(Icons.notifications_none_outlined),
-                title: Text(context.tr('Notifications Windows')),
-                subtitle: Text(
-                  context.tr(
-                    'Affiche uniquement les connexions, interruptions inattendues et erreurs importantes.',
-                  ),
-                ),
-                value: controller.showsNotifications,
-                onChanged: controller.setWindowsNotifications,
-              ),
-              if (controller.preferenceError(PreferenceField.notifications)
-                  case final error?)
-                _warning(error),
-              if (PlatformFeatures.networkExtension) ...[
-                const Divider(height: 1),
-                _NetworkExtensionTile(controller: controller),
-              ],
-            ],
-          ),
-        ];
-
-        // A restored session can use another account's routes, or an older
-        // policy. Keep its description separate from the saved preferences.
-        final verifyingRoutes = controller.runtimeVerificationPending ||
-            !controller.showsLiveState;
-        final showAppliedRoutes = PlatformFeatures.routeBasedLeakProtection &&
-            (controller.vpnStatus == VpnStatus.connected || verifyingRoutes);
-        final privacy = <Widget>[
-          if (showAppliedRoutes) ...[
-            Card(
-              key: const ValueKey('settings-active-routing'),
-              child: ListTile(
-                leading: const Icon(Icons.alt_route_outlined),
-                title: Text(
-                  context.tr(verifyingRoutes ? 'État VPN inconnu' : 'VPN connecté'),
-                ),
-                subtitle: Text(
-                  verifyingRoutes
-                      ? context.tr('Portée de la protection inconnue')
-                      : [
-                          _connectionState(controller, context).description,
-                          if (controller.appliedTunnel?.appliedSplitMode ==
-                              'include')
-                            context.tr(
-                              'Certaines demandes DNS peuvent passer hors du VPN.',
-                            ),
-                        ].join('\n'),
-                ),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(4, 12, 4, 4),
-              child: Text(
-                context.tr('Réglages de la prochaine connexion'),
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-            ),
-          ],
-          _SettingsPanel(
-            icon: Icons.shield_outlined,
-            title: 'Sécurité',
-            subtitle: PlatformFeatures.routeBasedLeakProtection
-                ? 'Sur macOS, les règles de routage du VPN s’appliquent aussi au DNS et à WebRTC.'
-                : 'Protections appliquées à votre ordinateur.',
-            edgeToEdge: true,
-            children: [
-              if (PlatformFeatures.networkExtension &&
-                  controller.vpnConfigurationRequested)
-                ListTile(
-                  leading: const Icon(Icons.info_outline),
-                  title: Text(context.tr(vpnConfigurationRequestMessage)),
-                ),
-              SwitchListTile(
-                secondary: const Icon(Icons.shield_outlined),
-                title: Text(context.tr('Kill switch')),
-                subtitle: Text(
-                  context.tr(
-                    // The initial authorization and a missing extension can
-                    // both leave macOS without a blocking route.
-                    PlatformFeatures.isMacOS
-                        ? 'Le kill switch limite le trafic en cas de coupure. Avant son activation ou si l’extension réseau s’arrête, du trafic peut passer hors du VPN.'
-                        : 'Connecté, votre trafic reste toujours dans le tunnel. Le kill switch bloque aussi Internet pendant la connexion, la reconnexion, après une coupure, un plantage ou un redémarrage. Sans lui, rien n’est bloqué hors connexion.',
-                  ),
-                ),
-                value: controller.killSwitchEnabled,
-                onChanged: controller.canChangeNetworkProtection
-                    ? controller.setKillSwitch
-                    : null,
-              ),
-              if (controller.securityGroupError case final error?)
-                _warning(error),
-              if (controller.securityNeedsReload &&
-                  !controller.requiresExplicitDisconnect &&
-                  !controller.restartsOnDemand)
-                _NetworkPreferenceRecovery(controller: controller),
-              const Divider(height: 1),
-              // The extension does not install independent rules for these
-              // preferences. Do not offer switches that imply otherwise.
-              if (PlatformFeatures.routeBasedLeakProtection)
-                ListTile(
-                  key: const ValueKey('settings-vm-routing'),
-                  leading: const Icon(Icons.computer_outlined),
-                  title: Text(
-                    context.tr(
-                      'Les machines virtuelles en mode pont contournent le VPN. En mode NAT, elles suivent les routes du Mac.',
-                    ),
-                  ),
-                )
-              else ...[
-                SwitchListTile(
-                  secondary: const Icon(Icons.dns_outlined),
-                  title: Text(context.tr('Protection DNS')),
-                  subtitle: Text(
-                    context.tr(
-                      'Connecté, le DNS hors du tunnel est toujours bloqué. Ce réglage demande aussi aux serveurs OpenVPN de bloquer le DNS hors du tunnel.',
-                    ),
-                  ),
-                  value: controller.dnsProtectionEnabled,
-                  onChanged: controller.canChangeNetworkProtection
-                      ? controller.setDnsProtection
-                      : null,
-                ),
-                const Divider(height: 1),
-                SwitchListTile(
-                  secondary: const Icon(Icons.public_outlined),
-                  title: Text(context.tr('Protection WebRTC')),
-                  subtitle: Text(
-                    context.tr(
-                      'Connecté, tout le trafic UDP et TCP hors du tunnel est bloqué, WebRTC compris, que ce réglage soit activé ou non.',
-                    ),
-                  ),
-                  value: controller.webRtcProtectionEnabled,
-                  onChanged: controller.canChangeNetworkProtection
-                      ? controller.setWebRtcProtection
-                      : null,
-                ),
-              ],
-              const Divider(height: 1),
-              // The routes above stop where split tunneling sends
-              // traffic outside the VPN (exclusions, or everything not
-              // listed in inclusion mode), WebRTC included.
-              Padding(
-                key: const ValueKey('settings-split-tunnel-exception'),
-                padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
-                child: Text(
-                  context.tr(
-                    'Exception : le trafic que le tunnel fractionné fait passer hors du VPN utilise votre connexion habituelle, sans ces protections, WebRTC compris.',
-                  ),
-                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ),
-              // In inclusion mode the tunnel is not the primary network
-              // service of macOS, which may ask other resolvers.
-              if (PlatformFeatures.routeBasedLeakProtection &&
-                  !showAppliedRoutes &&
-                  controller.splitTunnel.effectiveMode == 'include')
-                Padding(
-                  key: const ValueKey('settings-split-tunnel-dns-exception'),
-                  padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
-                  child: Text(
-                    context.tr(
-                      'Comme seules les adresses de votre liste passent par le VPN, certaines demandes DNS peuvent aussi passer en dehors.',
-                    ),
-                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-              // Only show how to allow LAN traffic when it is not already
-              // exempt. macOS does not route DHCP through the tunnel.
-              if (switch (controller.splitTunnel.effectiveMode) {
-                'include' => false,
-                'exclude' => !controller.splitTunnel.exemptsLocalAddresses(
-                  ipv4Only: controller.ipv4OnlyEnabled,
-                ),
-                _ => true,
-              })
-                Padding(
-                  key: const ValueKey('settings-local-network-note'),
-                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
-                  child: Text(
-                    PlatformFeatures.isMacOS
-                        ? [
-                            'Tunnel fractionné',
-                            'Exclure du VPN',
-                            'Accès au réseau local',
-                          ].map(context.tr).join(' › ')
-                        : context.tr(
-                            'Connecté, le réseau local (imprimantes, NAS, machines virtuelles) est injoignable et les nouvelles machines virtuelles ou appareils partagés n’obtiennent pas d’adresse. Pour y accéder, utilisez le tunnel fractionné en mode exclusion avec « Accès au réseau local ».',
-                          ),
-                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-              const SizedBox(height: 16),
-              const Divider(height: 1),
-              SwitchListTile(
-                secondary: const Icon(Icons.block_outlined),
-                title: Text(context.tr('IPv4 uniquement')),
-                subtitle: Text(context.tr('Bloque l’IPv6 pendant le VPN.')),
-                value: controller.ipv4OnlyEnabled,
-                onChanged: controller.canChangeNetworkProtection
-                    ? controller.setIpv4Only
-                    : null,
-              ),
-              if (controller.ipv4OnlySettingsError case final error?)
-                _warning(error),
-              if (controller.requiresExplicitDisconnect ||
-                  controller.restartsOnDemand)
-                Padding(
-                  padding: const EdgeInsets.all(20),
-                  child: Text(
-                    [
-                      if (controller.restartsOnDemand) restartsOnDemandMessage,
-                      'Déconnectez le VPN pour modifier ces protections.',
-                    ].map(context.tr).join(' '),
-                  ),
-                ),
-              const Divider(height: 1),
-              _AdBlockerSwitch(controller: controller),
-            ],
-          ),
-          _SplitTunnelPanel(controller: controller),
-        ];
-
-        final amneziaWgAvailable = controller.amneziaWgAvailable;
-        final stealthAvailable = controller.stealthAvailable;
-        final preference = controller.protocolPreference;
-        // Stealth is always offered. AmneziaWG is offered where a server
-        // and this build support it.
-        final choiceAvailable =
-            !controller.protocolPreferenceUnreadable &&
-            (preference != VpnProtocolPreference.amneziaWg || amneziaWgAvailable);
-        final protocolDescription = switch (preference) {
-          VpnProtocolPreference.automatic => 'FuzeVPN privilégie le dernier protocole utilisé avec succès et garde le premier qui fonctionne.',
-          VpnProtocolPreference.wireGuard => 'Le plus rapide. Connexion quasi instantanée et débits élevés, avec un chiffrement moderne : le bon choix au quotidien, pour le streaming et les jeux.',
-          VpnProtocolPreference.openVpn => 'La valeur sûre. Un protocole éprouvé depuis plus de vingt ans, audité à plusieurs reprises et reconnu pour sa fiabilité.',
-          VpnProtocolPreference.amneziaWg => 'Pour les réseaux qui bloquent WireGuard. À choisir seulement si la connexion échoue autrement : le tunnel fractionné n’y est pas disponible.',
-          VpnProtocolPreference.stealth => 'En dernier recours, pour les réseaux qui bloquent tous les VPN. Plus lent que les autres protocoles : à utiliser seulement si aucun autre ne se connecte.',
-        };
-        final protocolNotice = switch (preference) {
-          _ when controller.protocolPreferenceUnreadable =>
-            controller.connectionPreferenceNotice,
-          VpnProtocolPreference.amneziaWg when !amneziaWgAvailable =>
-            'Aucun emplacement compatible n’est disponible pour ce protocole.',
-          VpnProtocolPreference.stealth
-              when !stealthAvailable && !controller.stealthUpdateRequired =>
-            'Le mode furtif est indisponible.',
-          _ => null,
-        };
-        final connection = <Widget>[
-          _SettingsPanel(
-            icon: Icons.sync_outlined,
-            title: 'Connexion',
-            subtitle: 'Connexion et reconnexion automatiques.',
-            edgeToEdge: true,
-            children: [
-              SwitchListTile(
-                secondary: const Icon(Icons.login_outlined),
-                title: Text(context.tr('Connexion au démarrage')),
-                subtitle: Text(
-                  context.tr(
-                    'Se connecte automatiquement au dernier emplacement utilisé.',
-                  ),
-                ),
-                value: controller.autoConnectOnLaunch,
-                onChanged: controller.setAutoConnectOnLaunch,
-              ),
-              if (controller.preferenceError(PreferenceField.autoConnect)
-                  case final error?)
-                _warning(error),
-              const Divider(height: 1),
-              SwitchListTile(
-                secondary: const Icon(Icons.sync_outlined),
-                title: Text(context.tr('Reconnexion automatique')),
-                subtitle: Text(
-                  context.tr(
-                    'Rétablit le VPN après une sortie de veille ou un changement de réseau.',
-                  ),
-                ),
-                value: controller.automaticReconnectEnabled,
-                onChanged: controller.setAutomaticReconnect,
-              ),
-              if (controller.securityGroupError case final error?)
-                _warning(error),
-            ],
-          ),
-          _SettingsPanel(
-            icon: Icons.tune_outlined,
-            title: 'Protocole VPN',
-            subtitle: 'Choisissez le moteur VPN utilisé.',
-            children: [
-              _SettingsSegmentedControl<VpnProtocolPreference>(
-                segments: [
-                  ButtonSegment(
-                    value: VpnProtocolPreference.automatic,
-                    label: Text(context.tr('Automatique')),
-                  ),
-                  const ButtonSegment(
-                    value: VpnProtocolPreference.wireGuard,
-                    label: Text('WireGuard'),
-                  ),
-                  const ButtonSegment(
-                    value: VpnProtocolPreference.openVpn,
-                    label: Text('OpenVPN'),
-                  ),
-                  if (amneziaWgAvailable)
-                    const ButtonSegment(
-                      value: VpnProtocolPreference.amneziaWg,
-                      label: Text('AmneziaWG'),
-                    ),
-                  ButtonSegment(
-                    value: VpnProtocolPreference.stealth,
-                    label: Text(context.tr('Furtif')),
-                  ),
-                ],
-                selected: {if (choiceAvailable) preference},
-                onSelectionChanged:
-                    controller.requiresExplicitDisconnect ||
-                        controller.isConnectionBusy
-                    ? null
-                    : (value) => controller.setProtocolPreference(value.first),
-              ),
-              if (controller.preferenceError(PreferenceField.protocol)
-                  case final error?)
-                _warning(error),
-              if (choiceAvailable) ...[
-                const SizedBox(height: 16),
-                Text(
-                  context.tr(protocolDescription),
-                  key: const ValueKey('protocol-description'),
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-              if (protocolNotice != null) ...[
-                const SizedBox(height: 16),
-                Text(
-                  context.tr(protocolNotice),
-                  key: const ValueKey('protocol-notice'),
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-              if (controller.stealthUpdateRequired) ...[
-                const SizedBox(height: 16),
-                Text(context.tr(stealthUpdateRequiredMessage)),
-                Align(
-                  alignment: AlignmentDirectional.centerStart,
-                  child: TextButton.icon(
-                    key: const ValueKey('stealth-show-updates'),
-                    onPressed: () => _showUpdatesDialog(context, controller),
-                    icon: const Icon(Icons.system_update_alt),
-                    label: Text(context.tr('Mises à jour')),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ];
-
         final panels = switch (_category) {
-          _SettingsCategory.general => general,
-          _SettingsCategory.connection => connection,
-          _SettingsCategory.privacy => privacy,
+          _SettingsCategory.general => _generalPanels(context),
+          _SettingsCategory.connection => _connectionPanels(context),
+          _SettingsCategory.privacy => _privacyPanels(context),
           _SettingsCategory.updates => <Widget>[
             WindowsUpdatePanel(
               controller: controller.updates,

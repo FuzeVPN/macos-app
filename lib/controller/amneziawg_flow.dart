@@ -202,7 +202,7 @@ extension AmneziaWgFlow on AppController {
     required String locationId,
     required bool Function() current,
   }) async {
-    var source = locations.where((node) => node.id == locationId).firstOrNull;
+    var source = _listedLocation(locationId);
     if (source == null) {
       if (!await _readEnrollmentDevices(current)) return false;
       source = devices
@@ -269,9 +269,7 @@ extension AmneziaWgFlow on AppController {
           token: token,
           userId: userId,
           deviceId: null,
-          location:
-              locations.where((item) => item.id == server.id).firstOrNull ??
-              server,
+          location: _listedLocation(server.id) ?? server,
           current: current,
         );
         if (!current() || found == null) return false;

@@ -48,11 +48,13 @@ import 'l10n/location_names.dart';
 
 export 'controller/app_preferences.dart' show PreferenceField;
 
+part 'controller/account_services_flow.dart';
 part 'controller/amneziawg_flow.dart';
 part 'controller/automatic_flow.dart';
 part 'controller/device_flow.dart';
 part 'controller/location_migration_flow.dart';
 part 'controller/session_flow.dart';
+part 'controller/startup_flow.dart';
 part 'controller/stealth_flow.dart';
 part 'diagnostic_integration.dart';
 
@@ -386,12 +388,7 @@ class AppController extends ChangeNotifier {
             (operationId) async {
               try {
                 await _disconnectActiveTunnel();
-                final states = await Future.wait([
-                  _safe<bool>(_wireguard.isConnected()),
-                  _safe<bool>(_openVpn.isConnected()),
-                  _nativeProtectionActive(VpnProtocol.wireGuard),
-                  _nativeProtectionActive(VpnProtocol.openVpn),
-                ]);
+                final states = await _readDisconnectState();
                 if (_disposed ||
                     !states.every((value) => value == false) ||
                     !_markNativeDisconnected(operationId: operationId)) {
@@ -778,16 +775,19 @@ class AppController extends ChangeNotifier {
   /// stopped on purpose.
   bool get isRevokingCurrentDevice => _isRevokingCurrentDevice;
 
+  bool get _canRequestStop =>
+      !_disposed &&
+      !_session.isSigningOut &&
+      !_isInstallingUpdate &&
+      !_isRevokingCurrentDevice &&
+      !runtimeOwnedByAnotherUser;
+
   /// The running command connects, reconnects or renews, and
   /// [disconnectVpn] may interrupt it. Never true for a command that only
   /// disconnects, during an update installation, a sign-out or the
   /// revocation of this device, which stop the VPN themselves.
   bool get canCancelConnection =>
-      !_disposed &&
-      !_session.isSigningOut &&
-      !_isInstallingUpdate &&
-      !_isRevokingCurrentDevice &&
-      !runtimeOwnedByAnotherUser &&
+      _canRequestStop &&
       _stopRequest == null &&
       _connectionCommand != null &&
       _connectionCommandCancellable;
@@ -1087,16 +1087,17 @@ class AppController extends ChangeNotifier {
   Subscription? subscription;
   bool isLoadingSubscription = false;
   String? subscriptionErrorMessage;
-  Future<void>? _subscriptionRequest;
-  int _subscriptionGeneration = 0;
+  _AccountRequest? _subscriptionRequest;
 
   /// The account's ad blocker, read when its settings panel appears.
   DnsFilterSettings? dnsFilter;
   bool isLoadingDnsFilter = false;
   String? dnsFilterErrorMessage;
+  // A failed refresh cannot confirm an earlier write. Keep this independent
+  // of the error currently displayed, so either position can be requested.
+  bool _dnsFilterUnconfirmed = false;
   bool? _requestedAdBlocking;
-  Future<void>? _dnsFilterRequest;
-  int _dnsFilterGeneration = 0;
+  _AccountRequest? _dnsFilterRequest;
 
   /// The switch position: the requested value while it is being saved.
   bool get adBlockingShown =>
@@ -1140,12 +1141,20 @@ class AppController extends ChangeNotifier {
   bool _devicePlacedOn(Location location) =>
       _currentStealthLocation?.id == location.id;
 
+  /// Only the published catalogue. Each caller decides whether an unlisted
+  /// activation or a previously chosen server is still admissible.
+  Location? _listedLocation(String? id) {
+    if (id == null) return null;
+    for (final location in locations) {
+      if (location.id == id) return location;
+    }
+    return null;
+  }
+
   /// Location used by the currently connected tunnel, if any.
   String? tunnelLocationId;
   Location? get tunnelLocation =>
-      locations
-          .where((location) => location.id == tunnelLocationId)
-          .firstOrNull ??
+      _listedLocation(tunnelLocationId) ??
       (realDeviceLocation?.id == tunnelLocationId
           ? realDeviceLocation
           : null) ??
@@ -1895,6 +1904,15 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  // Clear all paths that could reconnect after a deliberate stop, including
+  // a migration that continues on the server after the local VPN has ended.
+  void _cancelReconnectAfterUserStop() {
+    _noteUserStop();
+    _cancelStartupAutoConnect();
+    _cancelAutomaticReconnect();
+    _migration.cancelReconnect();
+  }
+
   /// Changes with every stop that a sign-in window opened before it must not
   /// undo (see [_noteUserStop]).
   int get signInResumeEpoch =>
@@ -1948,6 +1966,7 @@ class AppController extends ChangeNotifier {
   );
 
   Future<void> initialize() async {
+    if (_disposed) return;
     if (_diagnosticNativeSince == null) {
       _diagnosticNativeSince = _now().toUtc();
       if (PlatformFeatures.isMacOS) {
@@ -1981,192 +2000,6 @@ class AppController extends ChangeNotifier {
       rethrow;
     }
   }
-
-  Future<void> _initialize() async {
-    await _preferences.load();
-    _startupAutoConnectRequested = _preferences.savedAutoConnectOnLaunch;
-    _traceControllerPhase('startup', 'native_preferences', 'begin');
-    _preferences.configureNative(_wireguard, _openVpn);
-    _traceControllerPhase('startup', 'native_preferences', 'completed');
-    _traceControllerPhase('startup', 'connectivity_listener', 'begin');
-    _window.startConnectivityListener(_handleWindowsConnectivityEvent);
-    _windowListenerStarted = true;
-    _traceControllerPhase('startup', 'connectivity_listener', 'completed');
-    await _preferences.loadLanguage();
-    final savedLocation = await _readLaunchLocation();
-    if (savedLocation != null) {
-      _restoreStoredChoice(savedLocation);
-    }
-    currentDeviceId = await _traceOptionalLoad<String?>(
-      _readDeviceBinding(),
-      stage: 'stored_device_binding',
-    );
-    await _loadDeviceRemovals();
-    await _loadOpenVpnRenewalRequest();
-    final startupSessionEpoch = _session.epoch;
-    bool currentStartupSession() =>
-        !_disposed &&
-        !_session.isSigningOut &&
-        startupSessionEpoch == _session.epoch;
-    final token = await _readSavedSessionToken();
-    if (currentStartupSession()) {
-      _session.validationPending = token != null || _session.storageUnavailable;
-    }
-    // Resolve native protection before making GUI API requests. A retained
-    // lock may outlive this window, and only the native cache can resume it.
-    final runtimeClock = Stopwatch()..start();
-    _traceControllerPhase('startup', 'runtime_observation', 'begin');
-    await Future.wait([_loadProtocolRuntimes(), _loadTunnelState()]);
-    if (currentStartupSession() && token != null) {
-      await _loadStealthCache();
-    }
-    // Preserve only the launch request that was deferred by an unavailable
-    // service. A later preference change or an explicit retry is not a request
-    // to connect automatically.
-    // A connectivity hint received during this startup deferred it too (see
-    // [_handleWindowsConnectivityEvent]).
-    if (currentStartupSession()) {
-      if (token == null) _cancelStartupAutoConnect();
-      _deferredStartupAutoConnect =
-          _canAutoConnectOnLaunch &&
-          (_deferredStartupAutoConnect ||
-              (_runtimeVerificationPending &&
-                  _runtimeVerificationFailureCode == 'broker_unavailable'));
-    }
-    _traceControllerPhase(
-      'startup',
-      'runtime_observation',
-      'completed',
-      code: _runtimeVerificationPending ? 'verification_pending' : 'observed',
-      durationMs: runtimeClock.elapsedMilliseconds,
-    );
-    if (_disposed) return;
-    final retainedProtocol = switch (_retainedProtectionProtocol) {
-      VpnProtocol.wireGuard
-          when protocolPreference == VpnProtocolPreference.stealth =>
-        VpnProtocol.stealth,
-      // macOS names the last protocol tried, Stealth after the attempts of
-      // Automatic, but resumes the last connection that succeeded. WireGuard
-      // is asked for: with another one, there is only nothing to resume.
-      VpnProtocol.stealth
-          when PlatformFeatures.extensionKeepsConnection &&
-              killSwitchEnabled &&
-              protocolPreference == VpnProtocolPreference.automatic =>
-        VpnProtocol.wireGuard,
-      final owner => owner,
-    };
-    if (currentStartupSession() &&
-        token == null &&
-        !_session.storageUnavailable &&
-        requiresExplicitDisconnect) {
-      // A sign-out stops the VPN: the account of this one ended without it.
-      _suspendDiagnostics(purge: false);
-      _session.expired = true;
-    }
-    final deadTunnel =
-        retainedProtocol != null && await _retainsDeadTunnel(retainedProtocol);
-    if (currentStartupSession() &&
-        (token != null ||
-            (retainedProtocol != null &&
-                _resumesWithoutAccount(retainedProtocol))) &&
-        automaticReconnectEnabled &&
-        !usesAnotherAccountsVpn &&
-        retainedProtocol != null &&
-        (vpnStatus == VpnStatus.blocked || deadTunnel)) {
-      _automaticReconnectIntent = retainedProtocol;
-      if (_openVpnStillRetries(retainedProtocol)) {
-        _scheduleAutomaticReconnect(delay: _openVpnRetryCheck);
-      } else if (!_retainedProtectionRuntimeAbsent) {
-        // With no runtime process, the resume would start one: the intent
-        // waits for the tunnel monitor to observe a runtime instead.
-        await _runConnectionCommand(
-          (operationId) => _performAutomaticReconnect(
-            operationId,
-            protocol: retainedProtocol,
-          ),
-          initialState: VpnStatus.preparing,
-        );
-      }
-    }
-    // On macOS the extension's relay reaches the API through its kill
-    // switch: a blocked window loads the account too, and can retry.
-    if ((vpnStatus != VpnStatus.blocked ||
-            PlatformFeatures.apiUnderKillSwitch) &&
-        !_disconnectUnconfirmed &&
-        !_runtimeVerificationPending) {
-      await Future.wait([
-        refreshLocations(savedLocation),
-        _loadProfile(token, expectedSessionEpoch: startupSessionEpoch),
-      ]);
-      if (currentStartupSession() && profile != null) {
-        await refreshDevices();
-        await _resumeStoredLocationMigration();
-      }
-    } else {
-      // Keep the saved token for validation after protection is restored or
-      // explicitly released. Do not send requests into a known/unknown lock
-      // (on Windows, where nothing relays them through the kill switch).
-      isLoadingLocations = false;
-      apiReachable = false;
-      devicesReachable = false;
-      _traceControllerPhase(
-        'startup',
-        'initial_remote_data',
-        'deferred',
-        code: _runtimeVerificationPending
-            ? 'runtime_verification_pending'
-            : 'retained_protection',
-      );
-    }
-    isInitialized = true;
-    // A hint received after the startup assignment above may have deferred
-    // a launch connection for a session that does not exist: nothing is left
-    // for a later retry to start after a manual sign-in.
-    if (profile == null && !savedSessionVerificationPending) {
-      _cancelStartupAutoConnect();
-    } else if (_canAutoConnectOnLaunch &&
-        vpnStatus == VpnStatus.disconnected &&
-        (savedSessionVerificationPending ||
-            !apiReachable ||
-            isLocationMigrationActive ||
-            _connectionChoicesPending)) {
-      // The launch connection waits for the account, for the catalogue
-      // before quickConnect chooses a server, or for the end of a server
-      // change that an earlier run left unfinished.
-      _deferredStartupAutoConnect = true;
-    }
-    _scheduleRuntimeVerificationRetry();
-    _scheduleSavedSessionVerificationRetry();
-    _startTunnelHealthMonitoring();
-    notifyListeners();
-    // An unavailable update endpoint never blocks account or VPN startup.
-    if (PlatformFeatures.inAppUpdates) {
-      unawaited(updates.checkForUpdates());
-    } else {
-      // No update check loads the installation mode: read it now, so that
-      // the Quit dialog and the menu bar know the VPN outlives the window.
-      unawaited(updates.ensureInstallationMode());
-    }
-    if (currentStartupSession() &&
-        _canAutoConnectOnLaunch &&
-        ((apiReachable && profile != null) || canResumeOffline) &&
-        vpnStatus == VpnStatus.disconnected &&
-        !isLocationMigrationActive &&
-        !_connectionChoicesPending &&
-        !isConnectionBusy) {
-      await _startQuickConnect(requestedByUser: false);
-    }
-  }
-
-  /// Without the kill switch, macOS keeps the session of a tunnel that no
-  /// longer works, routes included, and nothing else brings it back. An
-  /// extension that does not answer proves nothing.
-  Future<bool> _retainsDeadTunnel(VpnProtocol protocol) async =>
-      PlatformFeatures.silentTunnelKeepsRoutes &&
-      vpnStatus == VpnStatus.error &&
-      !_disconnectUnconfirmed &&
-      !_runtimeVerificationPending &&
-      await _safe<bool>(_isTunnelStillConnected(protocol)) == false;
 
   static const _openVpnRetryCheck = Duration(seconds: 5);
 
@@ -2248,40 +2081,6 @@ class AppController extends ChangeNotifier {
           ? _openVpn.suspendForMigration()
           : _wireguard.suspendForMigration(),
     );
-  }
-
-  Future<void> _loadProtocolRuntimes() async {
-    final stealthRuntime = _safe(
-      _wireguard.stealthEngineVersion().timeout(const Duration(seconds: 2)),
-    );
-    final amneziaWgRuntime = _safe(
-      _wireguard.isAmneziaWgAvailable().timeout(const Duration(seconds: 2)),
-    );
-    _amneziaWgRuntimeProbe = amneziaWgRuntime;
-    final clock = Stopwatch()..start();
-    _traceControllerPhase('runtime_state', 'openvpn_availability', 'begin');
-    try {
-      openVpnRuntimeAvailable = await _openVpn.isAvailable();
-      _traceControllerPhase(
-        'runtime_state',
-        'openvpn_availability',
-        'completed',
-        code: openVpnRuntimeAvailable ? 'available' : 'unavailable',
-        durationMs: clock.elapsedMilliseconds,
-      );
-    } catch (error) {
-      _traceControllerFailure(
-        'runtime_state',
-        'openvpn_availability',
-        error,
-        durationMs: clock.elapsedMilliseconds,
-      );
-      openVpnRuntimeAvailable = false;
-    }
-    _amneziaWgRuntimeAvailable = await amneziaWgRuntime ?? false;
-    _stealth.version = await stealthRuntime;
-    _amneziaWgRuntimeProbe = null;
-    if (!_disposed) notifyListeners();
   }
 
   Future<T?> _safe<T>(Future<T> action) async {
@@ -3102,7 +2901,7 @@ class AppController extends ChangeNotifier {
       if (value != null) {
         _restoreStoredChoice(value);
         final id = _migration.savedChoice!.id;
-        selectedLocation = locations.where((node) => node.id == id).firstOrNull;
+        selectedLocation = _listedLocation(id);
         _locationSelectionUnavailable = selectedLocation == null;
         if (selectedLocation != null) _unavailableLocationId = null;
       }
@@ -3282,7 +3081,7 @@ class AppController extends ChangeNotifier {
           ? _awaitingReconnectServer || _connectionChoicesPending
                 ? null
                 : preferredLocation(locations)
-          : locations.where((item) => item.id == preferredId).firstOrNull ??
+          : _listedLocation(preferredId) ??
                 (keepDeviceServer &&
                         selected != null &&
                         (selected.id == tunnelLocationId ||
@@ -3430,27 +3229,6 @@ class AppController extends ChangeNotifier {
   bool _isCurrentSession(int epoch, String? userId) =>
       !_disposed && _session.isCurrent(epoch, userId);
 
-  void _invalidateSubscriptionRequest() {
-    _subscriptionGeneration++;
-    _subscriptionRequest = null;
-    isLoadingSubscription = false;
-  }
-
-  void _clearSubscriptionState() {
-    _invalidateSubscriptionRequest();
-    subscription = null;
-    subscriptionErrorMessage = null;
-  }
-
-  void _clearDnsFilterState() {
-    _dnsFilterGeneration++;
-    _dnsFilterRequest = null;
-    dnsFilter = null;
-    isLoadingDnsFilter = false;
-    dnsFilterErrorMessage = null;
-    _requestedAdBlocking = null;
-  }
-
   /// Reads the account's ad blocker. Called by its settings panel when it
   /// appears or on retry, never by startup. Concurrent calls share a request.
   Future<void> refreshDnsFilter() => _startDnsFilterRequest(null);
@@ -3459,406 +3237,16 @@ class AppController extends ChangeNotifier {
   /// connected or not. Ignored until the current value is known.
   Future<void> setAdBlocking(bool value) {
     if (dnsFilter == null ||
-        (value == adBlockingShown &&
-            dnsFilterErrorMessage != _dnsFilterUnconfirmedMessage)) {
+        (value == adBlockingShown && !_dnsFilterUnconfirmed)) {
       return Future.value();
     }
     return _startDnsFilterRequest(value);
   }
 
-  Future<void> _startDnsFilterRequest(bool? adBlocking) {
-    if (_disposed || _session.isSigningOut) return Future.value();
-    if (profile == null) {
-      _clearDnsFilterState();
-      notifyListeners();
-      return Future.value();
-    }
-    final running = _dnsFilterRequest;
-    if (running != null) return running;
-    if (_subscriptionApiBlocked) {
-      dnsFilterErrorMessage = _subscriptionApiBlockedMessage;
-      notifyListeners();
-      return Future.value();
-    }
-    final epoch = _session.epoch;
-    final userId = profile!.userId;
-    final generation = ++_dnsFilterGeneration;
-    final completion = Completer<void>();
-    // Reserved before notifying, so that a listener joins this request.
-    _dnsFilterRequest = completion.future;
-    if (adBlocking == null) {
-      isLoadingDnsFilter = true;
-    } else {
-      _requestedAdBlocking = adBlocking;
-    }
-    dnsFilterErrorMessage = null;
-    notifyListeners();
-    unawaited(
-      _diagnosticTraceSession
-          .run(() => _exchangeDnsFilter(epoch, userId, generation, adBlocking))
-          .whenComplete(completion.complete),
-    );
-    return completion.future;
-  }
-
-  Future<void> _exchangeDnsFilter(
-    int epoch,
-    String userId,
-    int generation,
-    bool? adBlocking,
-  ) async {
-    bool current() =>
-        _isCurrentSession(epoch, userId) && generation == _dnsFilterGeneration;
-    final failure = adBlocking == null
-        ? 'Le réglage du bloqueur de pub ne peut pas être chargé pour le moment. Réessayez.'
-        : 'Le bloqueur de pub n’a pas pu être modifié. Réessayez.';
-    var confirming = false;
-    try {
-      final token = await _accessToken();
-      if (!current()) return;
-      if (token == null || token.isEmpty) {
-        dnsFilterErrorMessage = failure;
-        return;
-      }
-      DnsFilterSettings value;
-      if (adBlocking == null) {
-        value = await _api.dnsFilter(token);
-      } else {
-        try {
-          value = await _api.setAdBlocking(token: token, enabled: adBlocking);
-        } catch (error) {
-          if (!current() || !_mayHaveBeenApplied(error)) rethrow;
-          // The service may hold the new choice, for every device of the
-          // account: what it holds is read before anything is claimed.
-          confirming = true;
-          value = await _api.dnsFilter(token);
-        }
-      }
-      if (!current()) return;
-      dnsFilter = value;
-      if (confirming && value.adBlocking != adBlocking) {
-        dnsFilterErrorMessage = failure;
-      }
-    } on ApiException catch (error) {
-      if (!current()) return;
-      if (error.isUnauthorized && !_hasLocalApiCause(error)) {
-        await _safe<void>(_expireLocalSession());
-      } else {
-        dnsFilterErrorMessage = confirming
-            ? _dnsFilterUnconfirmedMessage
-            : _localApiFailureMessage(error) ?? failure;
-      }
-    } catch (_) {
-      if (!current()) return;
-      dnsFilterErrorMessage = confirming
-          ? _dnsFilterUnconfirmedMessage
-          : failure;
-    } finally {
-      if (current()) {
-        isLoadingDnsFilter = false;
-        _requestedAdBlocking = null;
-        _dnsFilterRequest = null;
-      }
-      if (!_disposed) notifyListeners();
-    }
-  }
-
-  static const _dnsFilterUnconfirmedMessage =
-      'Le changement du bloqueur de pub n’a pas pu être confirmé. Réessayez pour vérifier le réglage.';
-
-  /// Whether the service may have carried out a request that failed with
-  /// [error]: its answer was lost or unusable. A stated refusal, or a request
-  /// that could not leave this computer, changed nothing.
-  bool _mayHaveBeenApplied(Object error) {
-    if (error is! ApiException) return true;
-    if (_hasLocalApiCause(error)) return false;
-    final status = error.observedHttpStatus;
-    return status == null || status < 400 || status >= 500;
-  }
-
-  bool get _subscriptionApiBlocked =>
-      runtimeOwnedByAnotherUser ||
-      _runtimeVerificationPending ||
-      _disconnectUnconfirmed;
-
-  bool _isSubscriptionRefusal(ApiException error) =>
-      error.statusCode == HttpStatus.forbidden &&
-      error.observedHttpStatus == HttpStatus.forbidden &&
-      error.errorCode == 'subscription_required';
-
-  // Recovering an enrollment or giving back a profile is part of the same
-  // connection. An account refusal there also ends the attempt.
-  bool _isEnrollmentAccountRefusal(ApiException error) =>
-      !_hasLocalApiCause(error) &&
-      (error.isUnauthorized ||
-          _isSubscriptionRefusal(error) ||
-          (error.statusCode == HttpStatus.forbidden &&
-              error.errorCode == 'email_verification_required'));
-
-  String get _subscriptionApiBlockedMessage => _runtimeVerificationPending
-      ? _runtimeVerificationFailureMessage
-      : runtimeOwnedByAnotherUser
-      ? _otherSessionMessage
-      : 'L’état du VPN ne peut pas être confirmé pour le moment. Réessayez dans quelques instants.';
-
   /// Called by the account panel on opening or retry, never by startup.
   /// Concurrent refreshes share a request; only the owning account/session can
   /// publish its result. The previous same-account value survives a failed retry.
-  Future<void> refreshSubscription() {
-    if (_disposed || _session.isSigningOut) return Future.value();
-    if (profile == null) {
-      _clearSubscriptionState();
-      notifyListeners();
-      return Future.value();
-    }
-    final running = _subscriptionRequest;
-    if (running != null) return running;
-    if (_subscriptionApiBlocked) {
-      subscriptionErrorMessage = _subscriptionApiBlockedMessage;
-      notifyListeners();
-      return Future.value();
-    }
-    final epoch = _session.epoch;
-    final userId = profile!.userId;
-    final generation = ++_subscriptionGeneration;
-    // Reserve before notifying: a listener can synchronously request the same
-    // refresh, and must share this request rather than start another one.
-    final completion = Completer<void>();
-    _subscriptionRequest = completion.future;
-    isLoadingSubscription = true;
-    subscriptionErrorMessage = null;
-    notifyListeners();
-    unawaited(
-      _diagnosticTraceSession
-          .run(() => _refreshSubscription(epoch, userId, generation))
-          .then(
-            (_) => completion.complete(),
-            onError: (Object error, StackTrace stack) =>
-                completion.completeError(error, stack),
-          ),
-    );
-    return completion.future;
-  }
-
-  Future<void> _refreshSubscription(
-    int epoch,
-    String userId,
-    int generation,
-  ) async {
-    final clock = Stopwatch()..start();
-    _traceControllerPhase('account', 'subscription_refresh', 'begin');
-    bool current() =>
-        _isCurrentSession(epoch, userId) &&
-        generation == _subscriptionGeneration;
-    try {
-      final token = await _accessToken();
-      if (!current()) return;
-      if (token == null || token.isEmpty) {
-        _traceControllerPhase(
-          'account',
-          'subscription_refresh',
-          'skipped',
-          code: 'session_unavailable',
-          durationMs: clock.elapsedMilliseconds,
-        );
-        _clearSubscriptionState();
-        notifyListeners();
-        return;
-      }
-      // The native state can change while protected storage is being read.
-      if (_subscriptionApiBlocked) {
-        _traceControllerPhase(
-          'account',
-          'subscription_refresh',
-          'deferred',
-          code: 'runtime_not_ready',
-          durationMs: clock.elapsedMilliseconds,
-        );
-        subscriptionErrorMessage = _subscriptionApiBlockedMessage;
-        return;
-      }
-      final loaded = await _api.subscription(token);
-      if (!current()) return;
-      subscription = loaded;
-      _clearResolvedSubscriptionIssue(loaded);
-      _traceControllerPhase(
-        'account',
-        'subscription_refresh',
-        'completed',
-        durationMs: clock.elapsedMilliseconds,
-      );
-    } on ApiException catch (error) {
-      _traceControllerFailure(
-        'account',
-        'subscription_refresh',
-        error,
-        durationMs: clock.elapsedMilliseconds,
-      );
-      if (!current()) return;
-      if (error.isUnauthorized && !_hasLocalApiCause(error)) {
-        // The in-memory cache is invalidated before any protected-store work.
-        // Storage failures must not escape into the account dialog's callback.
-        await _safe<void>(_expireLocalSession());
-        if (!_disposed) notifyListeners();
-      } else if (_isSubscriptionRefusal(error)) {
-        subscriptionErrorMessage = 'Abonnement requis';
-      } else {
-        subscriptionErrorMessage = _localApiFailureMessage(error) ?? 'Les informations de votre abonnement ne peuvent pas être chargées pour le moment. Réessayez.';
-      }
-    } catch (error) {
-      _traceControllerFailure(
-        'account',
-        'subscription_refresh',
-        error,
-        durationMs: clock.elapsedMilliseconds,
-      );
-      if (!current()) return;
-      subscriptionErrorMessage = 'Les informations de votre abonnement ne peuvent pas être chargées pour le moment. Réessayez.';
-    } finally {
-      _traceControllerPhase(
-        'account',
-        'subscription_refresh',
-        'finished',
-        code: current() ? 'current_session' : 'superseded',
-        durationMs: clock.elapsedMilliseconds,
-      );
-      if (current()) {
-        isLoadingSubscription = false;
-        _subscriptionRequest = null;
-        notifyListeners();
-      }
-    }
-  }
-
-  /// Re-read access before preparing WFP. Cached billing cannot decide a new
-  /// connection: the user may have subscribed since the previous refusal.
-  /// Failed or unrecognized billing responses leave enrollment authoritative.
-  Future<bool> _checkSubscriptionBeforeConnection(
-    String token, {
-    int? operationId,
-  }) async {
-    final userId = profile?.userId;
-    if (userId == null || !_acceptConnectionOperation(operationId)) {
-      return false;
-    }
-    final epoch = _session.epoch;
-    final generation = ++_subscriptionGeneration;
-    final completion = Completer<void>();
-    // Supersede older panel responses and let an account panel opened during
-    // this check join it without issuing a competing request.
-    _subscriptionRequest = completion.future;
-    isLoadingSubscription = true;
-    subscriptionErrorMessage = null;
-    final clock = Stopwatch()..start();
-    _traceControllerPhase('account', 'subscription_preflight', 'begin');
-    bool current() =>
-        _isCurrentSession(epoch, userId) &&
-        generation == _subscriptionGeneration &&
-        _acceptConnectionOperation(operationId);
-    notifyListeners();
-    try {
-      final loaded = await _api.subscription(token);
-      if (!current()) return false;
-      subscription = loaded;
-      _clearResolvedSubscriptionIssue(loaded);
-      final denied =
-          loaded.status != SubscriptionStatus.unknown && !loaded.hasAccess;
-      _traceControllerPhase(
-        'account',
-        'subscription_preflight',
-        'completed',
-        code: denied
-            ? 'access_denied'
-            : loaded.status == SubscriptionStatus.unknown
-            ? 'access_unknown'
-            : 'access_allowed',
-        durationMs: clock.elapsedMilliseconds,
-      );
-      if (!denied) return true;
-      if (!_transitionConnection(operationId, VpnStatus.error)) return false;
-      errorMessage = null;
-      _setSubscriptionRequiredIssue();
-      _diagnosticCandidate = DiagnosticError(
-        code: 'subscription_required',
-        domain: 'api',
-        operation: _diagnosticOperation,
-        stage: 'enrollment',
-      );
-      return false;
-    } on ApiException catch (error) {
-      _traceControllerFailure(
-        'account',
-        'subscription_preflight',
-        error,
-        durationMs: clock.elapsedMilliseconds,
-      );
-      if (!current()) return false;
-      if (!_hasLocalApiCause(error) &&
-          (error.isUnauthorized || _isSubscriptionRefusal(error))) {
-        await _handleDeviceEnrollmentError(
-          error,
-          identityWasReset: false,
-          operationId: operationId,
-        );
-        return false;
-      }
-      subscriptionErrorMessage = _localApiFailureMessage(error) ?? 'Les informations de votre abonnement ne peuvent pas être chargées pour le moment. Réessayez.';
-      return true;
-    } catch (error) {
-      _traceControllerFailure(
-        'account',
-        'subscription_preflight',
-        error,
-        durationMs: clock.elapsedMilliseconds,
-      );
-      if (!current()) return false;
-      subscriptionErrorMessage = 'Les informations de votre abonnement ne peuvent pas être chargées pour le moment. Réessayez.';
-      return true;
-    } finally {
-      _traceControllerPhase(
-        'account',
-        'subscription_preflight',
-        'finished',
-        code: current() ? 'current_session' : 'superseded',
-        durationMs: clock.elapsedMilliseconds,
-      );
-      if (_isCurrentSession(epoch, userId) &&
-          generation == _subscriptionGeneration) {
-        // The account dialog may have joined a connection that was then
-        // cancelled. Its ignored reply cannot confirm the previous cache.
-        if (!_acceptConnectionOperation(operationId)) {
-          subscriptionErrorMessage ??=
-              'Les informations d’abonnement sont indisponibles.';
-        }
-        isLoadingSubscription = false;
-        _subscriptionRequest = null;
-        notifyListeners();
-      }
-      completion.complete();
-    }
-  }
-
-  void _finishAbandonedSubscriptionPreflight(int? operationId) {
-    if (!_acceptConnectionOperation(operationId) ||
-        vpnStatus != VpnStatus.preparing) {
-      return;
-    }
-    if (requiresExplicitDisconnect) {
-      _transitionConnection(
-        operationId,
-        _retainedProtectionBlocksTraffic ? VpnStatus.blocked : VpnStatus.error,
-      );
-      return;
-    }
-    _transitionConnection(
-      operationId,
-      activeProtocol == null &&
-              !_runtimeVerificationPending &&
-              !runtimeOwnedByAnotherUser
-          ? VpnStatus.disconnected
-          : VpnStatus.error,
-    );
-  }
+  Future<void> refreshSubscription() => _startSubscriptionRequest();
 
   // ApiException also carries local resolver/bridge failures. A synthesized
   // status (e.g. 503) is not proof that the server replied or caused the error.
@@ -4463,10 +3851,7 @@ class AppController extends ChangeNotifier {
       if (!_disposed) notifyListeners();
       return;
     }
-    _noteUserStop();
-    _cancelStartupAutoConnect();
-    _cancelAutomaticReconnect();
-    _migration.cancelReconnect();
+    _cancelReconnectAfterUserStop();
     NetworkExtensionUninstallStatus status;
     try {
       status = await _window.uninstallNetworkExtension();
@@ -4660,11 +4045,7 @@ class AppController extends ChangeNotifier {
       );
     }
     _stoppedOutsideAppSettled = true;
-    _noteUserStop();
-    _cancelAutomaticReconnect();
-    _cancelStartupAutoConnect();
-    // A migration in progress must not re-arm the tunnel afterwards.
-    _migration.cancelReconnect();
+    _cancelReconnectAfterUserStop();
     _markNativeDisconnected(operationId: operationId);
     unawaited(_finishDeferredDeviceRemoval());
     notifyListeners();
@@ -6817,13 +6198,7 @@ class AppController extends ChangeNotifier {
   /// the revocation of this device, which stop the VPN themselves, nor
   /// while another Windows session owns the runtime.
   Future<void> disconnectVpn() {
-    if (_disposed ||
-        _session.isSigningOut ||
-        _isInstallingUpdate ||
-        _isRevokingCurrentDevice ||
-        runtimeOwnedByAnotherUser) {
-      return Future<void>.value();
-    }
+    if (!_canRequestStop) return Future<void>.value();
     final stopping = _stopRequest;
     if (stopping != null) return stopping;
     final running = _connectionCommand;
@@ -6883,12 +6258,8 @@ class AppController extends ChangeNotifier {
   /// Returns whether the disconnected state was confirmed.
   Future<bool> _stopVpn({required bool cancelRunning}) async {
     final stateUnknown = _runtimeVerificationPending;
-    _cancelStartupAutoConnect();
-    _noteUserStop();
-    // Before the invalidation: the cancelled command then finds no intent
-    // to schedule another attempt from, nor a migration to reconnect after.
-    _cancelAutomaticReconnect();
-    _migration.cancelReconnect();
+    // Cancel the intent before invalidating the command that might retry it.
+    _cancelReconnectAfterUserStop();
     if (cancelRunning || stateUnknown) {
       // The cancelled command may have prepared or connected either
       // protocol without recording it. Check both after the stop.
@@ -7150,15 +6521,18 @@ class AppController extends ChangeNotifier {
     return null;
   }
 
+  // A failed observation is unknown, never evidence of a successful stop.
+  Future<List<bool?>> _readDisconnectState() => Future.wait([
+    _safe<bool>(_wireguard.isConnected()),
+    _safe<bool>(_openVpn.isConnected()),
+    _nativeProtectionActive(VpnProtocol.wireGuard),
+    _nativeProtectionActive(VpnProtocol.openVpn),
+  ]);
+
   // A cancelled command may have prepared either family. A new desktop may
   // also have taken over after the stop. Only observe what remains.
   Future<void> _confirmNativeDisconnect() async {
-    final states = await Future.wait([
-      _safe<bool>(_wireguard.isConnected()),
-      _safe<bool>(_openVpn.isConnected()),
-      _nativeProtectionActive(VpnProtocol.wireGuard),
-      _nativeProtectionActive(VpnProtocol.openVpn),
-    ]);
+    final states = await _readDisconnectState();
     // A replacement may have armed its rule before starting a tunnel.
     // Keep device cleanup deferred until the rule is gone as well.
     if (_armedRuleOwner != null || !states.every((value) => value == false)) {
@@ -7320,20 +6694,19 @@ class AppController extends ChangeNotifier {
       }
       if (_armedRuleOwner == protocol.nativeOwner) _armedRuleOwner = null;
       await DiagnosticLog.record(area: area, event: 'disconnect_acknowledged');
-    } on PlatformException catch (error) {
-      if (_isKillSwitchReleaseRefusal(error)) _killSwitchReleaseRefused = true;
-      // The requested family alone may be inactive precisely because the
-      // shared session now belongs to another account. Never turn a refusal
-      // into a successful stop, a profile revocation or a protocol switch.
-      if (PlatformFeatures.sharedVpnConfiguration &&
-          (error.code == 'runtime_owned_by_another_user' ||
-              error.code == 'runtime_status_unavailable' ||
-              error.code == connectionCancelledCode)) {
-        rethrow;
+    } catch (error) {
+      if (error is PlatformException) {
+        if (_isKillSwitchReleaseRefusal(error)) _killSwitchReleaseRefused = true;
+        // An inactive family may belong to another account's shared session.
+        // An explicit refusal must never be treated as a successful stop.
+        if (ownSession &&
+            (error.code == 'runtime_owned_by_another_user' ||
+                error.code == 'runtime_status_unavailable' ||
+                error.code == connectionCancelledCode)) {
+          rethrow;
+        }
       }
-      // The broker publishes its status before writing the IPC response. A
-      // lost response must not turn a completed disconnection into a GUI
-      // error.
+      // The broker publishes its status before writing the IPC response.
       if (await _recoverNativeDisconnection(protocol)) {
         await DiagnosticLog.record(
           area: area,
@@ -7344,21 +6717,7 @@ class AppController extends ChangeNotifier {
       await DiagnosticLog.record(
         area: area,
         event: 'disconnect_failed',
-        code: error.code,
-      );
-      rethrow;
-    } catch (_) {
-      if (await _recoverNativeDisconnection(protocol)) {
-        await DiagnosticLog.record(
-          area: area,
-          event: 'disconnect_state_recovered',
-        );
-        return;
-      }
-      await DiagnosticLog.record(
-        area: area,
-        event: 'disconnect_failed',
-        code: 'unexpected_error',
+        code: error is PlatformException ? error.code : 'unexpected_error',
       );
       rethrow;
     }
@@ -7425,9 +6784,7 @@ class AppController extends ChangeNotifier {
             ? deviceLocation?.id != desired.id
             : _migration.chosenLocationId != desired.id)) {
       pendingTargetLocation =
-          locations
-              .where((item) => item.id == marker.targetLocationId)
-              .firstOrNull ??
+          _listedLocation(marker.targetLocationId) ??
           (marker.targetLocationId == desired.id ? desired : null);
       _migration.reconnectProtocol = VpnProtocol.openVpn;
       _migration.reconnectRequestedByUser = _connectionRequestedByUser;
@@ -9534,6 +8891,7 @@ class AppController extends ChangeNotifier {
     );
     try {
       for (var attempt = 1; ; attempt++) {
+        if (!_acceptConnectionOperation(operationId)) return null;
         final pendingCsr =
             csrPem ??
             await _openVpn.renewCsr(
@@ -9585,6 +8943,7 @@ class AppController extends ChangeNotifier {
             stage: 'certificate_renewal',
             attempt: attempt,
           );
+          if (!_acceptConnectionOperation(operationId)) return null;
           // The certificate issued for this pending key expired before any
           // tunnel used it, and the server only signs it again: both local
           // keys are discarded so that a new one obtains a certificate.
@@ -9910,7 +9269,7 @@ class AppController extends ChangeNotifier {
               : _openVpnRenewalKillSwitchMessage,
         );
       }
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
   }
 
@@ -10480,7 +9839,7 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  bool isCurrentDevice(VpnDevice device) => device.deviceId == currentDeviceId;
+  bool isCurrentDevice(VpnDevice device) => _deviceRegistry.isCurrent(device);
 
   /// Removes [device] from the account. Requests are single-flight per
   /// device: a second request for the device being removed joins the first,
@@ -10724,5 +10083,8 @@ class AppController extends ChangeNotifier {
 }
 
 extension FirstOrNull<T> on Iterable<T> {
-  T? get firstOrNull => isEmpty ? null : first;
+  T? get firstOrNull {
+    final items = iterator;
+    return items.moveNext() ? items.current : null;
+  }
 }

@@ -1226,6 +1226,90 @@ void main() {
       });
     }
 
+    testWidgets('a failed sign-in releases the inventory and resumes the '
+        'same device migration', (tester) async {
+      withHostPlatform(HostPlatform.macos);
+      final devices = Completer<void>();
+      final poll = Completer<LocationMigration>();
+      final server = _Server(at: frankfurt1)
+        ..oldResponse = poll
+        ..onDevices = () => devices.future;
+      final change = server._change('draining', frankfurt2.id);
+      final app = _ready(server, _Store(), _OpenVpn())
+        ..locationMigration = change;
+      try {
+        final inventory = app.refreshDevices();
+        final following = app.pollLocationMigrationNow();
+        await tester.pump();
+        expect(server.deviceReads, 1);
+        expect(server.polled, [change.migrationId]);
+        server.offline = true;
+        final signedIn = await app.signIn(
+          email: 'synthetic@example.invalid',
+          password: 'synthetic',
+        );
+        expect(signedIn, isFalse);
+        expect(app.isPollingLocationMigration, isFalse);
+        expect(app.isLoadingDevices, isFalse);
+
+        server
+          ..offline = false
+          ..oldResponse = null
+          ..answers = ['activating'];
+        devices.complete();
+        poll.complete(server._change('ready', frankfurt2.id));
+        await Future.wait([inventory, following]);
+        expect(app.locationMigration, same(change));
+        await tester.pump(const Duration(seconds: 2));
+        expect(server.polled, [change.migrationId, change.migrationId]);
+        expect(app.locationMigration?.status, LocationMigrationStatus.activating);
+      } finally {
+        app.dispose();
+      }
+    });
+
+    test('a missing marker needs no access token', () async {
+      final server = _Server(at: frankfurt1);
+      final store = _Store();
+      final app = _ready(server, store, _OpenVpn());
+      addTearDown(app.dispose);
+
+      await app.resumeLocationMigration();
+
+      expect(store.readStarted.isCompleted, isTrue);
+      expect(store.tokenReads, 0);
+      expect(server.polled, isEmpty);
+    });
+
+    test('enrollment invalidates a marker waiting for its token', () async {
+      final server = _Server(at: frankfurt1);
+      final store = _Store()..marker = _marker;
+      final app = _ready(server, store, _OpenVpn(), selected: _paris)
+        ..protocolPreference = VpnProtocolPreference.wireGuard
+        ..vpnProtocol = VpnProtocol.wireGuard;
+      addTearDown(app.dispose);
+      final reading = Completer<void>();
+      final release = Completer<void>();
+      store.onNextToken = () {
+        reading.complete();
+        return release.future;
+      };
+
+      final resuming = app.resumeLocationMigration();
+      await reading.future;
+      try {
+        await app.toggleConnection();
+        expect(app.vpnStatus, VpnStatus.connected);
+        expect(store.marker, isNull);
+      } finally {
+        release.complete();
+        await resuming;
+      }
+
+      expect(server.polled, isEmpty);
+      expect(app.tunnelLocationId, _paris.id);
+    });
+
     test('is forgotten as soon as WireGuard enrolls the device', () async {
       final server = _Server(at: frankfurt1);
       final store = _Store()..marker = _marker;
@@ -2611,9 +2695,18 @@ class _Store extends ProbeStore {
   bool readFails = false;
   StoredLocationMigration? marker;
   String? savedToken = 'synthetic-token';
+  int tokenReads = 0;
+  Future<void> Function()? onNextToken;
 
   @override
-  Future<String?> token() async => savedToken;
+  Future<String?> token() async {
+    tokenReads++;
+    if (onNextToken case final callback?) {
+      onNextToken = null;
+      await callback();
+    }
+    return savedToken;
+  }
   @override
   Future<void> saveToken(String value) async => savedToken = value;
   @override

@@ -69,6 +69,15 @@ class AccountSession {
     verificationErrorMessage = null;
   }
 
+  /// A definitive answer or an account change ends the pending check.
+  /// A successful storage read alone still needs server verification.
+  void finishVerification() {
+    validationPending = false;
+    storageUnavailable = false;
+    verificationErrorMessage = null;
+    cancelVerificationRetry();
+  }
+
   /// A failed read cannot establish absence. Automatic checks never erase
   /// the stored session.
   void markStorageUnreadable({bool corrupt = false}) {

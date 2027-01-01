@@ -1141,10 +1141,7 @@ extension DeviceFlow on AppController {
     _runtimeVerificationTimer = null;
     _clearSubscriptionState();
     _clearDnsFilterState();
-    _session.validationPending = false;
-    _session.storageUnavailable = false;
-    _session.verificationErrorMessage = null;
-    _cancelSavedSessionVerificationRetry();
+    _session.finishVerification();
     _cancelAutomaticReconnect();
     _migration.clear();
     try {

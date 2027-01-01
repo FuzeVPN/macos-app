@@ -268,6 +268,12 @@ class AppPreferences {
   /// Reads every saved preference at startup. Unreadable security settings
   /// keep the secure defaults and say so. Unreadable split tunneling stays off.
   Future<void> load() async {
+    // The login item is read by the window channel, independently of the
+    // secure store's serial queue. Keep the saved switch as a fallback only.
+    final launchAtStartup = traceOptionalLoad(
+      _window.isLaunchAtStartupEnabled(),
+      stage: 'windows_startup_preference',
+    );
     final savedTheme = await traceOptionalLoad(
       _store.themeMode(),
       stage: 'preferences_theme',
@@ -327,12 +333,7 @@ class AppPreferences {
       splitTunnel = SplitTunnelSettings.disabled;
       _noteSplitTunnelReadFailure(error);
     }
-    _launch.load(
-      await traceOptionalLoad(
-        _window.isLaunchAtStartupEnabled(),
-        stage: 'windows_startup_preference',
-      ),
-    );
+    _launch.load(await launchAtStartup);
     _autoConnect.load(
       await traceOptionalLoad(
         _store.autoConnectOnLaunch().then((value) => value == 'true'),
@@ -402,7 +403,6 @@ class AppPreferences {
     final revision = languagePreference ? ++_languageRevision : null;
     if (languagePreference) _errors.remove(field);
     experienceWritesPending++;
-    _notify();
     var saved = false;
     final operation = experienceWriteQueue.then((_) async {
       try {
@@ -421,6 +421,9 @@ class AppPreferences {
     });
     experienceWriteQueue = operation;
     try {
+      // Listeners can save another preference synchronously. Reserve this
+      // write first so the next one cannot overtake it.
+      _notify();
       await operation;
       return saved;
     } finally {

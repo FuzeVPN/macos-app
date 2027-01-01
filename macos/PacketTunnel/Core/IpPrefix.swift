@@ -297,10 +297,11 @@ extension IpPrefix {
     /// Drops duplicates and prefixes covered by a wider entry, in a stable order.
     static func normalize(_ prefixes: [IpPrefix]) -> [IpPrefix] {
         var result: [IpPrefix] = []
+        // Within each family a canonical range sorts before all its subnets,
+        // which are contiguous. Only the last retained range can cover the next.
         for prefix in prefixes.sorted(by: normalizationOrder) {
-            if !result.contains(where: { $0.contains(prefix) }) {
-                result.append(prefix)
-            }
+            if let last = result.last, last.contains(prefix) { continue }
+            result.append(prefix)
         }
         return result
     }
@@ -343,17 +344,23 @@ extension IpPrefix {
         }
     }
 
+    private static let nonUnicastOrLocalV4 = [
+        "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
+    ].map { IpPrefix.make($0) }
+    private static let nonUnicastOrLocalV6 = [
+        "::/128", "::1/128", "fe80::/10", "ff00::/8", "::ffff:0:0/96",
+    ].map { IpPrefix.make($0) }
+    private static let limitedBroadcast = make("255.255.255.255/32")
+
     /// Addresses that can never be a VPN server or a resolver reached
     /// through it (server_authorization.h IsNonUnicastOrLocal).
     var isNonUnicastOrLocal: Bool {
-        let ranges = ipv6
-            ? ["::/128", "::1/128", "fe80::/10", "ff00::/8", "::ffff:0:0/96"]
-            : ["0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"]
-        return ranges.contains { IpPrefix.make($0).contains(self) }
+        let ranges = ipv6 ? IpPrefix.nonUnicastOrLocalV6 : IpPrefix.nonUnicastOrLocalV4
+        return ranges.contains { $0.contains(self) }
     }
 
     /// 255.255.255.255.
     var isLimitedBroadcast: Bool {
-        !ipv6 && IpPrefix.make("255.255.255.255/32").contains(self)
+        !ipv6 && IpPrefix.limitedBroadcast.contains(self)
     }
 }

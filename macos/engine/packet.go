@@ -83,43 +83,21 @@ func buildUDPPacket(source, destination netip.AddrPort, payload []byte) ([]byte,
 // parseUDPPacket reads an unfragmented IPv4 or IPv6 UDP packet. The
 // payload aliases packet.
 func parseUDPPacket(packet []byte) (source, destination netip.AddrPort, payload []byte, ok bool) {
-	if len(packet) == 0 {
+	p, valid := parseIPPacket(packet)
+	if !valid || p.fragment || p.protocol != protocolUDP {
 		return
 	}
-	var src, dst netip.Addr
-	var udp []byte
-	switch packet[0] >> 4 {
-	case 4:
-		if len(packet) < ipv4HeaderLength {
-			return
-		}
-		header := int(packet[0]&0x0f) * 4
-		total := int(binary.BigEndian.Uint16(packet[2:]))
-		if header < ipv4HeaderLength || total < header+udpHeaderLength || total > len(packet) ||
-			binary.BigEndian.Uint16(packet[6:])&0x3fff != 0 || packet[9] != protocolUDP {
-			return
-		}
-		src = netip.AddrFrom4([4]byte(packet[12:16]))
-		dst = netip.AddrFrom4([4]byte(packet[16:20]))
-		udp = packet[header:total]
-	case 6:
-		if len(packet) < ipv6HeaderLength {
-			return
-		}
-		total := ipv6HeaderLength + int(binary.BigEndian.Uint16(packet[4:]))
-		if packet[6] != protocolUDP || total < ipv6HeaderLength+udpHeaderLength || total > len(packet) {
-			return
-		}
-		src = netip.AddrFrom16([16]byte(packet[8:24]))
-		dst = netip.AddrFrom16([16]byte(packet[24:40]))
-		udp = packet[ipv6HeaderLength:total]
-	default:
+	udp := p.transport()
+	if len(udp) < udpHeaderLength {
 		return
 	}
 	length := int(binary.BigEndian.Uint16(udp[4:]))
 	if length < udpHeaderLength || length > len(udp) {
 		return
 	}
+	from, to := p.addresses()
+	src, _ := netip.AddrFromSlice(from)
+	dst, _ := netip.AddrFromSlice(to)
 	source = netip.AddrPortFrom(src, binary.BigEndian.Uint16(udp[0:]))
 	destination = netip.AddrPortFrom(dst, binary.BigEndian.Uint16(udp[2:]))
 	return source, destination, udp[udpHeaderLength:length], true

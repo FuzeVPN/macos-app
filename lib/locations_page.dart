@@ -55,7 +55,7 @@ class _LocationDirectory {
       ),
   ];
 
-  List<Location> filter(
+  ({List<Location> matches, int favoriteCount}) filter(
     _LocationFilter filter,
     String query,
     bool Function(Location) isFavorite,
@@ -65,10 +65,14 @@ class _LocationDirectory {
         countryMatches[code] ??= strings.countryMatches(code, query);
 
     final results = <Location>[];
+    var favoriteCount = 0;
     for (var index = 0; index < ordered.length; index++) {
       final item = ordered[index];
+      // The badge counts the entire offered catalogue, before either filter.
+      final favorite = isFavorite(item);
+      if (favorite) favoriteCount++;
       if (filter == _LocationFilter.p2p && !item.p2pAllowed) continue;
-      if (filter == _LocationFilter.favorites && !isFavorite(item)) continue;
+      if (filter == _LocationFilter.favorites && !favorite) continue;
       if (query.isEmpty ||
           _terms[index].name.contains(query) ||
           _terms[index].city.contains(query) ||
@@ -76,7 +80,7 @@ class _LocationDirectory {
         results.add(item);
       }
     }
-    return results;
+    return (matches: results, favoriteCount: favoriteCount);
   }
 }
 
@@ -193,7 +197,7 @@ class _LocationsPageState extends State<_LocationsPage> {
   Location? _candidate(List<Location> locations) =>
       widget.controller.preferredLocation(locations);
 
-  String _unavailableReason(List<Location> locations) =>
+  String _unavailableReason() =>
       context.tr('Aucun serveur compatible avec le protocole choisi.');
 
   VoidCallback? _select(Location? location) =>
@@ -214,9 +218,7 @@ class _LocationsPageState extends State<_LocationsPage> {
       location: location,
       name: directory.names.name(location),
       title: cityTitle,
-      unavailableReason: candidate == null
-          ? _unavailableReason([location])
-          : null,
+      unavailableReason: candidate == null ? _unavailableReason() : null,
       selected: location.id == controller.selectedLocation?.id,
       favorite: controller.isFavoriteLocation(location),
       recent: controller.isRecentLocation(location),
@@ -247,7 +249,7 @@ class _LocationsPageState extends State<_LocationsPage> {
       name: name,
       count: count,
       candidateLabel: candidate == null
-          ? _unavailableReason(locations)
+          ? _unavailableReason()
           : context
                 .tr(selected ? 'Sélectionné : {server}' : 'Choisir : {server}')
                 .replaceAll(
@@ -266,13 +268,160 @@ class _LocationsPageState extends State<_LocationsPage> {
     );
   }
 
+  Widget _searchControls({
+    required int total,
+    required int favoriteCount,
+    required int p2pCount,
+  }) {
+    // Defer Ctrl+F until the catalogue and its search field are displayed.
+    _focusSearchIfRequested();
+    final scheme = Theme.of(context).colorScheme;
+    final search = TextField(
+      key: const ValueKey('location-search'),
+      controller: _searchController,
+      focusNode: _searchFocus,
+      onChanged: (value) {
+        setState(() => _query = value);
+        _scrollToTop();
+      },
+      decoration: InputDecoration(
+        labelText: context.tr('Rechercher un emplacement'),
+        hintText: context.tr('Ville, pays ou serveur'),
+        prefixIcon: const Icon(Icons.search),
+        suffixIcon: _query.isEmpty
+            ? null
+            : IconButton(
+                tooltip: context.tr('Effacer la recherche'),
+                onPressed: () {
+                  _searchController.clear();
+                  setState(() => _query = '');
+                  _scrollToTop();
+                },
+                icon: const Icon(Icons.close),
+              ),
+      ),
+    );
+    final gold = AppTheme.premiumFor(context);
+    final filters = _SettingsSegmentedControl<_LocationFilter>(
+      segments: [
+        ButtonSegment(
+          value: _LocationFilter.all,
+          icon: const Icon(Icons.public, size: 18),
+          label: Text(
+            '${context.tr('Tous')} · $total',
+            key: const ValueKey('location-filter-all'),
+          ),
+        ),
+        ButtonSegment(
+          value: _LocationFilter.favorites,
+          icon: const Icon(Icons.star_outline, size: 18),
+          label: Text(
+            '${context.tr('Favoris')} · $favoriteCount',
+            key: const ValueKey('location-filter-favorites'),
+          ),
+        ),
+        ButtonSegment(
+          value: _LocationFilter.p2p,
+          tooltip: context.tr('P2P autorisé'),
+          icon: Icon(Icons.swap_vert, size: 18, color: gold),
+          label: Text(
+            'P2P · $p2pCount',
+            key: const ValueKey('location-filter-p2p'),
+          ),
+        ),
+      ],
+      selected: {_filter},
+      showSelectedIcon: true,
+      onSelectionChanged: (selection) {
+        setState(() {
+          _filter = selection.single;
+          // A filter lists servers of every country, so
+          // returning to Tous starts from all countries.
+          _countryCode = null;
+          _city = null;
+        });
+        _scrollToTop();
+      },
+    );
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: scheme.surface,
+        border: Border.all(color: scheme.outlineVariant),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [search, const SizedBox(height: 12), filters],
+      ),
+    );
+  }
+
+  Widget _page({
+    required Widget child,
+    Widget trailingSliver = const SliverToBoxAdapter(),
+    int rowCount = 0,
+  }) {
+    final controller = widget.controller;
+    final refusal = controller.locationRefusal;
+    final migrationError = controller.locationMigrationError;
+    return _PageLayout(
+      scrollController: _scrollController,
+      title: 'Emplacements',
+      notice: refusal != null
+          ? _NoticeCard(
+              icon: Icons.error_outline,
+              title: 'Connexion impossible',
+              message: refusal,
+            )
+          : migrationError == null
+          ? null
+          : _NoticeCard(
+              icon: Icons.info_outline,
+              title: 'Changement de serveur',
+              message: migrationError,
+            ),
+      subtitle: controller.isLocationMigrationActive
+          ? (controller.locationMigrationMessage ??
+                'Changement de serveur en cours…')
+          // No server can be chosen meanwhile.
+          : controller.isConnectionCommandRunning || controller.isStoppingVpn
+          ? 'Veuillez patienter pendant l’opération VPN en cours.'
+          : controller.requiresExplicitDisconnect
+          ? 'Changer d’emplacement interrompra le VPN pendant la reconnexion.'
+          : 'Choisissez un emplacement pour votre prochaine connexion.',
+      action: IconButton(
+        tooltip: context.tr('Actualiser les emplacements'),
+        onPressed: controller.isLoadingLocations
+            ? null
+            : controller.refreshLocations,
+        icon: const Icon(Icons.refresh),
+      ),
+      trailingSliver: trailingSliver,
+      semanticChildCount: rowCount,
+      child: child,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
+    // Do not sort or search the previous catalogue behind the spinner.
+    if (controller.isLoadingLocations) {
+      return _page(
+        child: const Center(
+          child: Padding(
+            padding: EdgeInsets.all(72),
+            child: CircularProgressIndicator(),
+          ),
+        ),
+      );
+    }
+
     final strings = AppLocalizations.of(context).strings;
     final directory = _directoryFor(strings);
     final ordered = directory.ordered;
-    final noCompatibleLocation = _NoticeCard(
+    late final noCompatibleLocation = _NoticeCard(
       icon: Icons.tune_outlined,
       title: 'Protocole VPN',
       message:
@@ -287,17 +436,42 @@ class _LocationsPageState extends State<_LocationsPage> {
               .where((group) => _cityKey(group) == _city)
               .firstOrNull;
     if (city == null) _city = null;
+    if (ordered.isEmpty) {
+      if (!controller.apiReachable) {
+        return _page(
+          child: _NoticeCard(
+            icon: Icons.cloud_off_outlined,
+            title: 'Service indisponible',
+            message:
+                'La liste des emplacements ne peut pas être chargée pour le moment.',
+            actionLabel: 'Réessayer',
+            onAction: controller.refreshLocations,
+          ),
+        );
+      }
+      if (controller.locations.isEmpty) {
+        return _page(
+          child: const _NoticeCard(
+            icon: Icons.public_off_outlined,
+            title: 'Aucun emplacement disponible',
+            message: 'Revenez dans quelques instants ou contactez l’assistance.',
+          ),
+        );
+      }
+      return _page(child: noCompatibleLocation);
+    }
+
     final query = foldForSearch(_query.trim());
     final searching = query.isNotEmpty;
     final filtering = searching || _filter != _LocationFilter.all;
-    final favoriteCount = ordered.where(controller.isFavoriteLocation).length;
-    final p2pCount = directory.p2pCount;
-    final matches = filtering
+    final results = filtering
         ? directory.filter(_filter, query, controller.isFavoriteLocation)
-        : const <Location>[];
-    final visibleLocations = filtering
-        ? matches
-        : city?.locations ?? country?.locations ?? ordered;
+        : null;
+    final favoriteCount =
+        results?.favoriteCount ??
+        ordered.where(controller.isFavoriteLocation).length;
+    final visibleLocations =
+        results?.matches ?? city?.locations ?? country?.locations ?? ordered;
     final showServers = filtering || city != null;
     final rowCount = showServers
         ? visibleLocations.length
@@ -359,53 +533,21 @@ class _LocationsPageState extends State<_LocationsPage> {
     // The title names what the list shows: the chosen filter (a search with
     // Tous covers every country) or the current level of the country > city >
     // server directory.
-    final listTitle = _filter == _LocationFilter.favorites
-        ? context.tr('Favoris')
-        : _filter == _LocationFilter.p2p
-        ? 'P2P'
-        : searching
-        ? context.tr('Tous les pays')
-        : city != null
-        ? context.tr('Serveurs à {name}').replaceAll('{name}', city.city)
-        : country != null
-        ? context.tr('Villes')
-        : context.tr('Tous les pays');
+    final listTitle = switch (_filter) {
+      _LocationFilter.favorites => context.tr('Favoris'),
+      _LocationFilter.p2p => 'P2P',
+      _LocationFilter.all when searching || country == null =>
+        context.tr('Tous les pays'),
+      _LocationFilter.all when city != null =>
+        context.tr('Serveurs à {name}').replaceAll('{name}', city.city),
+      _LocationFilter.all => context.tr('Villes'),
+    };
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
 
-    return _PageLayout(
-      scrollController: _scrollController,
-      title: 'Emplacements',
-      notice: controller.locationRefusal != null
-          ? _NoticeCard(
-              icon: Icons.error_outline,
-              title: 'Connexion impossible',
-              message: controller.locationRefusal!,
-            )
-          : controller.locationMigrationError == null
-          ? null
-          : _NoticeCard(
-              icon: Icons.info_outline,
-              title: 'Changement de serveur',
-              message: controller.locationMigrationError!,
-            ),
-      subtitle: controller.isLocationMigrationActive
-          ? (controller.locationMigrationMessage ??
-                'Changement de serveur en cours…')
-          // No server can be chosen meanwhile.
-          : controller.isConnectionCommandRunning || controller.isStoppingVpn
-          ? 'Veuillez patienter pendant l’opération VPN en cours.'
-          : controller.requiresExplicitDisconnect
-          ? 'Changer d’emplacement interrompra le VPN pendant la reconnexion.'
-          : 'Choisissez un emplacement pour votre prochaine connexion.',
-      action: IconButton(
-        tooltip: context.tr('Actualiser les emplacements'),
-        onPressed: controller.isLoadingLocations
-            ? null
-            : controller.refreshLocations,
-        icon: const Icon(Icons.refresh),
-      ),
-      trailingSliver: controller.isLoadingLocations || rowCount == 0
+    return _page(
+      rowCount: rowCount,
+      trailingSliver: rowCount == 0
           ? const SliverToBoxAdapter()
           : DecoratedSliver(
               decoration: BoxDecoration(
@@ -443,214 +585,98 @@ class _LocationsPageState extends State<_LocationsPage> {
                 ),
               ),
             ),
-      semanticChildCount: controller.isLoadingLocations ? 0 : rowCount,
-      child: controller.isLoadingLocations
-          ? const Center(
-              child: Padding(
-                padding: EdgeInsets.all(72),
-                child: CircularProgressIndicator(),
-              ),
-            )
-          : !controller.apiReachable && ordered.isEmpty
-          ? _NoticeCard(
-              icon: Icons.cloud_off_outlined,
-              title: 'Service indisponible',
-              message:
-                  'La liste des emplacements ne peut pas être chargée pour le moment.',
-              actionLabel: 'Réessayer',
-              onAction: controller.refreshLocations,
-            )
-          : ordered.isEmpty && controller.locations.isEmpty
-          ? const _NoticeCard(
-              icon: Icons.public_off_outlined,
-              title: 'Aucun emplacement disponible',
-              message:
-                  'Revenez dans quelques instants ou contactez l’assistance.',
-            )
-          : ordered.isEmpty
-          ? noCompatibleLocation
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (controller.preferredLocation(ordered) == null) ...[
+            noCompatibleLocation,
+            const SizedBox(height: 12),
+          ],
+          _searchControls(
+            total: ordered.length,
+            favoriteCount: favoriteCount,
+            p2pCount: directory.p2pCount,
+          ),
+          const SizedBox(height: 24),
+          for (final error in controller.locationSettingsErrors) ...[
+            _NoticeCard(
+              icon: Icons.error_outline,
+              title: 'À vérifier',
+              message: error,
+            ),
+            const SizedBox(height: 12),
+          ],
+          if (!filtering && country != null) ...[
+            Wrap(
+              spacing: 4,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                if (controller.preferredLocation(ordered) == null) ...[
-                  noCompatibleLocation,
-                  const SizedBox(height: 12),
-                ],
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: scheme.surface,
-                    border: Border.all(color: scheme.outlineVariant),
-                    borderRadius: BorderRadius.circular(12),
+                TextButton.icon(
+                  key: const ValueKey('location-back-countries'),
+                  onPressed: () => _navigate(),
+                  // Icons.arrow_back mirrors itself in RTL
+                  // (matchTextDirection): never swap it by hand.
+                  icon: const Icon(Icons.arrow_back, size: 18),
+                  label: Text(context.tr('Tous les pays')),
+                ),
+                if (city != null)
+                  TextButton(
+                    key: const ValueKey('location-back-cities'),
+                    onPressed: () =>
+                        _navigate(countryCode: country.countryCode),
+                    child: Text(_countryName(context, country.countryCode)),
                   ),
-                  child: Builder(
-                    builder: (context) {
-                      // Wait until the catalogue is displayed, even if it
-                      // was still loading when Ctrl+F was pressed.
-                      _focusSearchIfRequested();
-                      final search = TextField(
-                        key: const ValueKey('location-search'),
-                        controller: _searchController,
-                        focusNode: _searchFocus,
-                        onChanged: (value) {
-                          setState(() => _query = value);
-                          _scrollToTop();
-                        },
-                        decoration: InputDecoration(
-                          labelText: context.tr('Rechercher un emplacement'),
-                          hintText: context.tr('Ville, pays ou serveur'),
-                          prefixIcon: const Icon(Icons.search),
-                          suffixIcon: _query.isEmpty
-                              ? null
-                              : IconButton(
-                                  tooltip: context.tr('Effacer la recherche'),
-                                  onPressed: () {
-                                    _searchController.clear();
-                                    setState(() => _query = '');
-                                    _scrollToTop();
-                                  },
-                                  icon: const Icon(Icons.close),
-                                ),
-                        ),
-                      );
-                      final gold = AppTheme.premiumFor(context);
-                      final filters =
-                          _SettingsSegmentedControl<_LocationFilter>(
-                            segments: [
-                              ButtonSegment(
-                                value: _LocationFilter.all,
-                                icon: const Icon(Icons.public, size: 18),
-                                label: Text(
-                                  '${context.tr('Tous')} · ${ordered.length}',
-                                  key: const ValueKey('location-filter-all'),
-                                ),
-                              ),
-                              ButtonSegment(
-                                value: _LocationFilter.favorites,
-                                icon: const Icon(Icons.star_outline, size: 18),
-                                label: Text(
-                                  '${context.tr('Favoris')} · $favoriteCount',
-                                  key: const ValueKey(
-                                    'location-filter-favorites',
-                                  ),
-                                ),
-                              ),
-                              ButtonSegment(
-                                value: _LocationFilter.p2p,
-                                tooltip: context.tr('P2P autorisé'),
-                                icon: Icon(
-                                  Icons.swap_vert,
-                                  size: 18,
-                                  color: gold,
-                                ),
-                                label: Text(
-                                  'P2P · $p2pCount',
-                                  key: const ValueKey('location-filter-p2p'),
-                                ),
-                              ),
-                            ],
-                            selected: {_filter},
-                            showSelectedIcon: true,
-                            onSelectionChanged: (selection) {
-                              setState(() {
-                                _filter = selection.single;
-                                // A filter lists servers of every country, so
-                                // returning to Tous starts from all countries.
-                                _countryCode = null;
-                                _city = null;
-                              });
-                              _scrollToTop();
-                            },
-                          );
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [search, const SizedBox(height: 12), filters],
-                      );
-                    },
+                Text(
+                  city?.city ?? _countryName(context, country.countryCode),
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
-                const SizedBox(height: 24),
-                for (final error in controller.locationSettingsErrors) ...[
-                  _NoticeCard(
-                    icon: Icons.error_outline,
-                    title: 'À vérifier',
-                    message: error,
-                  ),
-                  const SizedBox(height: 12),
-                ],
-                if (!filtering && country != null) ...[
-                  Wrap(
-                    spacing: 4,
-                    runSpacing: 4,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      TextButton.icon(
-                        key: const ValueKey('location-back-countries'),
-                        onPressed: () => _navigate(),
-                        // Icons.arrow_back mirrors itself in RTL
-                        // (matchTextDirection): never swap it by hand.
-                        icon: const Icon(Icons.arrow_back, size: 18),
-                        label: Text(context.tr('Tous les pays')),
-                      ),
-                      if (city != null)
-                        TextButton(
-                          key: const ValueKey('location-back-cities'),
-                          onPressed: () =>
-                              _navigate(countryCode: country.countryCode),
-                          child: Text(
-                            _countryName(context, country.countryCode),
-                          ),
-                        ),
-                      Text(
-                        city?.city ??
-                            _countryName(context, country.countryCode),
-                        style: Theme.of(context).textTheme.titleMedium
-                            ?.copyWith(fontWeight: FontWeight.w700),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                ],
-                Padding(
-                  padding: const EdgeInsetsDirectional.only(start: 4, end: 4),
-                  child: Wrap(
-                    spacing: 16,
-                    runSpacing: 8,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      Text(
-                        listTitle,
-                        key: const ValueKey('location-list-title'),
-                        style: theme.textTheme.titleSmall?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      Text(
-                        strings.serverCount(visibleLocations.length),
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 12),
-                if (rowCount == 0)
-                  _NoticeCard(
-                    icon: Icons.search_off_outlined,
-                    title: 'Aucun emplacement trouvé',
-                    message:
-                        'Essayez une autre ville, un autre pays ou un autre nom de serveur.',
-                    actionLabel: _filter == _LocationFilter.all ? null : 'Tous',
-                    onAction: _filter == _LocationFilter.all
-                        ? null
-                        : () {
-                            setState(() => _filter = _LocationFilter.all);
-                            _scrollToTop();
-                          },
-                  ),
               ],
             ),
+            const SizedBox(height: 12),
+          ],
+          Padding(
+            padding: const EdgeInsetsDirectional.only(start: 4, end: 4),
+            child: Wrap(
+              spacing: 16,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  listTitle,
+                  key: const ValueKey('location-list-title'),
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                Text(
+                  strings.serverCount(visibleLocations.length),
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          if (rowCount == 0)
+            _NoticeCard(
+              icon: Icons.search_off_outlined,
+              title: 'Aucun emplacement trouvé',
+              message:
+                  'Essayez une autre ville, un autre pays ou un autre nom de serveur.',
+              actionLabel: _filter == _LocationFilter.all ? null : 'Tous',
+              onAction: _filter == _LocationFilter.all
+                  ? null
+                  : () {
+                      setState(() => _filter = _LocationFilter.all);
+                      _scrollToTop();
+                    },
+            ),
+        ],
+      ),
     );
   }
 }

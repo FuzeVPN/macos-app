@@ -309,7 +309,7 @@ func (h *splitHold) answeredLocked(message *dnsMessage) []netip.Addr {
 // be, on their way to a route, and for those whose route the batch replaces: a
 // connection made before the settings would be cut. names are those it answers.
 func (h *splitHold) holdLocked(answer *heldAnswer, names []string, addresses []netip.Addr) bool {
-	if len(h.held) >= splitMaxHeld {
+	if len(addresses) == 0 || len(h.held) >= splitMaxHeld {
 		return false
 	}
 	now := time.Now()
@@ -394,6 +394,10 @@ func (h *splitHold) makeRoomLocked() {
 		maps.DeleteFunc(h.known, func(_ netip.Addr, known *splitAddress) bool { return known.settled && !known.routed })
 	}
 	h.replaced = nil
+	// Even if every known address has a route, the batch still fits.
+	if len(h.known)+len(h.batch) <= splitMaxRouted {
+		return
+	}
 	for address, known := range h.known {
 		if known.routed {
 			h.replaced = append(h.replaced, address)
@@ -494,7 +498,10 @@ func (h *splitHold) done(result int32) {
 	}
 	var ready []*heldAnswer
 	h.held = slices.DeleteFunc(h.held, func(answer *heldAnswer) bool {
-		for _, address := range slices.Concat(batch, replaced) {
+		for _, address := range batch {
+			delete(answer.missing, address)
+		}
+		for _, address := range replaced {
 			delete(answer.missing, address)
 		}
 		if len(answer.missing) > 0 {
@@ -558,6 +565,7 @@ func (h *splitHold) take() []byte {
 		return nil
 	}
 	packet := h.released[0]
+	h.released[0] = nil
 	h.released = h.released[1:]
 	return packet
 }

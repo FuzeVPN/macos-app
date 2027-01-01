@@ -749,17 +749,132 @@ class _TunnelNetworkPainter extends CustomPainter {
   bool shouldRepaint(_TunnelNetworkPainter oldDelegate) => false;
 }
 
-class _ConnectionSummary extends StatefulWidget {
+class _ConnectionSummary extends StatelessWidget {
   const _ConnectionSummary({required this.controller, required this.enabled});
 
   final AppController controller;
   final bool enabled;
 
   @override
-  State<_ConnectionSummary> createState() => _ConnectionSummaryState();
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final connected = controller.vpnStatus == VpnStatus.connected;
+    final location = connected
+        ? controller.tunnelLocation
+        : controller.selectedLocation;
+    final locationInfo = Row(
+      children: [
+        Container(
+          width: 52,
+          height: 52,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: colors.surfaceContainerHighest.withValues(alpha: 0.42),
+            border: Border.all(color: theme.dividerColor),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: location != null
+              ? _CountryFlag(
+                  countryCode: location.countryCode,
+                  width: 34,
+                  height: 23,
+                )
+              : Icon(
+                  Icons.location_on_outlined,
+                  color: colors.onSurfaceVariant,
+                ),
+        ),
+        const SizedBox(width: 14),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                context.tr('Emplacement sélectionné'),
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 5),
+              Text(
+                location == null
+                    ? context.tr(
+                        connected
+                            ? 'Emplacement du tunnel non confirmé'
+                            : 'Aucun emplacement disponible',
+                      )
+                    : controller.locationNames
+                          .name(location)
+                          .label(AppLocalizations.of(context).strings),
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 19,
+                  letterSpacing: AppTheme.tracking(context, -0.25),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+    final chooseLocation = OutlinedButton.icon(
+      key: const ValueKey('connection-location-action'),
+      onPressed: enabled
+          ? () => controller.selectSection(AppSection.locations)
+          : null,
+      icon: const Icon(Icons.swap_horiz, size: 19),
+      label: Text(
+        context.tr('Choisir un emplacement'),
+        textAlign: TextAlign.center,
+      ),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
+              final wide = constraints.maxWidth >= 620 * math.max(1, textScale);
+              return wide
+                  ? Row(
+                      children: [
+                        Expanded(child: locationInfo),
+                        const SizedBox(width: 24),
+                        SizedBox(width: 236, child: chooseLocation),
+                      ],
+                    )
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        locationInfo,
+                        const SizedBox(height: 16),
+                        chooseLocation,
+                      ],
+                    );
+            },
+          ),
+        ),
+        _ConnectionDetails(controller: controller),
+      ],
+    );
+  }
 }
 
-class _ConnectionSummaryState extends State<_ConnectionSummary> {
+/// Keep timer ticks and traffic samples local to the details. Resolving the
+/// selected location above can require walking the entire catalogue.
+class _ConnectionDetails extends StatefulWidget {
+  const _ConnectionDetails({required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<_ConnectionDetails> createState() => _ConnectionDetailsState();
+}
+
+class _ConnectionDetailsState extends State<_ConnectionDetails> {
   Timer? _timer;
   TrafficStatistics? _traffic;
   TrafficSampleKey? _trafficKey;
@@ -818,6 +933,7 @@ class _ConnectionSummaryState extends State<_ConnectionSummary> {
           controller.vpnStatus != VpnStatus.connected) {
         return;
       }
+      if (_trafficKey == key && _traffic == traffic) return;
       setState(() {
         _traffic = traffic;
         _trafficKey = key;
@@ -840,9 +956,6 @@ class _ConnectionSummaryState extends State<_ConnectionSummary> {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final connected = controller.vpnStatus == VpnStatus.connected;
-    final location = connected
-        ? controller.tunnelLocation
-        : controller.selectedLocation;
     final protocol = connected
         ? controller.activeProtocol ?? controller.vpnProtocol
         : controller.vpnProtocol;
@@ -858,156 +971,60 @@ class _ConnectionSummaryState extends State<_ConnectionSummary> {
     final traffic = connected && _trafficKey == controller.trafficSampleKey
         ? _traffic
         : null;
-    final locationInfo = Row(
-      children: [
-        Container(
-          width: 52,
-          height: 52,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: colors.surfaceContainerHighest.withValues(alpha: 0.42),
-            border: Border.all(color: theme.dividerColor),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: location != null
-              ? _CountryFlag(
-                  countryCode: location.countryCode,
-                  width: 34,
-                  height: 23,
-                )
-              : Icon(
-                  Icons.location_on_outlined,
-                  color: colors.onSurfaceVariant,
-                ),
-        ),
-        const SizedBox(width: 14),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                context.tr('Emplacement sélectionné'),
-                style: theme.textTheme.labelMedium?.copyWith(
-                  color: colors.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: 5),
-              Text(
-                location == null
-                    ? context.tr(
-                        connected
-                            ? 'Emplacement du tunnel non confirmé'
-                            : 'Aucun emplacement disponible',
-                      )
-                    : controller.locationNames
-                          .name(location)
-                          .label(AppLocalizations.of(context).strings),
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w700,
-                  fontSize: 19,
-                  letterSpacing: AppTheme.tracking(context, -0.25),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-    final chooseLocation = OutlinedButton.icon(
-      key: const ValueKey('connection-location-action'),
-      onPressed: widget.enabled
-          ? () => controller.selectSection(AppSection.locations)
-          : null,
-      icon: const Icon(Icons.swap_horiz, size: 19),
-      label: Text(
-        context.tr('Choisir un emplacement'),
-        textAlign: TextAlign.center,
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerHighest.withValues(alpha: 0.22),
+        border: Border(top: BorderSide(color: theme.dividerColor)),
       ),
-    );
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
-              final wide = constraints.maxWidth >= 620 * math.max(1, textScale);
-              return wide
-                  ? Row(
-                      children: [
-                        Expanded(child: locationInfo),
-                        const SizedBox(width: 24),
-                        SizedBox(width: 236, child: chooseLocation),
-                      ],
-                    )
-                  : Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        locationInfo,
-                        const SizedBox(height: 16),
-                        chooseLocation,
-                      ],
-                    );
-            },
+      child: Wrap(
+        spacing: 28,
+        runSpacing: 10,
+        children: [
+          _ConnectionDetail(
+            icon: Icons.vpn_key_outlined,
+            label: context.tr('Protocole VPN'),
+            value: !connected && controller.protocolPreferenceUnreadable
+                ? context.tr('Statut indisponible')
+                : showAutomatic
+                ? context.tr('Automatique')
+                : switch (protocol) {
+                    VpnProtocol.wireGuard => 'WireGuard',
+                    VpnProtocol.openVpn => 'OpenVPN',
+                    VpnProtocol.amneziaWg => 'AmneziaWG',
+                    VpnProtocol.stealth => context.tr('Furtif'),
+                  },
           ),
-        ),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
-          decoration: BoxDecoration(
-            color: colors.surfaceContainerHighest.withValues(alpha: 0.22),
-            border: Border(top: BorderSide(color: theme.dividerColor)),
-          ),
-          child: Wrap(
-            spacing: 28,
-            runSpacing: 10,
-            children: [
-              _ConnectionDetail(
-                icon: Icons.vpn_key_outlined,
-                label: context.tr('Protocole VPN'),
-                value: !connected && controller.protocolPreferenceUnreadable
-                    ? context.tr('Statut indisponible')
-                    : showAutomatic
-                    ? context.tr('Automatique')
-                    : switch (protocol) {
-                        VpnProtocol.wireGuard => 'WireGuard',
-                        VpnProtocol.openVpn => 'OpenVPN',
-                        VpnProtocol.amneziaWg => 'AmneziaWG',
-                        VpnProtocol.stealth => context.tr('Furtif'),
-                      },
+          if (connected && controller.connectedAt != null)
+            _ConnectionDetail(
+              icon: Icons.schedule_outlined,
+              label: context.tr('Durée de connexion'),
+              value: _formatDuration(controller.connectedDuration),
+            ),
+          if (traffic != null) ...[
+            _ConnectionDetail(
+              key: const ValueKey('connection-traffic-received'),
+              icon: Icons.arrow_downward_rounded,
+              label: context.tr('Reçu'),
+              value: formatByteCount(
+                traffic.received,
+                Localizations.localeOf(context),
+                context.tr,
               ),
-              if (connected && controller.connectedAt != null)
-                _ConnectionDetail(
-                  icon: Icons.schedule_outlined,
-                  label: context.tr('Durée de connexion'),
-                  value: _formatDuration(controller.connectedDuration),
-                ),
-              if (traffic != null) ...[
-                _ConnectionDetail(
-                  key: const ValueKey('connection-traffic-received'),
-                  icon: Icons.arrow_downward_rounded,
-                  label: context.tr('Reçu'),
-                  value: formatByteCount(
-                    traffic.received,
-                    Localizations.localeOf(context),
-                    context.tr,
-                  ),
-                ),
-                _ConnectionDetail(
-                  key: const ValueKey('connection-traffic-sent'),
-                  icon: Icons.arrow_upward_rounded,
-                  label: context.tr('Envoyé'),
-                  value: formatByteCount(
-                    traffic.sent,
-                    Localizations.localeOf(context),
-                    context.tr,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ],
+            ),
+            _ConnectionDetail(
+              key: const ValueKey('connection-traffic-sent'),
+              icon: Icons.arrow_upward_rounded,
+              label: context.tr('Envoyé'),
+              value: formatByteCount(
+                traffic.sent,
+                Localizations.localeOf(context),
+                context.tr,
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

@@ -206,32 +206,7 @@ enum OpenVpnReply {
     }
 }
 
-/// Bounded wait for an asynchronous completion.
-private final class OpenVpnWaitSlot<Value> {
-    private let semaphore = DispatchSemaphore(value: 0)
-    private let lock = NSLock()
-    private var value: Value?
-    private var filled = false
-
-    func fill(_ newValue: Value) {
-        lock.lock()
-        let first = !filled
-        if first {
-            filled = true
-            value = newValue
-        }
-        lock.unlock()
-        if first { semaphore.signal() }
-    }
-
-    /// The value, or nil after `timeout` seconds.
-    func wait(timeout: TimeInterval) -> Value?? {
-        guard semaphore.wait(timeout: .now() + timeout) == .success else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
-        return .some(value)
-    }
-}
+private typealias OpenVpnWaitSlot<Value> = TunnelWaitSlot<Value>
 
 // MARK: - Controller
 

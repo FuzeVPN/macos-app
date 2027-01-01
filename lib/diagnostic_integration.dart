@@ -271,10 +271,7 @@ extension AppDiagnostics on AppController {
     return value != null && value >= 100 && value <= 599 ? value : null;
   }
 
-  String? get diagnosticPreview => preparedDiagnosticReport == null
-      ? null
-      : const JsonEncoder.withIndent('  ')
-            .convert(preparedDiagnosticReport!.json);
+  String? get diagnosticPreview => preparedDiagnosticReport?.preview;
 
   /// The on-disk files have no account boundary. Only this process knows
   /// exactly which of the last 1,024 lines were written in this session.

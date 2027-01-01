@@ -160,11 +160,21 @@ class FuzeVpnApp extends StatefulWidget {
 
 class _FuzeVpnAppState extends State<FuzeVpnApp> with WidgetsBindingObserver {
   late final AppController _controller = widget.controller ?? AppController();
+  (AppLanguage, ThemeMode)? _renderedAppearance;
+
+  // Keep the navigator, themes and localizations out of VPN status updates.
+  void _onAppearanceChanged() {
+    final next = (_controller.language, _controller.themeMode);
+    if (_renderedAppearance != null && next != _renderedAppearance) {
+      setState(() {});
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _controller.addListener(_onAppearanceChanged);
     unawaited(const WindowBridge().followPresentation());
     unawaited(_controller.initialize());
   }
@@ -172,6 +182,7 @@ class _FuzeVpnAppState extends State<FuzeVpnApp> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _controller.removeListener(_onAppearanceChanged);
     const WindowBridge().stopFollowingPresentation();
     if (widget.controller == null) {
       _controller.dispose();
@@ -194,16 +205,19 @@ class _FuzeVpnAppState extends State<FuzeVpnApp> with WidgetsBindingObserver {
   }
 
   @override
-  Widget build(BuildContext context) => AnimatedBuilder(
-    animation: _controller,
-    builder: (context, _) => MaterialApp(
+  Widget build(BuildContext context) {
+    final language = _controller.language;
+    final themeMode = _controller.themeMode;
+    _renderedAppearance = (language, themeMode);
+    final locale = language.resolved.locale;
+    return MaterialApp(
       navigatorKey: widget.navigatorKey,
       title: BrandConfig.appName,
       debugShowCheckedModeBanner: false,
-      theme: AppTheme.light(locale: _controller.language.resolved.locale),
-      darkTheme: AppTheme.dark(locale: _controller.language.resolved.locale),
-      themeMode: _controller.themeMode,
-      locale: _controller.language.locale,
+      theme: AppTheme.light(locale: locale),
+      darkTheme: AppTheme.dark(locale: locale),
+      themeMode: themeMode,
+      locale: language.locale,
       supportedLocales: AppStrings.supportedLocales,
       localizationsDelegates: [
         AppLocalizations.delegate,
@@ -213,9 +227,12 @@ class _FuzeVpnAppState extends State<FuzeVpnApp> with WidgetsBindingObserver {
           AppLanguageLocale.fromLocales(locales).locale,
       builder: (context, child) =>
           _ApplicationMenu(child: _DisplayOptions(child: child!)),
-      home: AppShell(controller: _controller),
-    ),
-  );
+      home: ListenableBuilder(
+        listenable: _controller,
+        builder: (context, _) => AppShell(controller: _controller),
+      ),
+    );
+  }
 }
 
 /// macOS: gives the menu bar of the application the language of the interface,

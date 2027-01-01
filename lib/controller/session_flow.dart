@@ -8,6 +8,11 @@ part of '../app_controller.dart';
 // identity changes it causes natively, so they extend [AppController]; the
 // session's own state lives in [AccountSession].
 extension AccountSessionFlow on AppController {
+  /// During a saved-account read or after expiry there may be no profile.
+  /// For work tied to a known user, [_isCurrentSession] also checks the ID.
+  bool _isCurrentSessionEpoch(int epoch) =>
+      !_disposed && !_session.isSigningOut && epoch == _session.epoch;
+
   Future<void> _loadProfile(String? token, {int? expectedSessionEpoch}) async {
     final sessionEpoch = expectedSessionEpoch ?? _session.epoch;
     bool canRead() =>
@@ -35,9 +40,7 @@ extension AccountSessionFlow on AppController {
       final current = await _sessions.current(token, upgrade: true);
       if (!canRead()) return;
       final loaded = await _api.me(current);
-      if (_disposed ||
-          _session.isSigningOut ||
-          sessionEpoch != _session.epoch) {
+      if (!_isCurrentSessionEpoch(sessionEpoch)) {
         _traceControllerPhase(
           'account',
           'session_validation',
@@ -64,10 +67,7 @@ extension AccountSessionFlow on AppController {
       await _recallDevice(loaded.userId, cachedOwner: cachedOwner);
       if (!_isCurrentSession(sessionEpoch, loaded.userId)) return;
       _pendingSignIn = null;
-      _session.validationPending = false;
-      _session.storageUnavailable = false;
-      _session.verificationErrorMessage = null;
-      _cancelSavedSessionVerificationRetry();
+      _session.finishVerification();
       _traceSavedSessionVerification(
         'saved_session_verification_succeeded',
         durationMs: clock.elapsedMilliseconds,
@@ -75,16 +75,9 @@ extension AccountSessionFlow on AppController {
       _bindDiagnosticSession();
       _notify();
     } on ApiException catch (error) {
-      if (_disposed ||
-          _session.isSigningOut ||
-          sessionEpoch != _session.epoch) {
-        return;
-      }
+      if (!_isCurrentSessionEpoch(sessionEpoch)) return;
       if (error.isUnauthorized && !_hasLocalApiCause(error)) {
-        _session.validationPending = false;
-        _session.storageUnavailable = false;
-        _session.verificationErrorMessage = null;
-        _cancelSavedSessionVerificationRetry();
+        _session.finishVerification();
         _traceSavedSessionVerification(
           'saved_session_verification_rejected',
           error: error,
@@ -122,25 +115,22 @@ extension AccountSessionFlow on AppController {
     } catch (error) {
       // An unavailable API does not invalidate the saved session. The profile
       // stays unverified until a later successful authentication check.
-      if (!_disposed &&
-          !_session.isSigningOut &&
-          sessionEpoch == _session.epoch) {
-        _session.validationPending = true;
-        _session.verificationErrorMessage =
-            error is HandshakeException && _api.clockLooksWrong
-            ? AppController._wrongClockMessage
-            : error is SocketException ||
-                error is HttpException ||
-                error is HandshakeException ||
-                error is TimeoutException
-            ? AppController._serviceUnreachableMessage
-            : 'Le service de connexion est momentanément indisponible. Réessayez plus tard.';
-        _traceSavedSessionVerification(
-          'saved_session_verification_pending',
-          error: error,
-          durationMs: clock.elapsedMilliseconds,
-        );
-      }
+      if (!_isCurrentSessionEpoch(sessionEpoch)) return;
+      _session.validationPending = true;
+      _session.verificationErrorMessage =
+          error is HandshakeException && _api.clockLooksWrong
+          ? AppController._wrongClockMessage
+          : error is SocketException ||
+              error is HttpException ||
+              error is HandshakeException ||
+              error is TimeoutException
+          ? AppController._serviceUnreachableMessage
+          : 'Le service de connexion est momentanément indisponible. Réessayez plus tard.';
+      _traceSavedSessionVerification(
+        'saved_session_verification_pending',
+        error: error,
+        durationMs: clock.elapsedMilliseconds,
+      );
     }
   }
 
@@ -178,9 +168,7 @@ extension AccountSessionFlow on AppController {
     final epoch = _session.epoch;
     try {
       final token = await _store.token();
-      if (_disposed || _session.isSigningOut || epoch != _session.epoch) {
-        return null;
-      }
+      if (!_isCurrentSessionEpoch(epoch)) return null;
       _session.markStorageReadable();
       _traceControllerPhase(
         'storage',
@@ -191,7 +179,7 @@ extension AccountSessionFlow on AppController {
       );
       return token;
     } catch (error) {
-      if (!_disposed && !_session.isSigningOut && epoch == _session.epoch) {
+      if (_isCurrentSessionEpoch(epoch)) {
         // A failed read cannot establish that no account was saved.
         _session.markStorageUnreadable(
           corrupt: SessionRenewal.corruptSessionRead(error),
@@ -410,7 +398,7 @@ extension AccountSessionFlow on AppController {
     _notify();
     try {
       final token = await _readSavedSessionToken();
-      if (_disposed || _session.isSigningOut || epoch != _session.epoch) return;
+      if (!_isCurrentSessionEpoch(epoch)) return;
       if (_session.storageUnavailable) return;
       if (token == null) {
         _session.validationPending = false;
@@ -624,7 +612,11 @@ extension AccountSessionFlow on AppController {
     _cancelStartupAutoConnect();
     final generation = ++_session.signInGeneration;
     // An older saved-session validation must not overwrite this new account.
+    final previousUser = profile?.userId;
+    final interruptedPoll = isPollingLocationMigration ? locationMigration : null;
     final sessionEpoch = _session.beginSignInEpoch();
+    isPollingLocationMigration = false;
+    _invalidateAccountRequests();
     bool ownsSignIn() =>
         !_session.isSigningOut &&
         !_disposed &&
@@ -709,10 +701,7 @@ extension AccountSessionFlow on AppController {
       profile = nextProfile;
       _dismissEndedLocationChange();
       _pendingSignIn = null;
-      _session.validationPending = false;
-      _session.storageUnavailable = false;
-      _session.verificationErrorMessage = null;
-      _cancelSavedSessionVerificationRetry();
+      _session.finishVerification();
       _bindDiagnosticSession();
       signInStage = 'device_catalogue';
       await _recallDevice(nextProfile.userId);
@@ -855,6 +844,17 @@ extension AccountSessionFlow on AppController {
     } finally {
       _session.signInInProgress = false;
       _scheduleSavedSessionVerificationRetry();
+      // The old poll can no longer publish or schedule its successor. A
+      // refused sign-in may leave its original account and device in place.
+      if (interruptedPoll != null &&
+          previousUser != null &&
+          _isCurrentSession(sessionEpoch, previousUser) &&
+          identical(interruptedPoll, locationMigration) &&
+          interruptedPoll.deviceId == currentDeviceId &&
+          !isPollingLocationMigration &&
+          !_migration.hasScheduledPoll) {
+        _scheduleLocationMigrationPoll(interruptedPoll.retryAfterSeconds);
+      }
       final loaded = profile != null && current();
       if (vpnStatus == VpnStatus.blocked &&
           !_userStoppedVpn &&
@@ -905,10 +905,7 @@ extension AccountSessionFlow on AppController {
       }
       _clearSubscriptionState();
       _clearDnsFilterState();
-      _session.validationPending = false;
-      _session.storageUnavailable = false;
-      _session.verificationErrorMessage = null;
-      _cancelSavedSessionVerificationRetry();
+      _session.finishVerification();
       final reconnecting = _automaticReconnectIntent;
       final attempts = _automaticReconnectAttempts;
       final chosenLocation = _locationChosenWhileDown;
@@ -971,9 +968,7 @@ extension AccountSessionFlow on AppController {
     // observation reads what it leaves, never a state in the middle of it.
     final stopping = _stopRequest;
     if (stopping != null) await _safe<void>(stopping);
-    if (_disposed || _session.isSigningOut || expectedEpoch != _session.epoch) {
-      return;
-    }
+    if (!_isCurrentSessionEpoch(expectedEpoch)) return;
     await _loadTunnelState(observationOnly: true);
     if (_disposed || expectedEpoch != _session.epoch) return;
     // The connection interrupted here came up: no attempt is left to make.
