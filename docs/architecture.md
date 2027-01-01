@@ -313,14 +313,17 @@ an identity reset, a profile deletion, a connection by another macOS user or
 FuzeVPN account, and a preparation or a connection without the kill switch. See
 [network protection](network-protection.md#on-demand-restore).
 
-Each provider claims a random session identifier in `session-owner`. It
-checks the identifier under an exclusive file lock when accessing the record
-or ledger, so late cleanup from a previous instance leaves the new files
-alone. A start or release also removes any `restore.json.tmp` left by an
-interrupted write. A profile deletion succeeds only after the provider has
-checked the record's protocol and removed any matching file and temporary
-copy. Before an application connection the extension compares the uid and
-account. If two reads fail, it discards the unverified record or rejects
+Each provider claims a random session identifier in `session-owner`. It checks
+the identifier under an exclusive file lock when accessing the record or
+ledger, so late cleanup from a previous instance leaves the new files alone.
+When the start of a session could not write the identifier (full disk), the
+next connection of the application writes it, unless the file holds that of
+another session; until then the record and the ledger stay out of reach, and
+nothing is replayed. A start or release also removes any `restore.json.tmp`
+left by an interrupted write. A profile deletion succeeds only after the
+provider has checked the record's protocol and removed any matching file and
+temporary copy. Before an application connection the extension compares the uid
+and account. If two reads fail, it discards the unverified record or rejects
 the attempt when cleanup fails. An autonomous replay retries a failed read.
 
 An AmneziaWG connection that needs to save its profile, or an OpenVPN
