@@ -2868,7 +2868,9 @@ private final class RunnerSessionFixture {
         SavedEpoch.of((manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration)
     }
 
-    func controller(configure: (inout TunnelEnvironment) -> Void = { _ in }) -> TunnelController {
+    func controller(
+        observeChanges: Bool = false, configure: (inout TunnelEnvironment) -> Void = { _ in }
+    ) -> TunnelController {
         var environment = TunnelEnvironment()
         let refused = NSError(domain: "NEVPNErrorDomain", code: 5)
         environment.defaults = defaults
@@ -2943,8 +2945,13 @@ private final class RunnerSessionFixture {
             }
         }
         configure(&environment)
-        return TunnelController(environment: environment)
+        return TunnelController(environment: environment, observeChanges: observeChanges)
     }
+}
+
+/// The connection that a notification carries while its session runs.
+private final class RunningConnection: NEVPNConnection {
+    override var status: NEVPNStatus { .connected }
 }
 
 extension RunnerTests {
@@ -3737,6 +3744,42 @@ extension RunnerTests {
         }
         wait(for: [verified], timeout: 5)
         XCTAssertEqual(fixture.reads, 2)
+    }
+
+    /// Nothing tells two configurations apart, and none is selected. Each read
+    /// creates new connections, and macOS announces the first status of each.
+    func testUndecidedConfigurationsAreReadAgainOnlyForASession() throws {
+        let fixture = try RunnerSessionFixture()
+        let duplicate = try RunnerSessionFixture()
+        fixture.extra = duplicate.manager
+        fixture.status = .disconnected
+        let controller = fixture.controller(observeChanges: true) { environment in
+            environment.status = { $0 === fixture.manager ? fixture.status : .disconnected }
+        }
+        let connections = [fixture.manager.connection, duplicate.manager.connection]
+        func announce(_ connection: NEVPNConnection) {
+            NotificationCenter.default.post(name: .NEVPNStatusDidChange, object: connection)
+        }
+        fixture.afterRead = { [weak fixture] _ in
+            guard let fixture = fixture, fixture.reads < 20 else { return }
+            connections.forEach { announce($0) }
+        }
+        controller.start()
+        let settled = expectation(description: "no more reads")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { settled.fulfill() }
+        wait(for: [settled], timeout: 5)
+        XCTAssertEqual(fixture.reads, 1)
+        XCTAssertFalse(controller.isSessionRunning)
+        // Started without this application, one of the two is the only one
+        // that runs.
+        let reads = fixture.reads
+        let seen = expectation(description: "session seen")
+        fixture.afterRead = { _ in seen.fulfill() }
+        fixture.status = .connected
+        announce(RunningConnection())
+        wait(for: [seen], timeout: 5)
+        XCTAssertEqual(fixture.reads, reads + 1)
+        XCTAssertTrue(controller.isSessionRunning)
     }
 
     func testReleasedDuplicateProfilesReportInactiveWithoutAuthorizingAStart() throws {
