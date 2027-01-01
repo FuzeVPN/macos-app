@@ -9,6 +9,7 @@
 // extension nor a VPN configuration.
 
 import AppKit
+import CryptoKit
 import Foundation
 import NetworkExtension
 import ServiceManagement
@@ -2179,6 +2180,40 @@ final class RunnerTests: XCTestCase {
         XCTAssertTrue(IdentityStore.promoteOpenVpn(next, items: items))
         XCTAssertEqual(try IdentityStore.openVpnForCsr(renew: false, items: items).get(), next)
         XCTAssertNil(try IdentityStore.openVpnForCsr(renew: true, items: items).get())
+    }
+
+    /// The request is encoded by hand (CSRBuilder): these bytes are those of
+    /// OpenSSL 3.5, for a key pair made for this test, whose private key was
+    /// not kept:
+    ///   openssl ecparam -name prime256v1 -genkey -noout -out key.pem
+    ///   openssl pkey -in key.pem -pubout -outform DER | tail -c 65 | openssl base64
+    ///   openssl req -new -key key.pem -subj "/CN=FuzeVPN macOS" -outform DER |
+    ///     tail -c +4 | head -c 124 | openssl base64
+    func testTheOpenVpnCertificateRequestIsTheOneOfOpenSSL() throws {
+        let point = try XCTUnwrap(Data(base64Encoded:
+            "BGTZOM4FQR3UmwyYt/1S0/fJFDJ8QAHAH4itq5jocvVoyUvjjAezPMQUlLLeFFADjwoRRx/TfcjIy/szD8xP0Hw="))
+        let fixed = try P256.Signing.PublicKey(x963Representation: point)
+        XCTAssertEqual(
+            Data(CSRBuilder.certificationRequestInfo(publicKey: fixed, commonName: CSRBuilder.commonName))
+                .base64EncodedString(),
+            "MHoCAQAwGDEWMBQGA1UEAwwNRnV6ZVZQTiBtYWNPUzBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABGTZOM4FQR3U" +
+                "mwyYt/1S0/fJFDJ8QAHAH4itq5jocvVoyUvjjAezPMQUlLLeFFADjwoRRx/TfcjIy/szD8xP0HygAA==")
+
+        let identity = try CSRBuilder.makeIdentity()
+        let key = try P256.Signing.PrivateKey(pemRepresentation: identity.privateKeyPem).publicKey
+        let blocks = PEMText.decodeAll(identity.csrPem, label: "CERTIFICATE REQUEST")
+        XCTAssertEqual(blocks.count, 1)
+        let request = try [UInt8](XCTUnwrap(blocks.first))
+        // The same part for this key, ecdsa-with-SHA256, and the signature in
+        // a BIT STRING without unused bits.
+        let header: [UInt8] = [0x30, 0x81, UInt8(truncatingIfNeeded: request.count - 3)]
+        let info = CSRBuilder.certificationRequestInfo(publicKey: key, commonName: CSRBuilder.commonName)
+        let algorithm: [UInt8] = [0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+        let signature = [UInt8](request.dropFirst(header.count + info.count + algorithm.count + 3))
+        let bits: [UInt8] = [0x03, UInt8(truncatingIfNeeded: signature.count + 1), 0x00]
+        XCTAssertEqual(request, header + info + algorithm + bits + signature)
+        let read = try P256.Signing.ECDSASignature(derRepresentation: signature)
+        XCTAssertTrue(key.isValidSignature(read, for: Data(info)))
     }
 
     func testOwnerChangeBeforeProfileDeletionDoesNotReachTheEngine() throws {
