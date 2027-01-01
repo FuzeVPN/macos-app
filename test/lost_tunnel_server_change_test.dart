@@ -246,6 +246,64 @@ void main() {
           expect(lab.session.up, isFalse);
           lab.close();
         });
+
+        for (final quiet in const [
+          Duration(seconds: 20),
+          Duration(minutes: 20),
+        ]) {
+          testWidgets('a confirmed change to a server silent for '
+              '${quiet.inSeconds} s ends there (kill switch: $killSwitch)', (
+            tester,
+          ) async {
+            final lab = await _connected(
+              tester,
+              preference,
+              killSwitch: killSwitch,
+            );
+            lab.server.silent.add(serverB.id);
+            expect(
+              await lab.app.prepareLocationChange(serverB),
+              LocationChangePreparation.confirmationRequired,
+            );
+            await _run(tester, _confirm(lab.app));
+            await _elapse(tester, quiet);
+            expect(
+              lab.app.vpnStatus,
+              killSwitch ? VpnStatus.blocked : VpnStatus.error,
+            );
+
+            lab.server.silent.clear();
+            // The next quick attempt, or the next slow one.
+            await _elapse(
+              tester,
+              quiet < const Duration(minutes: 2)
+                  ? const Duration(seconds: 50)
+                  : const Duration(minutes: 5, seconds: 10),
+            );
+            _expectOnB(lab);
+            if (killSwitch) expect(lab.session.releases, 0);
+            lab.close();
+          });
+        }
+
+        testWidgets('a Disconnect after a change to a silent server ends the '
+            'attempts (kill switch: $killSwitch)', (tester) async {
+          final lab = await _connected(
+            tester,
+            preference,
+            killSwitch: killSwitch,
+          );
+          lab.server.silent.add(serverB.id);
+          await lab.app.prepareLocationChange(serverB);
+          await _run(tester, _confirm(lab.app));
+          await _elapse(tester, const Duration(seconds: 5));
+          await _run(tester, lab.app.disconnectVpn());
+          lab.server.silent.clear();
+          await _elapse(tester, const Duration(minutes: 6));
+          expect(lab.app.vpnStatus, VpnStatus.disconnected);
+          expect(lab.session.up, isFalse);
+          lab.close();
+        });
       }
     });
   }
@@ -553,7 +611,11 @@ class _Session {
     owner = family;
     try {
       if (outage || server.silent.contains(_deviceAt)) {
-        throw PlatformException(code: 'tunnel_handshake_timeout');
+        throw PlatformException(
+          code: family == VpnProtocol.openVpn
+              ? 'openvpn_no_server_response'
+              : 'tunnel_handshake_timeout',
+        );
       }
       final result = await attempt();
       if (result == false) {

@@ -392,6 +392,10 @@ the application connects again by itself where the service has the device:
 - with OpenVPN, or when that connection fails too, by automatic reconnection
   if it is on.
 
+When the VPN server chosen does not answer, the service already has the device
+there. The automatic reconnection, if it is on, then goes on to that server at
+its usual pace, with any protocol, until it answers.
+
 The service often carries an OpenVPN change out in several steps, which the
 application follows once the tunnel is stopped. The automatic reconnection then
 starts when the change ends without a tunnel: the service gave it up, no longer
