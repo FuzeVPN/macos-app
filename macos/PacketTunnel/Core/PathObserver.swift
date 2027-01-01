@@ -133,10 +133,12 @@ final class PathObserver {
 
     /// Position of the physical interface in the list of a path, which macOS
     /// orders by preference: the first of a known type, or else the first
-    /// that is no tunnel.
+    /// that is no tunnel. A ppp one comes last, when nothing else is listed:
+    /// it is the link of a Mac on PPPoE or a modem, but also an L2TP VPN.
     static func physicalIndex(among interfaces: [(name: String, type: NWInterface.InterfaceType)]) -> Int? {
         interfaces.firstIndex { !isTunnel($0.name, $0.type) && $0.type != .other }
             ?? interfaces.firstIndex { !isTunnel($0.name, $0.type) }
+            ?? interfaces.firstIndex { $0.name.hasPrefix("ppp") }
     }
 
     private func update(_ path: Network.NWPath, from source: NWPathMonitor) {

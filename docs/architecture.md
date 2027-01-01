@@ -210,13 +210,15 @@ opens another one.
 
 Outer sockets pinned to the physical interface (OpenVPN, direct DNS, the
 Stealth relay's entry connections) follow the interface that the extension's
-`NWPathMonitor` reports. `PathObserver` reports every change of that interface
-or of its availability after the first path, including the return of an
-interface after a period without one. It also follows the addresses of the
-interface and its IPv4 router in SCDynamicStore, since the monitor may not tell
-another network on the same interface: the loss of one, or a first IPv4
-address, is a change too, reported at most every 500 ms; temporary IPv6
-addresses, which macOS replaces by itself, and additional ones are not.
+`NWPathMonitor` reports. A `ppp` interface is that one only when the monitor
+lists no other: it can be the link of the Mac (PPPoE, a modem) or an L2TP VPN.
+`PathObserver` reports every change of that interface or of its availability
+after the first path, including the return of an interface after a period
+without one. It also follows the addresses of the interface and its IPv4 router
+in SCDynamicStore, since the monitor may not tell another network on the same
+interface: the loss of one, or a first IPv4 address, is a change too, reported
+at most every 500 ms; temporary IPv6 addresses, which macOS replaces by itself,
+and additional ones are not.
 
 After a reported change or a wake, the WireGuard device retries opening its
 sockets until it succeeds. While they are unavailable the engine reports no
