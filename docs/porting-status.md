@@ -1107,6 +1107,14 @@ checked with a dictionary in their place.
   FuzeVPN drop each time. When the window comes back, the duration and the
   counters are right at once and keep moving, also after the display slept and
   after a change of Space.
+- With a development build, which `heap` can read, count the sessions that macOS
+  keeps in the application (`heap <pid> | grep NETunnelProviderSession`) before
+  and after 20 connections and disconnections, then after a day with the
+  application open. Each read of
+  the VPN configurations may leave one behind, and each change of the settings
+  causes two reads. If the number grows with each connection, have
+  `TunnelController` give its state to `VpnActivityObserver` instead of a second
+  read.
 - In the Finder, open `~/Library/Containers`, then the folder of FuzeVPN, and the
   `com.fuzevpn.app` folder under its `Data/Library/Application Support`: their
   name ends like the one of an application. If the Finder shows one of them as an
