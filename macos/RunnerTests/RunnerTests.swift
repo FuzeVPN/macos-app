@@ -3473,6 +3473,93 @@ extension RunnerTests {
         XCTAssertEqual(fixture.saves + fixture.stops + fixture.starts + fixture.requests.count, 0)
     }
 
+    private func controllerTold(
+        _ session: TunnelSessionStatus, by fixture: RunnerSessionFixture
+    ) throws -> TunnelController {
+        let answer = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(session))
+        return fixture.controller { environment in
+            environment.send = { _, done in done(.success(answer)) }
+        }
+    }
+
+    /// The window says that all the traffic is blocked, or that a part leaves
+    /// directly, from these fields.
+    func testTheWindowIsToldOnlyTheProtectionThatTheExtensionConfirmed() throws {
+        func applied(_ splitMode: String, exceptions: Bool, verified: Bool) -> TunnelAppliedProtection {
+            TunnelAppliedProtection(
+                splitMode: splitMode, hasRouteExceptions: exceptions, killSwitchVerified: verified)
+        }
+        let full = applied("off", exceptions: false, verified: true)
+        let direct = applied("exclude", exceptions: true, verified: true)
+        let failed = applied("off", exceptions: false, verified: false)
+        // The session, then the route exceptions (nil: unknown) and the kill
+        // switch that are reported.
+        let cases: [(
+            label: String, status: NEVPNStatus, phase: TunnelPhase, engine: Bool, killSwitch: Bool,
+            applied: TunnelAppliedProtection?, exceptions: Bool?, verified: Bool
+        )] = [
+            ("standby", .connected, .standby, false, true, full, false, true),
+            ("standby with direct routes", .connected, .standby, false, true, direct, true, true),
+            ("standby not confirmed", .connected, .standby, false, true, failed, false, false),
+            ("standby without the kill switch", .connected, .standby, false, false, full, false, false),
+            ("no plan yet", .connected, .standby, false, true, nil, nil, false),
+            ("standby whose engine still runs", .connected, .standby, true, true, full, nil, false),
+            ("starting", .connecting, .standby, false, true, full, nil, false),
+            ("tunnel", .connected, .tunnel, true, true, full, false, true),
+            ("tunnel with direct routes", .connected, .tunnel, true, true, direct, true, true),
+            ("tunnel whose engine has stopped", .connected, .tunnel, false, true, full, nil, false),
+        ]
+        for entry in cases {
+            let fixture = try RunnerSessionFixture(killSwitch: true)
+            fixture.status = entry.status
+            let session = TunnelSessionStatus(
+                owner: .wireguard, phase: entry.phase, killSwitch: entry.killSwitch, ipv4Only: false,
+                engineRunning: entry.engine, connectInFlight: false, sessionGeneration: "displayed",
+                appliedProtection: entry.applied)
+            let controller = try controllerTold(session, by: fixture)
+            let read = expectation(description: entry.label)
+            controller.networkProtectionStatus(family: .wireguard) { result in
+                let state = try? result.get()
+                let known = entry.exceptions != nil
+                XCTAssertEqual(state?["active"]?.boolValue, true, entry.label)
+                XCTAssertEqual(state?["hasRouteExceptions"]?.boolValue, entry.exceptions, entry.label)
+                XCTAssertEqual(state?["killSwitchVerified"]?.boolValue, entry.verified, entry.label)
+                XCTAssertEqual(
+                    state?["appliedSplitMode"]?.stringValue, known ? entry.applied?.splitMode : nil, entry.label)
+                XCTAssertEqual(state?["appliedIpv4Only"]?.boolValue, known ? false : nil, entry.label)
+                read.fulfill()
+            }
+            wait(for: [read], timeout: 5)
+        }
+    }
+
+    /// A WireGuard server that never answered is not connected. OpenVPN is up
+    /// only once its server answered, and then says when it no longer does.
+    func testOnlyATunnelWhoseServerAnswersIsConnected() throws {
+        let cases: [(owner: TunnelOwner, phase: TunnelPhase, peerHealthy: Bool?, connected: Bool)] = [
+            (.wireguard, .tunnel, true, true),
+            (.wireguard, .tunnel, false, false),
+            (.wireguard, .tunnel, nil, false),
+            (.wireguard, .standby, true, false),
+            (.openvpn, .tunnel, true, true),
+            (.openvpn, .tunnel, false, false),
+            (.openvpn, .tunnel, nil, true),
+        ]
+        for entry in cases {
+            let fixture = try RunnerSessionFixture()
+            let session = TunnelSessionStatus(
+                owner: entry.owner, phase: entry.phase, killSwitch: false, ipv4Only: false,
+                engineRunning: entry.phase == .tunnel, peerHealthy: entry.peerHealthy, connectInFlight: false)
+            let controller = try controllerTold(session, by: fixture)
+            let read = expectation(description: "\(entry)")
+            controller.isConnected(family: TunnelFamily.of(entry.owner)) { result in
+                XCTAssertEqual(try? result.get(), entry.connected, "\(entry)")
+                read.fulfill()
+            }
+            wait(for: [read], timeout: 5)
+        }
+    }
+
     func testAutomaticWriteCannotUseAnotherConfigurationOnSuccessfulReload() throws {
         let fixture = try RunnerSessionFixture()
         fixture.status = .disconnected
