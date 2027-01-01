@@ -165,6 +165,7 @@ String wireGuardPlatformErrorMessage(String code) =>
 String openVpnPlatformErrorMessage(String code) =>
     sharedRuntimeErrorMessage(code) ??
     switch (code) {
+      'storage_failure' => _storageErrorMessage,
       'openvpn_dns_configuration_failed' =>
         'Windows n’a pas pu configurer le DNS du tunnel OpenVPN.',
       'openvpn_network_configuration_failed' => 'Windows n’a pas pu finaliser la configuration réseau du tunnel OpenVPN.',

@@ -430,6 +430,13 @@ void main() {
       }
     });
 
+    test('OpenVPN names a storage that the extension cannot use', () {
+      expect(
+        openVpnPlatformErrorMessage('storage_failure'),
+        openVpnPlatformErrorMessage('storage_error'),
+      );
+    });
+
     test('reports keep the version-1 categories', () {
       for (final code in messages.keys) {
         expect(diagnosticCodes, isNot(contains(code)));
