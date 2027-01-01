@@ -856,12 +856,11 @@ extension AccountSessionFlow on AppController {
         _scheduleLocationMigrationPoll(interruptedPoll.retryAfterSeconds);
       }
       final loaded = profile != null && current();
-      if (vpnStatus == VpnStatus.blocked &&
-          !_userStoppedVpn &&
-          (_accountSessionEnded || loaded)) {
-        // The attempts to leave the block go on, to the server chosen since:
-        // the native ones if the account did not come back, all of them with
-        // it, even after a first connection that fails.
+      if (_blockedForRetry && (_accountSessionEnded || loaded)) {
+        // The attempts to leave the block, also one with exclusions, go on to
+        // the server chosen since: the native ones if the account did not
+        // come back, all of them with it, even after a first connection that
+        // fails.
         _automaticReconnectIntent ??= pausedReconnect;
         _locationChosenWhileDown ??= chosenLocation;
         _failedLocationChange ??= failedChange;

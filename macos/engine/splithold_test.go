@@ -193,20 +193,45 @@ func splitAliasRecord(kind uint16, owner, target string, ttl uint32) dnsmessage.
 	return record
 }
 
+// The DNS cache of macOS uses an alias for longer than its TTL, and asks for
+// the target by itself meanwhile. A new address must still get its route.
+func TestSplitHoldAliasLastsAsInTheSystemCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const owner, target = "www.example.com", "cdn.net"
+		for _, tc := range []struct {
+			ttl  uint32
+			kept time.Duration
+		}{{1, 15 * time.Second}, {10, 15 * time.Second}, {60, 77 * time.Second}, {300, 377 * time.Second}} {
+			rig := openHold(t)
+			rig.offer(owner, splitAliasRecord(dnsTypeCNAME, owner, target, tc.ttl), recordA(target, "203.0.113.1"))
+			rig.batch("203.0.113.1")
+			rig.done(splitRouted)
+			time.Sleep(tc.kept - splitHoldSettle - time.Nanosecond)
+			if !rig.offer(target, recordA(target, "203.0.113.2")) {
+				t.Errorf("TTL %d: the target was forgotten before %v", tc.ttl, tc.kept)
+			}
+			time.Sleep(time.Nanosecond)
+			if rig.offer(target, recordA(target, "203.0.113.3")) || rig.names.count != 0 {
+				t.Errorf("TTL %d: the target was still covered after %v", tc.ttl, tc.kept)
+			}
+		}
+	})
+}
+
 func TestSplitHoldAliasSleepAndClockCorrection(t *testing.T) {
 	const owner, target, ip = "www.example.com", "old.net", "203.0.113.31"
-	const ttl = 30 * time.Second
+	const kept = 39500 * time.Millisecond // for a TTL of 30 seconds
 	for _, kind := range []uint16{dnsTypeCNAME, dnsTypeSVCB, dnsTypeHTTPS} {
 		for _, tc := range []struct {
 			name        string
 			awake, wall time.Duration
 			valid       bool
 		}{
-			{"short sleep", 0, ttl - time.Nanosecond, true},
-			{"sleep at TTL", 0, ttl, false},
+			{"short sleep", 0, kept - time.Nanosecond, true},
+			{"sleep until expiry", 0, kept, false},
 			{"long sleep", 0, time.Hour, false},
-			{"correction before TTL", ttl - time.Nanosecond, -time.Hour, true},
-			{"correction at TTL", ttl, -time.Hour, false},
+			{"correction before expiry", kept - time.Nanosecond, -time.Hour, true},
+			{"correction at expiry", kept, -time.Hour, false},
 		} {
 			for _, transport := range []string{"UDP", "TCP"} {
 				t.Run(fmt.Sprintf("%d/%s/%s", kind, tc.name, transport), func(t *testing.T) {
@@ -260,10 +285,10 @@ func TestSplitHoldAliasClocksCanExpireDifferentLinksFirst(t *testing.T) {
 			now.wall = now.wall.Add(-time.Hour)
 			rig.offer("b.example.com", splitAliasRecord(dnsTypeCNAME, "b.example.com", "b.net", 60))
 			if sleep {
-				now.wall = now.wall.Add(time.Minute)
+				now.wall = now.wall.Add(77 * time.Second)
 			} else {
-				now.awake = now.awake.Add(30 * time.Second)
-				now.wall = now.wall.Add(30 * time.Second)
+				now.awake = now.awake.Add(39500 * time.Millisecond)
+				now.wall = now.wall.Add(39500 * time.Millisecond)
 			}
 			rig.ask(typeA, "a.net")
 			if rig.names.covers("a.net") != sleep || rig.names.covers("b.net") == sleep || rig.names.count != 1 {
@@ -292,7 +317,7 @@ func TestSplitHoldAliasRotationAndExpiry(t *testing.T) {
 			}
 			rig.batch("203.0.113.1")
 			rig.done(splitRouted)
-			time.Sleep(2*time.Second - splitHoldSettle)
+			time.Sleep(15*time.Second - splitHoldSettle)
 			rig.ask(typeA, "old.net")
 			if len(rig.asked) != 0 || len(rig.names.links) != 0 {
 				t.Fatalf("kind %d: expired target still paired with a lookup", kind)
@@ -309,7 +334,7 @@ func TestSplitHoldAliasRotationAndExpiry(t *testing.T) {
 			if rig.offer("new.net", recordA("new.net", "203.0.113.4")) {
 				t.Fatalf("kind %d: a replaced target was retained", kind)
 			}
-			time.Sleep(time.Second)
+			time.Sleep(15 * time.Second)
 			if rig.offer("latest.net", recordA("latest.net", "203.0.113.5")) || rig.names.count != 0 {
 				t.Fatalf("kind %d: expiry depended on seeing a query", kind)
 			}
@@ -333,31 +358,32 @@ func TestSplitHoldAliasExpiryRespectsIndependentPaths(t *testing.T) {
 			return record
 		}
 		// Different parents, a chain in reverse order, and a cycle with
-		// no independent path to a listed domain.
-		rig.offer("a.example.com", alias("shared.net", "edge.net", 20),
-			alias("a.example.com", "shared.net", 1))
-		rig.offer("b.example.com", alias("b.example.com", "shared.net", 3))
-		rig.offer("c.example.com", alias("c.example.com", "x.net", 1),
-			alias("x.net", "y.net", 10), alias("y.net", "x.net", 10))
-		time.Sleep(time.Second)
+		// no independent path to a listed domain. The TTLs of 12, 28, 36, 80
+		// and 160 seconds keep a link for 17, 37, 47, 102 and 202.
+		rig.offer("a.example.com", alias("shared.net", "edge.net", 160),
+			alias("a.example.com", "shared.net", 12))
+		rig.offer("b.example.com", alias("b.example.com", "shared.net", 28))
+		rig.offer("c.example.com", alias("c.example.com", "x.net", 12),
+			alias("x.net", "y.net", 80), alias("y.net", "x.net", 80))
+		time.Sleep(17 * time.Second)
 		if rig.offer("y.net", recordA("y.net", "203.0.113.1")) ||
 			!rig.offer("edge.net", recordA("edge.net", "203.0.113.2")) || rig.names.count != 2 {
 			t.Fatal("an unreachable cycle survived or a valid shared path was lost")
 		}
 		rig.batch("203.0.113.2")
 		rig.done(splitRouted)
-		rig.offer("b.example.com", alias("b.example.com", "shared.net", 4))
-		time.Sleep(2 * time.Second)
+		rig.offer("b.example.com", alias("b.example.com", "shared.net", 36))
+		time.Sleep(25 * time.Second)
 		// Inserting an intermediate name into the remaining chain does
 		// not disconnect a still valid descendant, even in reverse order.
-		rig.offer("b.example.com", alias("via.net", "shared.net", 10),
-			alias("b.example.com", "via.net", 2))
+		rig.offer("b.example.com", alias("via.net", "shared.net", 80),
+			alias("b.example.com", "via.net", 12))
 		if !rig.offer("edge.net", recordA("edge.net", "203.0.113.3")) {
 			t.Fatal("refreshing a parent lost the still valid child")
 		}
 		rig.batch("203.0.113.3")
 		rig.done(splitRouted)
-		time.Sleep(2 * time.Second)
+		time.Sleep(17 * time.Second)
 		if rig.offer("edge.net", recordA("edge.net", "203.0.113.4")) ||
 			len(rig.names.aliases) != 0 || len(rig.names.links) != 0 {
 			t.Fatal("the last parent's expiry did not release its descendants")
@@ -384,7 +410,7 @@ func TestSplitHoldAliasCapacityFreedAtExpiry(t *testing.T) {
 			rig.offer("extra.net", recordA("extra.net", "203.0.113.1")) {
 			t.Fatal("the relationship table grew beyond its limit")
 		}
-		time.Sleep(time.Second)
+		time.Sleep(15 * time.Second)
 		rig.offer("extra.example.com", link)
 		if rig.names.count != 1 || len(rig.names.links) != 1 ||
 			!rig.offer("extra.net", recordA("extra.net", "203.0.113.2")) {

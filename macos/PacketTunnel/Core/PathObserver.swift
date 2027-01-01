@@ -126,16 +126,25 @@ final class PathObserver {
         return DirectResolver.Path(interfaceIndex: state.interfaceIndex, interfaceName: name, ipv6Only: ipv6Only)
     }
 
-    private static func isTunnel(_ interface: NWInterface) -> Bool {
-        let name = interface.name
-        return name.hasPrefix("utun") || name.hasPrefix("ipsec") || name.hasPrefix("ppp") ||
-            name.hasPrefix("lo") || interface.type == .loopback
+    private static func isTunnel(_ name: String, _ type: NWInterface.InterfaceType) -> Bool {
+        name.hasPrefix("utun") || name.hasPrefix("ipsec") || name.hasPrefix("ppp") ||
+            name.hasPrefix("lo") || type == .loopback
+    }
+
+    /// Position of the physical interface in the list of a path, which macOS
+    /// orders by preference: the first of a known type, or else the first
+    /// that is no tunnel. A ppp one comes last, when nothing else is listed:
+    /// it is the link of a Mac on PPPoE or a modem, but also an L2TP VPN.
+    static func physicalIndex(among interfaces: [(name: String, type: NWInterface.InterfaceType)]) -> Int? {
+        interfaces.firstIndex { !isTunnel($0.name, $0.type) && $0.type != .other }
+            ?? interfaces.firstIndex { !isTunnel($0.name, $0.type) }
+            ?? interfaces.firstIndex { $0.name.hasPrefix("ppp") }
     }
 
     private func update(_ path: Network.NWPath, from source: NWPathMonitor) {
-        let physical = path.availableInterfaces.first { interface in
-            !PathObserver.isTunnel(interface) && interface.type != .other
-        } ?? path.availableInterfaces.first { !PathObserver.isTunnel($0) }
+        let interfaces = path.availableInterfaces
+        let physical = PathObserver.physicalIndex(among: interfaces.map { (name: $0.name, type: $0.type) })
+            .map { interfaces[$0] }
         var next = State()
         next.satisfied = path.status == .satisfied && physical != nil
         if let physical = physical {

@@ -142,6 +142,8 @@ enum ExtensionStorage {
 /// finishing queued work. The lock file contains only a random session ID.
 final class RestoreSession {
     static let lock = NSRecursiveLock()
+    /// The session opened last in this process, until its ID is written.
+    private static var unwritten: UUID?
     private let ownerPath: String?
     private var identifier = UUID()
     private var inside = false
@@ -171,10 +173,33 @@ final class RestoreSession {
         defer { Self.lock.unlock() }
         identifier = UUID()
         superseded = false
+        Self.unwritten = identifier
         guard let ownerPath = ownerPath else { return }
         let fd = open(ownerPath, O_CREAT | O_RDWR | O_EXLOCK | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { return }
         defer { close(fd) }
+        writeIdentifier(to: fd)
+    }
+
+    /// For a connection that the application asks for, when begin() could
+    /// not write the ID (disk full): without it, every connection of the
+    /// session is refused. An ID in the file is that of another session and
+    /// stays. Nothing else claims the files later: how the previous session
+    /// ended, perhaps by a stop of the user, could not be read at the start,
+    /// so nothing may be restored without the application.
+    func claimIfUnwritten() {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        guard Self.unwritten == identifier, !superseded, let ownerPath = ownerPath else { return }
+        let fd = open(ownerPath, O_CREAT | O_RDWR | O_EXLOCK | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_size < off_t(identifier.uuidString.utf8.count) else { return }
+        writeIdentifier(to: fd)
+    }
+
+    private func writeIdentifier(to fd: Int32) {
         // A failed handover must not leave the previous ID valid.
         guard ftruncate(fd, 0) == 0 else { return }
         let bytes = Array(identifier.uuidString.utf8)
@@ -189,7 +214,11 @@ final class RestoreSession {
             }
             return true
         }
-        if !complete { TunnelLog.provider.error("provider session_owner_write_failed") }
+        if complete {
+            Self.unwritten = nil
+        } else {
+            TunnelLog.provider.error("provider session_owner_write_failed")
+        }
     }
 
     func access<T>(or fallback: T, _ work: () -> T) -> T {
@@ -466,6 +495,7 @@ final class RestoreRecord {
         defer { lock.unlock() }
         requestedOwner = (user, account)
         guard directory != nil else { return true }
+        session.claimIfUnwritten()
         return deleteIfMatching(eraseIfUnavailable: true, belongsToAnotherAccount)
     }
 

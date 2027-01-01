@@ -238,7 +238,9 @@ extension LocationMigrationFlow on AppController {
         reconnectProtocol: sourceProtocol,
         destinationProtocol: targetProtocol,
       );
-      if (sourceProtocol != null && _serviceFailedLocationChange(operationId)) {
+      if (sourceProtocol != null &&
+          (_serviceFailedLocationChange(operationId) ||
+              _destinationUnanswered(operationId))) {
         _reconnectAfterFailedLocationChange(
           target,
           targetProtocol,
@@ -292,17 +294,18 @@ extension LocationMigrationFlow on AppController {
       errorMessage ??= AppController._locationChangeFailedMessage;
       _notify();
     }
-    if (sourceProtocol == null ||
-        !chosen ||
-        !_serviceFailedLocationChange(operationId)) {
-      return;
+    if (sourceProtocol == null || !chosen) return;
+    // The service has the device on that server: connecting at once would only
+    // wait for the same answer again.
+    if (!_destinationUnanswered(operationId)) {
+      if (!_serviceFailedLocationChange(operationId)) return;
+      await _returnFromFailedLocationChange(
+        target,
+        previous: previous,
+        forcedProtocol: forcedProtocol,
+        operationId: operationId,
+      );
     }
-    await _returnFromFailedLocationChange(
-      target,
-      previous: previous,
-      forcedProtocol: forcedProtocol,
-      operationId: operationId,
-    );
     _reconnectAfterFailedLocationChange(
       target,
       targetProtocol,
@@ -383,6 +386,21 @@ extension LocationMigrationFlow on AppController {
             openVpnRuntimeAvailable);
   }
 
+  /// Whether the connection at the destination failed because no VPN server
+  /// answered, which may not last. On Windows, the user tries again.
+  bool _destinationUnanswered(int? operationId) {
+    final failure = _nativeConnectionFailure;
+    return PlatformFeatures.endlessReconnect &&
+        failure != null &&
+        failure.operationId == operationId &&
+        (AutomaticFlow._failedStoredTransport(failure.code) ||
+            failure.code == 'openvpn_no_server_response' ||
+            failure.code == 'openvpn_connection_timeout') &&
+        !AppController._reconnectNeedsUser.contains(
+          deviceEnrollmentIssue?.kind,
+        );
+  }
+
   /// A server change goes on, and connects when it ends.
   bool get _followsLocationChange =>
       _migration.reconnectProtocol != null &&
@@ -403,9 +421,9 @@ extension LocationMigrationFlow on AppController {
     }
     final owed = switch (restoration) {
       TunnelRestoration.none => false,
-      TunnelRestoration.afterServiceFailure => _serviceFailedLocationChange(
-        operationId,
-      ),
+      TunnelRestoration.afterServiceFailure =>
+        _serviceFailedLocationChange(operationId) ||
+            _destinationUnanswered(operationId),
       TunnelRestoration.afterAnyFailure =>
         _locationChangeEndedDown(operationId) &&
             !AppController._reconnectNeedsUser.contains(

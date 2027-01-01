@@ -359,8 +359,12 @@ final class WireGuardController: EngineController {
         timer.schedule(deadline: .now() + WireGuardController.runtimePeriod,
                        repeating: WireGuardController.runtimePeriod,
                        leeway: WireGuardController.runtimeLeeway)
-        timer.setEventHandler { [weak self] in
-            self?.runtimeTick()
+        // Closing the Stealth relay can outlast the stop of the session, and
+        // macOS then releases the provider: it stays until the tick is over.
+        timer.setEventHandler { [weak self, weak host = self.host] in
+            guard let self = self, let host = host else { return }
+            self.runtimeTick()
+            withExtendedLifetime(host) {}
         }
         lock.lock()
         let previous = runtimeTimer

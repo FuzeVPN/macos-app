@@ -45,8 +45,9 @@ extension _StartupFlow on AppController {
       await _loadStealthCache();
     }
     // Preserve only the launch request that was deferred by an unavailable
-    // service. A later preference change or an explicit retry is not a request
-    // to connect automatically.
+    // service, or on macOS by a VPN configuration that could not be read. A
+    // later preference change or an explicit retry is not a request to connect
+    // automatically.
     // A connectivity hint received during this startup deferred it too (see
     // [_handleWindowsConnectivityEvent]).
     if (currentStartupSession()) {
@@ -55,7 +56,9 @@ extension _StartupFlow on AppController {
           _canAutoConnectOnLaunch &&
           (_deferredStartupAutoConnect ||
               (_runtimeVerificationPending &&
-                  _runtimeVerificationFailureCode == 'broker_unavailable'));
+                  (PlatformFeatures.sharedVpnConfiguration ||
+                      _runtimeVerificationFailureCode ==
+                          'broker_unavailable')));
     }
     _traceControllerPhase(
       'startup',
@@ -133,13 +136,16 @@ extension _StartupFlow on AppController {
 
   /// Without the kill switch, macOS keeps the session of a tunnel that no
   /// longer works, routes included, and nothing else brings it back. An
-  /// extension that does not answer proves nothing.
+  /// extension that does not answer proves nothing: it is asked once more,
+  /// then left alone.
   Future<bool> _retainsDeadTunnel(VpnProtocol protocol) async =>
       PlatformFeatures.silentTunnelKeepsRoutes &&
       vpnStatus == VpnStatus.error &&
       !_disconnectUnconfirmed &&
       !_runtimeVerificationPending &&
-      await _safe<bool>(_isTunnelStillConnected(protocol)) == false;
+      (await _safe<bool>(_isTunnelStillConnected(protocol)) ??
+              await _safe<bool>(_isTunnelStillConnected(protocol))) ==
+          false;
 
   void _configureStartupPreferences() {
     _startupAutoConnectRequested = _preferences.savedAutoConnectOnLaunch;

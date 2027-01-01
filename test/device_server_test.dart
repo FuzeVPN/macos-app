@@ -1600,6 +1600,12 @@ void main() {
             'Cet appareil a été retiré de votre compte. Relancez la '
             'connexion pour l’ajouter de nouveau.',
           );
+          final attempts = h.bridge.attempts.length;
+          for (var minute = 0; minute < 11; minute++) {
+            await run(tester, h.app.checkTunnelHealthNow());
+            await tester.pump(const Duration(minutes: 1));
+          }
+          expect(h.bridge.attempts, hasLength(attempts));
 
           await run(tester, h.app.retryConnection());
           expect(h.app.vpnStatus, VpnStatus.connected);

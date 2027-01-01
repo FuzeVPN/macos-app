@@ -198,7 +198,8 @@ record of the same identity when the extension has nothing cached (Stealth
 runs a full connection, AmneziaWG uses its saved profile), always with the
 protection settings that the application prepared last; if that fails, the
 application runs a full connection, while a cancellation or a stop of the
-session ends the reconnection as cancelled.
+session ends that attempt as cancelled. With the kill switch on, another one
+follows within 5 minutes unless FuzeVPN was turned off.
 
 The access that a Stealth connection uses ends after some days. The
 application renews it while it runs and gives the new one to the extension,
@@ -295,6 +296,29 @@ fails is notified, and its notification replaces the previous one; the later
 attempts are not. The Windows client stops after the five attempts and waits
 for such an event or the user.
 
+Behind the kill switch, with or without exclusions, traffic does not stay
+blocked without any attempt due either: after a connection that the user asked
+for and that failed, an attempt that ended as cancelled, or this option turned
+on meanwhile, one attempt follows every 5 minutes, without a notification. It
+aims at the server selected in the window. After a server change that failed,
+the first one may still ask the extension for its last tunnel: the next one then
+goes to the server selected. A **Try again** that fails meanwhile and a wake
+start the five attempts again. A network change does not, nor does a session
+that macOS starts again between two attempts: an attempt that gives up each time
+would start the next one itself. When the session ends with the attempt and
+macOS then starts it again, the next attempt follows within seconds, each time.
+When the answer to the first connection of this Mac was lost and the account
+does not list it, each attempt only reads that list again: **Try again** adds
+this Mac. The answers that only the user can settle end these attempts as well.
+None starts once the server chosen has left the list, where the window asks for
+another one, nor after a
+**Disconnect**, a stop made outside the application or the removal of this Mac
+from the account, while a server change is followed, over the session of
+another macOS account, nor without an account, except for a tunnel that the
+extension may resume without one. An attempt cancelled while it prepares the
+protection counts as a stop made outside the application: macOS gives the same
+answer to both.
+
 Without the kill switch, nothing is blocked between two attempts and the main
 button connects at once. The window then says that FuzeVPN will try again by
 itself, and offers **Disconnect** beside it, as the menu bar does: it ends the
@@ -307,11 +331,15 @@ the account first. After each attempt, an account still unchecked is checked
 again. An account that the service then refuses ends them, except for a tunnel
 that the kill switch may resume without one.
 
-Without the kill switch, they also follow a connection at launch that failed
-before the service answered: with a stored activation, it does not wait for
-the Wi-Fi to be joined. They do not when only the user can settle the failure,
-such as a refused VPN configuration. Behind the kill switch, with or without
-exclusions, loading the account resumes that connection.
+Without the kill switch, they also follow a connection at launch that failed,
+before the service answered or after: with a stored activation, it does not
+wait for the Wi-Fi to be joined, and the VPN server may not answer yet. They do
+not when only the user can settle the failure, such as a refused VPN
+configuration, a saved server that must be replaced, AmneziaWG with the split
+tunnel on or, when the service could be reached at that launch, an update that
+Stealth needs. Behind the kill switch, with or without exclusions, loading the
+account resumes that connection; when the account was loaded already, one attempt
+follows every 5 minutes, as above.
 
 Another server chosen while traffic is blocked is connected to at once, and
 the attempts that follow go to it, not to the one that was lost. While an
@@ -341,6 +369,11 @@ When the FuzeVPN service cannot be reached, or cannot renew it for now, the
 attempt goes on with the current certificate, which is still valid, and the
 renewal stays due.
 
+When no server answers an OpenVPN tunnel resumed from its saved profile, the
+next attempt asks the FuzeVPN service for the profile again: the address or the
+key of the server may have changed. The one after resumes the saved profile
+again, and so on, since only that works while the service cannot be reached.
+
 Without the kill switch, a standby only leads from a preparation (**IPv4
 only**, or a change of server) to its connection. If the application has asked
 nothing for 3 minutes (it was quit in between), the extension ends the session.
@@ -368,6 +401,10 @@ the application connects again by itself where the service has the device:
 - with OpenVPN, or when that connection fails too, by automatic reconnection
   if it is on.
 
+When the VPN server chosen does not answer, the service already has the device
+there. The automatic reconnection, if it is on, then goes on to that server at
+its usual pace, with any protocol, until it answers.
+
 The service often carries an OpenVPN change out in several steps, which the
 application follows once the tunnel is stopped. The automatic reconnection then
 starts when the change ends without a tunnel: the service gave it up, no longer
@@ -380,8 +417,9 @@ waits for it to end. Another server chosen meanwhile takes its place: the
 automatic reconnection then connects to that one.
 
 Traffic stays blocked in between with the kill switch on. A refusal of the
-account (subscription, session) or a failure of this Mac waits for the user.
-A **Disconnect** ends any of this at once. Without the kill switch, nothing is
+account (subscription, session) waits for the user. So does a failure of this
+Mac without the kill switch; behind it, the slow attempts follow. A
+**Disconnect** ends any of this at once. Without the kill switch, nothing is
 blocked while the service carries the change out: the window and the menu bar
 then offer that **Disconnect** beside the main button.
 
@@ -696,11 +734,14 @@ lists are empty.
     start inside the VPN and are not cut. Listed domains and their subdomains
     can also lead to addresses through CNAME, HTTPS or SVCB records. A later
     lookup of a target can add routes only while at least one chain from a
-    listed domain or subdomain is still valid. Each link expires with its DNS
-    TTL or when a new set of records of that type replaces it. The TTL counts
-    time spent asleep. A clock adjustment backwards cannot extend the link
-    beyond its TTL in awake time. Expiry leaves installed IP routes in place.
-    An address shared with
+    listed domain or subdomain is still valid. Each link lasts as long as the
+    DNS cache of macOS is expected to use it, because the system asks for the
+    target by itself until then: its DNS TTL plus a quarter and two seconds,
+    and at least 15 seconds (from Apple's published source, not measured on a
+    Mac yet). A new set of records of that type replaces it earlier, and a
+    link with a TTL of zero serves its own answer only. Time spent asleep
+    counts. A clock adjustment backwards cannot extend the link in awake
+    time. Expiry leaves installed IP routes in place. An address shared with
     other names (CDNs) is excluded for them too. A name pointing back to a
     listed domain cannot add its own addresses.
 - The listed names themselves are also resolved, before the connection request
@@ -784,7 +825,9 @@ even with the kill switch. See [known limitations](#known-limitations).
 | Kill switch without split tunnelling | macOS is expected to drop traffic itself while a session exists. While the extension is not running and until the on-demand rule brings a session back, this is not measured yet (see the [port status](porting-status.md#interval-without-an-extension)). |
 | Wi-Fi with a sign-in page (captive portal) | With the kill switch, only the sign-in sheet that macOS opens by itself is expected to work: it stays outside the tunnel without split tunnelling, and is not checked yet with it. A portal that must be opened in a browser, or that asks again later, stays blocked: **Disconnect**, sign in to the network, then connect again. |
 | Physical network without IPv4 | WireGuard, AmneziaWG and Stealth servers given by an IPv4 address are dialled through the NAT64 of the network, found with its DNS64 resolvers; not with **IPv4 only**, and not for OpenVPN servers. The address is chosen when a connection starts: after a move to a network without this NAT64, the next connection chooses again. |
+| PPPoE or a modem on the Mac itself | The `ppp` link counts as the physical interface only when macOS lists no other one. Whether macOS then also lists the Ethernet interface under the link, which has no IPv4 address, is not checked on a Mac yet (see the [port status](porting-status.md#to-validate-on-a-mac)). If it does, FuzeVPN takes that one: OpenVPN and Stealth do not reach their server, a server given by name is not found and, with the kill switch, neither is the FuzeVPN service. A router that opens the link itself avoids this. |
 | Split tunnelling turned on or off with the kill switch | The next connection restarts the session. Between the two sessions, normally for a second or two, traffic can follow the normal routes when split tunnelling is turned on. When it is turned off, macOS is expected to drop that traffic, which is not measured yet. |
+| OpenVPN reconnection during the first lookup of included domains | With the kill switch and domains in include mode, a new OpenVPN connection can fail with a network protection error when OpenVPN has to reconnect (change of network, restart of the server) before this lookup has ended, six seconds at most: traffic stays blocked, nothing leaves in clear, and connecting again is enough. |
 | Change of server from a dead OpenVPN tunnel | While an OpenVPN tunnel is shown connected but lets nothing through, a change of server is refused: the previous connection cannot be restored without the FuzeVPN service. The change works once OpenVPN has noticed the loss, or after a **Disconnect**. |
 | Forwarded traffic | Virtual machines in bridged mode reach the network directly and bypass the VPN. NAT-mode virtual machines follow the host's routes, but those that use the DNS of the Mac, like the clients of Internet Sharing, probably cannot reach included domains: macOS is not expected to forward packets to their substitute addresses. Internet Sharing may not work while the kill switch is on. |
 | Local network of a second interface | **Local network access** and the excluded ranges cover the networks reached through the primary interface of the Mac only (see [local network](#local-network)). |
@@ -795,6 +838,7 @@ even with the kill switch. See [known limitations](#known-limitations).
 | First Disconnect during a recovery | For another account’s session, while the extension recovers the connection by itself, or just after its session or its routes changed, the first **Disconnect** can be refused, because the session it was meant for has changed. The session goes on, although its on-demand rule may already be off: press **Disconnect** again, and once more if the recovery changes the session meanwhile. For a session of this account, one click is normally enough. It can still be refused, with the rule already off, when the extension stops and the rule starts it again during the click itself, or when the window could not identify the session: press **Disconnect** again. |
 | Stop outside the application while it is closed | The application does not look up an earlier refusal by itself at launch, so that an old error does not turn protection off: it reads the last error only after a status notification (whether macOS sends one at launch remains to be checked, see the [port status](porting-status.md#to-validate-on-a-mac)). Without the kill switch, a stop made while the application is not running is not seen by it. With the kill switch, the extension keeps refusing on-demand's attempts, and the application sees the stop at the first one made while it runs. In both cases the connection at launch is not refused, unless another VPN configuration was enabled meanwhile; one that resumes a session the application saw running is refused by the extension (see [on-demand restore](#on-demand-restore)). |
 | Stealth with the application closed for long | Only the application renews the access to the Stealth entries, which has an end date. When the Mac restarts, or the extension ends, after that date and before FuzeVPN was opened again, the extension replays the last access it received. If the server refuses it (not known yet, see the [port status](porting-status.md#to-validate-on-a-mac)), the attempts go on every 5 minutes and, with the kill switch, traffic stays blocked until FuzeVPN is opened, which can connect with a new access. **Open FuzeVPN at login** avoids the wait. |
+| Frozen Stealth connection | When the network drops an established connection to a raw Stealth entry without closing it, macOS is expected to close it after about 75 seconds without an answer, and another one opens (not checked on a Mac yet). If a device on the path still acknowledges the data but no longer passes it on, only a change of network or a wake closes that connection: otherwise traffic stays blocked until the application, if it is open, connects again after about four minutes, or until a **Disconnect** and a new connection. |
 | Stages | macOS never reports the Windows stages <!-- unreported-stages -->`adapter_pending` and `routes_apply`<!-- /unreported-stages -->. `adapter_create`, for AmneziaWG only, means that the extension could not find or use the `utun` interface of the tunnel. |
 | Keychain | The items of the application survive its removal. **Sign out of account** deletes the session but keeps the WireGuard, AmneziaWG and OpenVPN keys, which stay on this Mac, bound to their account. **Sign out and forget this device** also revokes the device of the account signed in and deletes its keys; those of another account used on this Mac stay until that account does the same. Preferences stay in both cases. |
 | Wrong date of the Mac | WireGuard servers leave without an answer a connection dated before the last one they accepted, and the API and OpenVPN refuse certificates out of their dates: after the clock went back, or while it is behind, WireGuard and Stealth may not reconnect. The window then says that the date seems wrong or that the clock went back, also while traffic is blocked. The kill switch has no exception for time servers: whether macOS can correct its clock while blocked is not yet checked on a Mac (see the [port status](porting-status.md#to-validate-on-a-mac)). A **Disconnect** gives it access again. |

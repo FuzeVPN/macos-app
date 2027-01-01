@@ -10,12 +10,14 @@ import 'package:fuzevpn_macos/core/amneziawg_models.dart';
 import 'package:fuzevpn_macos/core/api_client.dart';
 import 'package:fuzevpn_macos/core/dns_filter.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/core/split_tunnel.dart';
 import 'package:fuzevpn_macos/core/windows_update_controller.dart';
 import 'package:fuzevpn_macos/main.dart' show FuzeVpnApp;
 
 import 'amneziawg_api_test.dart' show amneziaWgProfileJson;
 import 'support/audit_fixtures.dart' as audit;
+import 'support/desktop_platforms.dart';
 
 const _deviceId = 'device-test';
 const _publicKey = 'synthetic-amneziawg-public-key';
@@ -710,6 +712,24 @@ void main() {
     expect(api.locationReads, greaterThan(catalogueReads));
     expect(bridge.dualStackConnects, [false]);
     expect(app.activeProtocol, VpnProtocol.amneziaWg);
+  });
+
+  test('a preparation refused with and without IPv6 does not start itself '
+      'again', () async {
+    withHostPlatform(HostPlatform.macos);
+    final api = _BusyNodeApi()
+      ..legacyProfile = true
+      ..dualStackAnnounced = true
+      ..ipv6Unavailable = true;
+    final app = await _initialize(
+      api,
+      _AmneziaWireGuard(),
+      _AutomaticStore()..deviceId = _deviceId,
+    );
+    await Future<void>.delayed(const Duration(seconds: 2));
+
+    expect(app.protocolPreference, VpnProtocolPreference.automatic);
+    expect(api.dualStackRequests, [true, false]);
   });
 
   test('a dual-stack profile is read back instead of reduced', () async {
@@ -1506,6 +1526,41 @@ class _AmneziaApi extends audit.ProbeApi {
         retryAfterSeconds: retryAfterSeconds,
         createdByRequest: created,
       );
+}
+
+/// Its node has no address left, and the catalogue, still announcing IPv6,
+/// answers after the refusals.
+class _BusyNodeApi extends _AmneziaApi {
+  @override
+  Future<List<Location>> locations() async {
+    final listed = await super.locations();
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    return listed;
+  }
+
+  @override
+  Future<AmneziaWgProfile> attachAmneziaWgProfile({
+    required String token,
+    required String deviceId,
+    required String publicKey,
+    required String locationId,
+    bool dualStack = false,
+  }) async {
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    _refuseEnrollment(dualStack);
+    throw const ApiException(
+      statusCode: HttpStatus.serviceUnavailable,
+      observedHttpStatus: HttpStatus.serviceUnavailable,
+      errorCode: 'server_error',
+    );
+  }
+}
+
+class _AutomaticStore extends _AmneziaStore {
+  @override
+  Future<String?> vpnProtocol() async => 'automatic';
+  @override
+  Future<String?> menuBarIcon() async => null;
 }
 
 class _OverlappingDetailApi extends _AmneziaApi {

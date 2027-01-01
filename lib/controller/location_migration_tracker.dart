@@ -63,7 +63,8 @@ enum TunnelRestoration {
   /// No tunnel was lost: the user connects again.
   none,
 
-  /// A tunnel was stopped for the migration: when the service is what failed.
+  /// A tunnel was stopped for the migration: when the service is what failed,
+  /// or on macOS when the VPN server of the destination does not answer.
   afterServiceFailure,
 
   /// An attempt to reconnect asked for the migration: as after any attempt.

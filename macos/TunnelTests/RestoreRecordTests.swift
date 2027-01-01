@@ -354,6 +354,65 @@ final class RestoreRecordTests: XCTestCase {
         XCTAssertEqual(second.load()?.id, active.id)
     }
 
+    private func connection(of account: String) -> TunnelRequest {
+        let binding: JSONValue = .object(["user": .string("501"), "account": .string(account)])
+        return TunnelRequest(method: "wireguard.connect", secret: .object(["binding": binding]))
+    }
+
+    func testAConnectionClaimsTheFilesThatTheStartOfItsSessionCouldNot() throws {
+        let connect = connection(of: "A")
+        // What a failed write leaves: no file, an empty one, a part of the ID.
+        for (index, left) in ([nil, "", "0F5C"] as [String?]).enumerated() {
+            let files = directory.appendingPathComponent("\(index)", isDirectory: true)
+            let owner = files.appendingPathComponent("session-owner")
+            // Two providers follow each other while a directory of that name
+            // refuses the write of both.
+            try FileManager.default.createDirectory(at: owner, withIntermediateDirectories: true)
+            let a = RestoreSession(directory: files)
+            let first = RestoreRecord(directory: files, session: a)
+            first.reopen()
+            first.seal()
+            let b = RestoreSession(directory: files)
+            let second = RestoreRecord(directory: files, session: b)
+            let ledger = SessionLedger(directory: files, session: b)
+            second.reopen()
+            XCTAssertFalse(second.retainOnlyAccount(of: connect))
+            try FileManager.default.removeItem(at: owner)
+            if let left = left { try write(Data(left.utf8), to: owner.path) }
+
+            // The stopped provider never claims them, nor does what runs
+            // without the application.
+            XCTAssertFalse(first.retainOnlyAccount(of: connect))
+            XCTAssertFalse(first.delete())
+            ledger.markRunning()
+            XCTAssertNil(ledger.load())
+            XCTAssertEqual(try? String(contentsOf: owner, encoding: .utf8), left)
+
+            XCTAssertTrue(second.retainOnlyAccount(of: connect))
+            XCTAssertFalse(b.isSuperseded)
+            ledger.markRunning()
+            XCTAssertEqual(ledger.load()?.state, .running)
+            XCTAssertTrue(second.save(connect))
+            XCTAssertFalse(first.retainOnlyAccount(of: connection(of: "B")))
+            XCTAssertTrue(a.isSuperseded)
+            XCTAssertEqual(second.load()?.id, connect.id)
+        }
+    }
+
+    func testAConnectionNeverClaimsTheFilesOfAnotherSession() throws {
+        let owner = directory.appendingPathComponent("session-owner")
+        try FileManager.default.createDirectory(at: owner, withIntermediateDirectories: false)
+        let session = RestoreSession(directory: directory)
+        let record = RestoreRecord(directory: directory, session: session)
+        record.reopen()
+        try FileManager.default.removeItem(at: owner)
+        let other = UUID().uuidString
+        try write(Data(other.utf8), to: owner.path)
+        XCTAssertFalse(record.retainOnlyAccount(of: connection(of: "A")))
+        XCTAssertEqual(try String(contentsOf: owner, encoding: .utf8), other)
+        XCTAssertTrue(session.isSuperseded)
+    }
+
     func testAmneziaCommitAfterARecoveredReplyKeepsOnlyTheCurrentCandidate() throws {
         let record = RestoreRecord(directory: directory)
         let token = UUID().uuidString

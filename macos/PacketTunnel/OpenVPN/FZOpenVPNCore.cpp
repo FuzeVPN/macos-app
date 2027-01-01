@@ -381,7 +381,15 @@ class CoreClient final : public openvpn::ClientAPI::OpenVPNClient {
         return true;
     }
 
-    void RequestReconnect() { mailbox_.RequestReconnect(); }
+    // The periodic tick follows the clock of the Mac, which can go back by
+    // hours: an extra one serves the request at once, on the same thread.
+    // The caller holds client_mutex and the attempt is committed, so Core's
+    // loop exists. It goes only after the worker is joined, and a tick it
+    // never ran goes with it.
+    void RequestReconnect() {
+        mailbox_.RequestReconnect();
+        openvpn_io::post(*state->io_context(), [this] { clock_tick(); });
+    }
 
     bool WorkerFailed() const noexcept { return worker_completion_.failed(); }
     bool WorkerFinished() const noexcept { return worker_completion_.finished(); }

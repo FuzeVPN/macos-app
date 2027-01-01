@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //
-// The changes of the physical network that end the connections of the
-// extension: another network on the same interface (PathObserver).
+// The choice of the physical interface, and the changes of its network that
+// end the connections of the extension: another network on the same interface
+// (PathObserver).
 
 import Foundation
+import Network
 import XCTest
 
 final class PathObserverTests: XCTestCase {
@@ -63,5 +65,22 @@ final class PathObserverTests: XCTestCase {
         second.ipv4.insert("192.168.1.200")
         XCTAssertFalse(PathObserver.endsConnections(from: both, to: second))
         XCTAssertFalse(PathObserver.endsConnections(from: Addressing(), to: ipv6))
+    }
+
+    func testAPppLinkIsThePhysicalInterfaceOnlyWithoutAnother() {
+        func chosen(_ interfaces: [(name: String, type: NWInterface.InterfaceType)]) -> String? {
+            PathObserver.physicalIndex(among: interfaces).map { interfaces[$0].name }
+        }
+        // An L2TP VPN has the same name, over a network that stays listed.
+        XCTAssertEqual(chosen([(name: "ppp0", type: .other), (name: "en0", type: .wifi)]), "en0")
+        XCTAssertEqual(chosen([(name: "ppp0", type: .wiredEthernet), (name: "en7", type: .wiredEthernet)]), "en7")
+        XCTAssertEqual(chosen([(name: "ppp0", type: .other), (name: "bridge0", type: .other)]), "bridge0")
+        XCTAssertNil(chosen([(name: "utun4", type: .other), (name: "ipsec0", type: .other),
+                             (name: "lo0", type: .loopback)]))
+        XCTAssertNil(chosen([]))
+
+        // PPPoE, or a modem, on the Mac itself.
+        XCTAssertEqual(chosen([(name: "ppp0", type: .other)]), "ppp0")
+        XCTAssertEqual(chosen([(name: "utun4", type: .other), (name: "ppp0", type: .other)]), "ppp0")
     }
 }

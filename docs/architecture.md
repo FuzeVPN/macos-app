@@ -210,13 +210,15 @@ opens another one.
 
 Outer sockets pinned to the physical interface (OpenVPN, direct DNS, the
 Stealth relay's entry connections) follow the interface that the extension's
-`NWPathMonitor` reports. `PathObserver` reports every change of that interface
-or of its availability after the first path, including the return of an
-interface after a period without one. It also follows the addresses of the
-interface and its IPv4 router in SCDynamicStore, since the monitor may not tell
-another network on the same interface: the loss of one, or a first IPv4
-address, is a change too, reported at most every 500 ms; temporary IPv6
-addresses, which macOS replaces by itself, and additional ones are not.
+`NWPathMonitor` reports. A `ppp` interface is that one only when the monitor
+lists no other: it can be the link of the Mac (PPPoE, a modem) or an L2TP VPN.
+`PathObserver` reports every change of that interface or of its availability
+after the first path, including the return of an interface after a period
+without one. It also follows the addresses of the interface and its IPv4 router
+in SCDynamicStore, since the monitor may not tell another network on the same
+interface: the loss of one, or a first IPv4 address, is a change too, reported
+at most every 500 ms; temporary IPv6 addresses, which macOS replaces by itself,
+and additional ones are not.
 
 After a reported change or a wake, the WireGuard device retries opening its
 sockets until it succeeds. While they are unavailable the engine reports no
@@ -311,14 +313,17 @@ an identity reset, a profile deletion, a connection by another macOS user or
 FuzeVPN account, and a preparation or a connection without the kill switch. See
 [network protection](network-protection.md#on-demand-restore).
 
-Each provider claims a random session identifier in `session-owner`. It
-checks the identifier under an exclusive file lock when accessing the record
-or ledger, so late cleanup from a previous instance leaves the new files
-alone. A start or release also removes any `restore.json.tmp` left by an
-interrupted write. A profile deletion succeeds only after the provider has
-checked the record's protocol and removed any matching file and temporary
-copy. Before an application connection the extension compares the uid and
-account. If two reads fail, it discards the unverified record or rejects
+Each provider claims a random session identifier in `session-owner`. It checks
+the identifier under an exclusive file lock when accessing the record or
+ledger, so late cleanup from a previous instance leaves the new files alone.
+When the start of a session could not write the identifier (full disk), the
+next connection of the application writes it, unless the file holds that of
+another session; until then the record and the ledger stay out of reach, and
+nothing is replayed. A start or release also removes any `restore.json.tmp`
+left by an interrupted write. A profile deletion succeeds only after the
+provider has checked the record's protocol and removed any matching file and
+temporary copy. Before an application connection the extension compares the uid
+and account. If two reads fail, it discards the unverified record or rejects
 the attempt when cleanup fails. An autonomous replay retries a failed read.
 
 An AmneziaWG connection that needs to save its profile, or an OpenVPN

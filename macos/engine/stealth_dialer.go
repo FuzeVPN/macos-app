@@ -216,9 +216,12 @@ func (t *stealthTarget) dial(ctx context.Context, dest xnet.Destination) (net.Co
 	stop := context.AfterFunc(path.left, cancel)
 	defer stop()
 	dialer := net.Dialer{
-		Control:         func(network, _ string, c syscall.RawConn) error { return t.bind(path, network, c) },
-		Timeout:         entryConnectTimeout,
-		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 45 * time.Second, Interval: 45 * time.Second},
+		Control: func(network, _ string, c syscall.RawConn) error { return t.bind(path, network, c) },
+		Timeout: entryConnectTimeout,
+		// A device on the path can freeze the connection later, without a FIN
+		// or a reset. The system closes it once nothing has come for 75 s
+		// (Idle + Count x Interval), and the next datagram opens another.
+		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 45 * time.Second, Interval: 10 * time.Second, Count: 3},
 	}
 	conn, err := t.connect(&dialer, ctx, network, t.remote.String())
 	if err != nil {
