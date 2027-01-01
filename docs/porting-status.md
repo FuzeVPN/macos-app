@@ -278,7 +278,14 @@ physical interface:
   Repeat with cancellation. The application allows 115 seconds for the
   final reply including settings and cleanup. Delay a successful reply past
   that deadline. A final 1.5-second status read recovers its result only
-  for that request and while the same engine is running.
+  for that request and while the same engine is running. With the kill switch
+  on and traffic already blocked, the window sends no other message meanwhile,
+  and NetworkExtension may close the channel after about 60 seconds without a
+  new one. Note whether the application then receives no reply at all (nil,
+  reported as `broker_unavailable`) at about 60 seconds while the extension goes
+  on connecting, and how long the window takes to show the session. Only in that
+  case does a connection in progress need a `session.status` every 20 to 30
+  seconds.
 
 #### Restarts, logout and updates
 
@@ -376,6 +383,14 @@ physical interface:
 - Cancel a connection while macOS starts the session, then while it applies the
   network settings, with the kill switch on and off: the first **Cancel** ends
   it at once, network access is back, and the next connection succeeds.
+- End the extension while it handles a WireGuard connection (`sudo pkill -9 -f
+  com.fuzevpn.app.tunnel`, with a server that does not answer), then click
+  **Cancel**, with the kill switch on and off. Measure the time until the window
+  accepts another action and, with the kill switch on, until **Disconnect** gives
+  the network back. If macOS never answers the message in progress, both wait for
+  its deadline, up to about 2 minutes. Only in that case should a connection in
+  progress end with its session, one or two seconds later so that a reply on its
+  way still counts.
 - Connected with the kill switch on, turn the VPN off in System Settings, choose
   **Sign out and forget this device** in the application, sign in again and
   connect with the server unreachable (its address blocked in the router):
@@ -432,6 +447,15 @@ physical interface:
   If earlier errors are returned again, the application should remember the last
   error it read and treat the same one read again like no error, at least for
   the refusal codes (a refusal never ends a session that was up).
+- With the kill switch off and the window open, end the VPN service of macOS
+  while connected (`sudo pkill -9 nesessionmanager`). Record the status that the
+  application receives (`disconnected` or `invalid`), what
+  `fetchLastDisconnectError` returns (with a debug build that logs it) and the
+  `provider stop_reason`. Without an error, the application takes this end for a
+  stop of the user (`stopped outside the application: user_stop`): the window
+  shows **Disconnected** without a notice and does not reconnect, while traffic
+  is in clear. Only in that case is a correction needed, and a VPN turned off in
+  System Settings must still stay off.
 - A stop that macOS does not report, which the extension then refuses to undo
   (`automatic resume refused` in the unified log). Nothing reconnects, and
   **Connect** then works at the first press, after each of these:
@@ -978,6 +1002,13 @@ checked with a dictionary in their place.
 - Close the window in full screen (red button, Cmd+W), also while it enters or
   leaves full screen: it leaves full screen, then hides, and no black Space
   remains. Opened again during that animation, it stays.
+- Close the window with the red button, bring a browser that fills the screen to
+  the front, then choose **Open FuzeVPN**, **Settings** and **Quit FuzeVPN** in
+  the menu of the icon, ten times each, on macOS 13, 14 and the current version.
+  The window comes in front of the browser and takes the keyboard, with the
+  confirmation of **Quit FuzeVPN** visible. Note each time that it stays behind,
+  and whether the Dock icon then asks for attention. The same with the browser in
+  full screen.
 - The shortcuts Cmd+1, Cmd+2, Cmd+, and Cmd+F work as soon as the window opens
   and after a click in the sidebar, but not behind a dialog. Cmd+, acts once,
   not a second time through the application menu. **Settings…** in that menu
