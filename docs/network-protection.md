@@ -734,11 +734,14 @@ lists are empty.
     start inside the VPN and are not cut. Listed domains and their subdomains
     can also lead to addresses through CNAME, HTTPS or SVCB records. A later
     lookup of a target can add routes only while at least one chain from a
-    listed domain or subdomain is still valid. Each link expires with its DNS
-    TTL or when a new set of records of that type replaces it. The TTL counts
-    time spent asleep. A clock adjustment backwards cannot extend the link
-    beyond its TTL in awake time. Expiry leaves installed IP routes in place.
-    An address shared with
+    listed domain or subdomain is still valid. Each link lasts as long as the
+    DNS cache of macOS is expected to use it, because the system asks for the
+    target by itself until then: its DNS TTL plus a quarter and two seconds,
+    and at least 15 seconds (from Apple's published source, not measured on a
+    Mac yet). A new set of records of that type replaces it earlier, and a
+    link with a TTL of zero serves its own answer only. Time spent asleep
+    counts. A clock adjustment backwards cannot extend the link in awake
+    time. Expiry leaves installed IP routes in place. An address shared with
     other names (CDNs) is excluded for them too. A name pointing back to a
     listed domain cannot add its own addresses.
 - The listed names themselves are also resolved, before the connection request

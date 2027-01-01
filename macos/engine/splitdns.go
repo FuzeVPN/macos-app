@@ -155,8 +155,8 @@ type splitAlias struct {
 	target string
 }
 
-// On Darwin the monotonic clock pauses during sleep. Count sleep towards a
-// DNS TTL, but never let a backward wall-clock adjustment extend that TTL.
+// On Darwin the monotonic clock pauses during sleep. Count sleep towards the
+// life of a link, but never let a backward wall-clock adjustment extend it.
 type splitAliasTime struct {
 	awake time.Time
 	wall  time.Time
@@ -262,7 +262,10 @@ func (n *splitNames) remember(m *dnsMessage, record dnsRecord, now splitAliasTim
 		}
 		n.count++
 	}
-	until := splitAliasTime{awake: now.awake.Add(ttl), wall: now.wall.Add(ttl)}
+	// The DNS cache of macOS (mDNSResponder) uses a record for this long, and
+	// asks for the target by itself until then.
+	kept := max(ttl+ttl/4+2*time.Second, 15*time.Second)
+	until := splitAliasTime{awake: now.awake.Add(kept), wall: now.wall.Add(kept)}
 	links[link] = until
 	n.aliases[record.target] = struct{}{}
 	n.expires.include(until)
