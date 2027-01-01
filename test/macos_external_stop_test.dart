@@ -1664,21 +1664,38 @@ void _tests() {
     h.app.dispose();
   });
 
-  testWidgets('a block that macOS holds without a session is named by the '
-      'diagnostic', (tester) async {
-    // A start that failed under the kill switch: the runner reports the
-    // block, and no session.
+  testWidgets('the diagnostic names a block without a session on Windows only', (
+    tester,
+  ) async {
     final h = await _start(standby: true, automaticReconnect: false);
+    final macOS = PlatformFeatures.isMacOS;
+    if (macOS) {
+      // A start that failed under the kill switch: no session answers its
+      // rule, and nothing confirms that macOS blocks.
+      h.wireGuard
+        ..protectionActive = false
+        ..blockedWithoutSession = true;
+      await _elapse(tester, const Duration(seconds: 5));
+      expect(h.app.vpnStatus, VpnStatus.error);
+      expect(h.app.requiresExplicitDisconnect, isTrue);
+    }
+    // The runner then sends an empty snapshot: only the setting of the
+    // window is added to it, under its own name on macOS.
     h.app.diagnosticResults = {
       'runtime': {'presence': 'absent'},
-      'snapshot': {'kill_switch_requested': true},
+      'snapshot': {
+        if (macOS)
+          'local_kill_switch_requested': true
+        else
+          'kill_switch_requested': true,
+      },
       'checks': [
         {'id': 'kill_switch', 'result': 'skipped'},
       ],
     };
     expect(
       h.app.diagnosticChecks.single.note,
-      'Trafic bloqué par le kill switch',
+      macOS ? isNull : 'Trafic bloqué par le kill switch',
     );
     h.app.dispose();
   });

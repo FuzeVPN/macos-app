@@ -706,18 +706,10 @@ extension AppDiagnostics on AppController {
     // Skipping a probe under a partial or uncertain policy cannot establish
     // a full block. Use the evidence collected with this diagnostic, even
     // when the live connection has changed since the measurement.
-    // When the runtime is absent, _protectionHeld already requires a
-    // separately confirmed native block. Never override a negative check.
-    final confirmedWithoutRuntime =
-        presence == 'absent' &&
-        snapshot is Map &&
-        snapshot['kill_switch_requested'] == true &&
-        snapshot['kill_switch_verified'] == null &&
-        snapshot['traffic_blocked'] == null;
     final blockingConfirmed =
         protectionHeld &&
         !killSwitchOff &&
-        (!PlatformFeatures.isMacOS || verifiedPlan || confirmedWithoutRuntime);
+        (!PlatformFeatures.isMacOS || verifiedPlan);
     return checks
         .map((check) {
           final measuredAt = check.id == 'api_reachability'

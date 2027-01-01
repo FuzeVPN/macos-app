@@ -842,8 +842,8 @@ void main() {
           'tunnel_connection': null,
           'connectivity': requested ? 'Trafic bloqué par le kill switch' : null,
         });
-        // macOS holds nothing without a session, unless the native state
-        // says so (test/macos_external_stop_test.dart).
+        // Without a session, nothing confirms a block on macOS, even under
+        // the rule of the kill switch (test/macos_external_stop_test.dart).
         withHostPlatform(HostPlatform.macos);
         expect(
           {for (final check in app.diagnosticChecks) check.id: check.note},
