@@ -136,6 +136,10 @@ gh run watch "$run_id" --exit-status
 test "$(gh run view "$run_id" --json headSha --jq .headSha)" = "$(git rev-parse HEAD)"
 ```
 
+The CodeQL analysis of the Swift code only runs every week and by hand, and has
+never completed yet. Start it with `gh workflow run codeql.yml --ref main`, read
+its result, and start it again if GitHub had no free Mac.
+
 Then tag it:
 
 ```sh
