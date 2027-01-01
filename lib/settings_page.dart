@@ -408,7 +408,8 @@ class _SettingsPageState extends State<_SettingsPage> {
               ),
             ),
           // Only show how to allow LAN traffic when it is not already
-          // exempt. macOS does not route DHCP through the tunnel.
+          // exempt. macOS does not route DHCP through the tunnel: its text
+          // says nothing about the addresses of virtual machines.
           if (switch (controller.splitTunnel.effectiveMode) {
             'include' => false,
             'exclude' => !controller.splitTunnel.exemptsLocalAddresses(
@@ -422,10 +423,15 @@ class _SettingsPageState extends State<_SettingsPage> {
               child: Text(
                 PlatformFeatures.isMacOS
                     ? [
-                        'Tunnel fractionné',
-                        'Exclure du VPN',
-                        'Accès au réseau local',
-                      ].map(context.tr).join(' › ')
+                        context.tr(
+                          'Connecté, le réseau local (imprimantes, NAS) est injoignable. Pour y accéder :',
+                        ),
+                        [
+                          'Tunnel fractionné',
+                          'Exclure du VPN',
+                          'Accès au réseau local',
+                        ].map(context.tr).join(' › '),
+                      ].join('\n')
                     : context.tr(
                         'Connecté, le réseau local (imprimantes, NAS, machines virtuelles) est injoignable et les nouvelles machines virtuelles ou appareils partagés n’obtiennent pas d’adresse. Pour y accéder, utilisez le tunnel fractionné en mode exclusion avec « Accès au réseau local ».',
                       ),

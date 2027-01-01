@@ -95,9 +95,9 @@ pages (December 2026):
   settings and select **Stop usage when budget limit is reached**
   ([budgets](https://docs.github.com/en/billing/how-tos/set-up-budgets)).
 
-Durations measured in December 2026, and what they would cost. These
-measurements predate the second race-detector pass and the native Intel
-engine check.
+Durations measured in December 2026, and for CodeQL (Go) also in January 2027,
+and what they would cost. Those of the Go engine predate the second
+race-detector pass and the native Intel engine check.
 
 | Job | Runner | Minutes | Cost |
 | --- | --- | --- | --- |
@@ -107,8 +107,10 @@ engine check.
 | Go engine (arm64) | `macos-15` | 2 | $0.12 |
 | Go engine (amd64) | `macos-15-intel` | 6 to 10 | $0.37 to $0.62 |
 | CodeQL (C code and workflows) | `ubuntu-latest` | 6 to 15 | $0.04 to $0.09 |
-| CodeQL (Go), CodeQL (Swift), Known vulnerabilities | `macos-15` | not measured yet | |
-| Release, both jobs | `macos-15` | not measured yet | |
+| CodeQL (Go) | `macos-15` | 6 to 8 | $0.37 to $0.50 |
+| CodeQL (Swift) | `macos-15` | not measured yet | |
+| Known vulnerabilities | `macos-15` | 1 | $0.06 |
+| Release, both jobs (Apple's notarization takes most of the difference) | `macos-15` | 14 to 43 | $0.87 to $2.67 |
 
 | Event in a private repository | macOS minutes | Cost |
 | --- | --- | --- |

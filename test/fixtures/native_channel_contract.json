@@ -709,6 +709,7 @@
           "extension_restart_required",
           "openvpn_auth_failed",
           "openvpn_client_halted",
+          "storage_failure",
           "vpn_permission_denied"
         ],
         "dartErrorMapping": "openvpn"

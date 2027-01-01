@@ -650,7 +650,7 @@ void main() {
         (
           'private func admitNewSession(',
           'self.refusalOfResume(manager)',
-          'manager.connection.fetchLastDisconnectError',
+          'self.environment.startFailure(manager)',
         ),
         (
           'func reconnect(',

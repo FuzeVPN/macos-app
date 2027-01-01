@@ -855,6 +855,33 @@ void main() {
       expect(disk, isEmpty);
     });
 
+    test('the session of a refused sign-in is ended at once, and never joins '
+        'the sign-outs that wait', () async {
+      storeRenewable(
+        _pair(_access1, _refresh1, now.add(const Duration(hours: 1))),
+      );
+      api.logoutFailure = const SocketException('unreachable');
+      final sessions = renewal();
+      await sessions.signOut();
+      final waiting = Map.of(disk);
+      expect(waiting.keys, [SessionRevocationStore.key]);
+
+      // No request of the service ends a token of another form.
+      await sessions.discard('another-form-of-token');
+      expect(api.sent, isEmpty);
+
+      api.answers.add(const SocketException('unreachable'));
+      await sessions.discard(_access2);
+      expect(api.sent.single.token, _access2);
+      expect(disk, waiting);
+
+      api.logoutFailure = null;
+      api.answers.add(_pair(_access1, _refresh2, now));
+      await sessions.discard(_access2);
+      expect(api.logouts, [_refresh1, _refresh2]);
+      expect(disk, waiting);
+    });
+
     test('a definitive refusal is not retried', () async {
       storeRenewable(
         _pair(_access1, _refresh1, now.add(const Duration(hours: 1))),

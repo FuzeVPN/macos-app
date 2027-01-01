@@ -444,7 +444,11 @@ enum IdentityStore {
 
     private enum AmneziaWgRecord {
         case missing
+        /// Its key may still be whole: the Keychain refused the read, or a
+        /// later version of the application wrote it.
         case unreadable
+        /// No account can use it any more.
+        case damaged
         case found(account: String, privateKey: String?)
     }
 
@@ -456,28 +460,33 @@ enum IdentityStore {
             return .unreadable
         case .found(var data):
             defer { IdentityKeychain.wipe(&data) }
-            guard let object = jsonObject(data), isVersionOne(object),
-                  let account = object["account"] as? String else { return .unreadable }
+            guard let object = jsonObject(data) else { return .damaged }
+            guard isVersionOne(object) else { return .unreadable }
+            guard let account = recordAccount(data, in: amneziaWgIdentityItem) else { return .damaged }
             return .found(account: account, privateKey: object["privateKey"] as? String)
         }
     }
 
     /// AmneziaWgIdentity of wireguard_tunnel.cpp. Returns the private and
     /// public keys for `account`; with `create`, and only while no AmneziaWG
-    /// engine runs, replaces a missing identity or another account's
-    /// identity, which is kept for its return (deleting the saved profile
-    /// first). nil means `key_unavailable`.
+    /// engine runs, replaces a missing or damaged identity or another
+    /// account's identity, which is kept for its return (deleting the saved
+    /// profile first). nil means `key_unavailable`.
     static func amneziaWgIdentity(
         account: String,
         create: Bool,
         engineRunning: Bool,
         items: IdentityItems = IdentityItems()
     ) -> (privateKey: String, publicKey: String)? {
-        if create, !engineRunning,
-           switchItem(amneziaWgIdentityItem, to: account, items: items) != nil { return nil }
+        if create, !engineRunning {
+            // Out of the way, so that the key kept for `account` comes back.
+            if case .damaged = readAmneziaWgRecord(items: items),
+               items.delete(amneziaWgIdentityItem) != errSecSuccess { return nil }
+            if switchItem(amneziaWgIdentityItem, to: account, items: items) != nil { return nil }
+        }
         let record = readAmneziaWgRecord(items: items)
         switch record {
-        case .unreadable:
+        case .unreadable, .damaged:
             return nil
         case .found(let stored, let privateKey):
             guard FuzeValidation.isAccountID(stored) else { return nil }
@@ -500,7 +509,8 @@ enum IdentityStore {
     }
 
     /// ResetAmneziaWgIdentity: with an account, another account's identity is
-    /// left unchanged (success). Deletes the profile and the identity.
+    /// left unchanged (success), and so is one that may still be whole
+    /// (failure). Deletes the profile and the identity.
     static func resetAmneziaWg(account: String?, items: IdentityItems = IdentityItems()) -> Bool {
         if let account = account {
             switch readAmneziaWgRecord(items: items) {
@@ -508,7 +518,7 @@ enum IdentityStore {
                 return false
             case .found(let stored, _):
                 if stored != account { return true }
-            case .missing:
+            case .missing, .damaged:
                 break
             }
         }

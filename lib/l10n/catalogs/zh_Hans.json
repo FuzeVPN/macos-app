@@ -908,6 +908,7 @@
   "Connecté, le DNS hors du tunnel est toujours bloqué. Ce réglage demande aussi aux serveurs OpenVPN de bloquer le DNS hors du tunnel.": "连接后，隧道外的 DNS 始终被阻止。此设置还会要求 OpenVPN 服务器阻止隧道外的 DNS。",
   "Connecté, tout le trafic UDP et TCP hors du tunnel est bloqué, WebRTC compris, que ce réglage soit activé ou non.": "连接后，无论此设置是否开启，隧道外的所有 UDP 和 TCP 流量（包括 WebRTC）都会被阻止。",
   "Connecté, le réseau local (imprimantes, NAS, machines virtuelles) est injoignable et les nouvelles machines virtuelles ou appareils partagés n’obtiennent pas d’adresse. Pour y accéder, utilisez le tunnel fractionné en mode exclusion avec « Accès au réseau local ».": "连接后，本地网络（打印机、NAS、虚拟机）无法访问，新的虚拟机或共享设备也无法获得地址。如需访问，请在排除模式下使用拆分隧道并启用“本地网络访问”。",
+  "Connecté, le réseau local (imprimantes, NAS) est injoignable. Pour y accéder :": "连接后，本地网络（打印机、NAS）无法访问。如需访问：",
   "Seules les adresses de la liste passent par le VPN, et jamais en dehors, même sans kill switch. Le reste utilise votre connexion habituelle. Si l’emplacement ne transporte pas l’IPv6, les plages IPv6 de la liste restent bloquées.": "只有列表中的地址通过 VPN，且即使没有 Kill switch 也绝不会在 VPN 之外传输。其余流量使用您平常的连接。如果该位置不支持 IPv6，列表中的 IPv6 范围将保持被阻止。",
   "Les plages IPv6 de la liste restent bloquées tant que le VPN est connecté.": "VPN 连接期间，列表中的 IPv6 范围保持被阻止。",
   "La connexion VPN s’est interrompue. Sans kill switch, votre trafic n’est plus protégé par le VPN.": "VPN 连接已中断。没有 Kill switch，您的流量不再受 VPN 保护。",

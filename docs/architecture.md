@@ -72,6 +72,13 @@ If both items are unavailable and the server cannot be reached, an unrecorded
 request survives only while the application is running. Local sign-out still
 requires removal of the local session.
 
+When another account signs in on macOS while the VPN of the first one is still
+in place, the service has already opened a session before the application asks
+to disconnect first. The application asks the service once to end it, and never
+stores its token. If that request fails, or if a sign-in is given up for another
+reason before its token is stored, such as an account that could not be read,
+the session stays open on the service until it expires.
+
 ## One provider session
 
 The application never applies network settings itself. `TunnelController`
@@ -347,10 +354,11 @@ cleanup. The application reports the original local error in all cases.
 
 At launch, unless the user uninstalled the extension, and before the first
 prepare or connect, the application submits
-`OSSystemExtensionRequest.activationRequest`; a newer bundled version replaces
-the active one. It asks again after a session that did not start and gave no
-reason, because the user may have turned the extension off in System Settings
-meanwhile; an extension that is still enabled is kept. Cancelling a connection
+`OSSystemExtensionRequest.activationRequest`; a bundled extension with another
+version or build number, even an older one, replaces the active one. It asks
+again after a session that did not start and gave no reason, because the user
+may have turned the extension off in System Settings meanwhile; an extension
+that is still enabled is kept. Cancelling a connection
 leaves that wait at once, whatever macOS is doing, so that a **Disconnect** can
 run. Activation requires the application to run from `/Applications` and the
 user's approval in System Settings. A preparation or a connection can therefore
@@ -457,7 +465,9 @@ menu, following the macOS convention, and the icon can be hidden from the
 settings. macOS does not tell an application that its icon has no room in the
 menu bar, for example behind the notch of a MacBook: the red button then hides
 the window to an icon that cannot be seen. Opening FuzeVPN again (Applications,
-Spotlight) shows the window.
+Spotlight) shows the window. Whether macOS tells it that the icon was turned off
+in **System Settings → Menu Bar** (macOS 26 and later) is not checked yet (see
+the [port status](porting-status.md#10-window-menus-and-notifications)).
 
 ## Accounts, devices and sign-in
 

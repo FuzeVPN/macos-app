@@ -60,7 +60,8 @@ On macOS, `PlatformFeatures.adaptWording` adapts a text when it is rendered:
 
 Texts that exist only on macOS (network extension approval, the Applications
 folder, menu bar icon, releases page, local-only diagnostic reports, network
-extension removal) are ordinary catalog keys, translated in every catalog.
+extension removal, local network out of reach) are ordinary catalog keys,
+translated in every catalog.
 Their wording follows the names of the macOS interface in each language, for
 example **System Settings → General → Login Items & Extensions**.
 

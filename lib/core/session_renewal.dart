@@ -389,6 +389,13 @@ class SessionRenewal {
     });
   }
 
+  /// Ends the session of a refused sign-in, whose [token] was never stored.
+  /// Asked once: nothing is kept for a later attempt.
+  Future<void> discard(String token) async {
+    if (!isApiToken(token) || _upgradeClosed) return;
+    await _revoke(PendingRevocation.classic(token, _requestId()));
+  }
+
   /// Sends again the sign-outs the server has not confirmed. At most once
   /// per [revocationRetryPause] unless [force]; never throws.
   Future<void> replayRevocations({bool force = false}) {

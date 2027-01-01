@@ -663,6 +663,9 @@ extension AccountSessionFlow on AppController {
       // tunnel or a command meanwhile, and no await separates this check
       // from the native request.
       if (blockedByVpn()) {
+        if (PlatformFeatures.isMacOS) {
+          unawaited(_safe(_sessions.discard(session.accessToken)));
+        }
         errorMessage = AppController._disconnectBeforeSignInMessage;
         _notify();
         return false;

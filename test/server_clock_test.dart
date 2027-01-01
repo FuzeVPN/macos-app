@@ -7,12 +7,15 @@ import 'package:fuzevpn_macos/core/api_client.dart';
 
 const _fixture = 'test/fixtures/tls-trust';
 
-Future<ApiClient> _tlsClient(DateTime Function() clock) async {
+Future<ApiClient> _tlsClient(
+  DateTime Function() clock, {
+  String certificate = 'server-certificate.pem',
+}) async {
   final server = await HttpServer.bindSecure(
     InternetAddress.loopbackIPv4,
     0,
     SecurityContext()
-      ..useCertificateChain('$_fixture/server-certificate.pem')
+      ..useCertificateChain('$_fixture/$certificate')
       ..usePrivateKey('$_fixture/server-private-key.pem'),
   );
   addTearDown(() => server.close(force: true));
@@ -44,6 +47,17 @@ void main() {
 
   test('a certificate refused within its dates says nothing of them', () async {
     final api = await _tlsClient(() => DateTime.utc(2026, 12, 23));
+    await expectLater(api.locations(), throwsA(isA<HandshakeException>()));
+    expect(api.clockLooksWrong, isFalse);
+  });
+
+  test('the expired certificate of a captive portal says nothing of the '
+      'date', () async {
+    // Made by the box itself, and out of date since 2021.
+    final api = await _tlsClient(
+      () => DateTime.utc(2026, 12, 23),
+      certificate: 'expired-portal-certificate.pem',
+    );
     await expectLater(api.locations(), throwsA(isA<HandshakeException>()));
     expect(api.clockLooksWrong, isFalse);
   });

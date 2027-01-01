@@ -932,6 +932,7 @@ struct TunnelEnvironment {
         SystemExtensionActivator.shared.deactivate(completion: $0)
     }
     var isRemoved: () -> Bool = { SystemExtensionActivator.shared.isRemoved }
+    var extensionActivated: () -> Bool = { SystemExtensionActivator.shared.state == .activated }
     var defaults = UserDefaults.standard
 }
 
@@ -1312,7 +1313,7 @@ final class TunnelController {
         }
         operationRunning = true
         operationKind = .other
-        extensionActivatedBeforeOperation = SystemExtensionActivator.shared.state == .activated
+        extensionActivatedBeforeOperation = environment.extensionActivated()
         let operation = operations.removeFirst()
         var finished = false
         operation { [weak self] in
@@ -1568,7 +1569,7 @@ final class TunnelController {
                 return
             }
             let expected = Self.profileIdentity(manager)
-            manager.connection.fetchLastDisconnectError { error in
+            self.environment.startFailure(manager) { error in
                 DispatchQueue.main.async {
                     guard self.manager.map(Self.profileIdentity) == expected else {
                         completion(TunnelError("connection_cancelled"))
@@ -2943,7 +2944,7 @@ final class TunnelController {
         let notice = sessions.note(status)
         // Once activated, the extension is not replaced again; an operation
         // that began before that may have replaced it.
-        let extensionKept = SystemExtensionActivator.shared.state == .activated &&
+        let extensionKept = environment.extensionActivated() &&
             (!operationRunning || extensionActivatedBeforeOperation)
         if status == .connected || status == .reasserting {
             startFailedUnderRule = false
@@ -2971,7 +2972,7 @@ final class TunnelController {
         let restarts = manager.isOnDemandEnabled && manager.isEnabled
         let expected = Self.profileIdentity(manager)
         refusalChecks += 1
-        manager.connection.fetchLastDisconnectError { error in
+        environment.startFailure(manager) { error in
             DispatchQueue.main.async {
                 self.refusalChecks -= 1
                 let refused = TunnelError(systemError: error)?.code == RestorePolicy.stoppedOutsideApp
@@ -2982,7 +2983,7 @@ final class TunnelController {
                 ) else { return }
                 if error == nil {
                     guard extensionKept, !TunnelController.isRunning(self.vpnStatus),
-                          SystemExtensionActivator.shared.state == .activated else { return }
+                          self.environment.extensionActivated() else { return }
                     self.noteExternalStop("user_stop")
                 } else if self.vpnStatus != .connected && self.vpnStatus != .reasserting {
                     // Definitive, even while on-demand already tries again.
@@ -3649,8 +3650,10 @@ final class TunnelController {
     /// it (RestorePolicy.isAbandoned), and a session that is up after all is
     /// stopped. The next prepare or connect saves the configuration again.
     /// Not for a resume, which goes on trying and which a release would
-    /// refuse, nor for a cancelled start whose session is already coming up:
-    /// the kill switch then holds it.
+    /// refuse. One that startOnce stopped because it took too long no longer
+    /// counts as a resume (stopSession): it is given up like a first start,
+    /// and the next attempt may start again. Nor for a cancelled start whose
+    /// session is already coming up: the kill switch then holds it.
     private func retireFailedStart(
         _ manager: NETunnelProviderManager,
         error: TunnelError,

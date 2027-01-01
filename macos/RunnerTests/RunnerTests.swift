@@ -9,6 +9,7 @@
 // extension nor a VPN configuration.
 
 import AppKit
+import CryptoKit
 import Foundation
 import NetworkExtension
 import ServiceManagement
@@ -2181,6 +2182,40 @@ final class RunnerTests: XCTestCase {
         XCTAssertNil(try IdentityStore.openVpnForCsr(renew: true, items: items).get())
     }
 
+    /// The request is encoded by hand (CSRBuilder): these bytes are those of
+    /// OpenSSL 3.5, for a key pair made for this test, whose private key was
+    /// not kept:
+    ///   openssl ecparam -name prime256v1 -genkey -noout -out key.pem
+    ///   openssl pkey -in key.pem -pubout -outform DER | tail -c 65 | openssl base64
+    ///   openssl req -new -key key.pem -subj "/CN=FuzeVPN macOS" -outform DER |
+    ///     tail -c +4 | head -c 124 | openssl base64
+    func testTheOpenVpnCertificateRequestIsTheOneOfOpenSSL() throws {
+        let point = try XCTUnwrap(Data(base64Encoded:
+            "BGTZOM4FQR3UmwyYt/1S0/fJFDJ8QAHAH4itq5jocvVoyUvjjAezPMQUlLLeFFADjwoRRx/TfcjIy/szD8xP0Hw="))
+        let fixed = try P256.Signing.PublicKey(x963Representation: point)
+        XCTAssertEqual(
+            Data(CSRBuilder.certificationRequestInfo(publicKey: fixed, commonName: CSRBuilder.commonName))
+                .base64EncodedString(),
+            "MHoCAQAwGDEWMBQGA1UEAwwNRnV6ZVZQTiBtYWNPUzBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABGTZOM4FQR3U" +
+                "mwyYt/1S0/fJFDJ8QAHAH4itq5jocvVoyUvjjAezPMQUlLLeFFADjwoRRx/TfcjIy/szD8xP0HygAA==")
+
+        let identity = try CSRBuilder.makeIdentity()
+        let key = try P256.Signing.PrivateKey(pemRepresentation: identity.privateKeyPem).publicKey
+        let blocks = PEMText.decodeAll(identity.csrPem, label: "CERTIFICATE REQUEST")
+        XCTAssertEqual(blocks.count, 1)
+        let request = try [UInt8](XCTUnwrap(blocks.first))
+        // The same part for this key, ecdsa-with-SHA256, and the signature in
+        // a BIT STRING without unused bits.
+        let header: [UInt8] = [0x30, 0x81, UInt8(truncatingIfNeeded: request.count - 3)]
+        let info = CSRBuilder.certificationRequestInfo(publicKey: key, commonName: CSRBuilder.commonName)
+        let algorithm: [UInt8] = [0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+        let signature = [UInt8](request.dropFirst(header.count + info.count + algorithm.count + 3))
+        let bits: [UInt8] = [0x03, UInt8(truncatingIfNeeded: signature.count + 1), 0x00]
+        XCTAssertEqual(request, header + info + algorithm + bits + signature)
+        let read = try P256.Signing.ECDSASignature(derRepresentation: signature)
+        XCTAssertTrue(key.isValidSignature(read, for: Data(info)))
+    }
+
     func testOwnerChangeBeforeProfileDeletionDoesNotReachTheEngine() throws {
         let manager = NETunnelProviderManager()
         let configuration = NETunnelProviderProtocol()
@@ -2673,6 +2708,91 @@ final class RunnerTests: XCTestCase {
             return
         }
         XCTAssertEqual(error.code, "storage_failure")
+    }
+
+    /// The key may still be whole: no new one takes its place, and a reset
+    /// for an account deletes nothing.
+    func testAnAmneziaWgKeyThatCannotBeReadIsNotReplaced() throws {
+        let item = IdentityStore.amneziaWgIdentityItem
+        let record = try XCTUnwrap(identityRecords(of: "account-a")[item])
+        var later = try XCTUnwrap(JSONSerialization.jsonObject(with: record) as? [String: Any])
+        later["v"] = 2
+        let answers: [(String, IdentityKeychain.ReadResult)] = [
+            ("Keychain error", .failure(errSecInteractionNotAllowed)),
+            ("later version", .found(try JSONSerialization.data(withJSONObject: later))),
+        ]
+        for (label, answer) in answers {
+            for account in ["account-a", "account-b"] {
+                var changed: [String] = []
+                let items = IdentityItems(
+                    read: { $0 == item ? answer : .missing },
+                    write: { item, _ in
+                        changed.append(item)
+                        return errSecSuccess
+                    },
+                    delete: { item in
+                        changed.append(item)
+                        return errSecSuccess
+                    }
+                )
+                let keys = IdentityStore.amneziaWgIdentity(
+                    account: account, create: true, engineRunning: false, items: items)
+                XCTAssertNil(keys?.publicKey, label)
+                XCTAssertFalse(IdentityStore.resetAmneziaWg(account: account, items: items), label)
+                XCTAssertEqual(changed, [], label)
+            }
+        }
+    }
+
+    /// No account can use it any more: a new identity or a reset goes over
+    /// it, and every other key stays.
+    func testADamagedAmneziaWgKeyIsReplaced() throws {
+        let item = IdentityStore.amneziaWgIdentityItem
+        let keptFirst = IdentityStore.keptItem(item, of: "account-a")
+        let keptSecond = IdentityStore.keptItem(item, of: "account-b")
+        let first = try XCTUnwrap(identityRecords(of: "account-a")[item])
+        let second = try XCTUnwrap(identityRecords(of: "account-b")[item])
+        var broken = try XCTUnwrap(JSONSerialization.jsonObject(with: first) as? [String: Any])
+        broken["privateKey"] = "damaged"
+        for damaged in [Data("damaged".utf8), try JSONSerialization.data(withJSONObject: broken)] {
+            var stored = [item: damaged, keptSecond: second]
+            let items = IdentityItems(
+                read: { item in
+                    guard let data = stored[item] else { return .missing }
+                    return .found(data)
+                },
+                write: { item, data in
+                    stored[item] = data
+                    return errSecSuccess
+                },
+                delete: { item in
+                    stored.removeValue(forKey: item)
+                    return errSecSuccess
+                }
+            )
+            func publicKey(create: Bool = true, engineRunning: Bool = false) -> String? {
+                IdentityStore.amneziaWgIdentity(
+                    account: "account-a", create: create, engineRunning: engineRunning, items: items
+                )?.publicKey
+            }
+
+            // Only when a new identity is asked for, and nothing runs.
+            XCTAssertNil(publicKey(create: false))
+            XCTAssertNil(publicKey(engineRunning: true))
+            XCTAssertEqual(stored, [item: damaged, keptSecond: second])
+            let created = try XCTUnwrap(publicKey())
+            XCTAssertEqual(publicKey(create: false), created)
+            XCTAssertEqual(stored[keptSecond], second)
+
+            // The key kept for the account comes before a new one.
+            stored = [item: damaged, keptFirst: first, keptSecond: second]
+            XCTAssertNotNil(publicKey())
+            XCTAssertEqual(stored, [item: first, keptSecond: second])
+
+            stored = [item: damaged, keptSecond: second]
+            XCTAssertTrue(IdentityStore.resetAmneziaWg(account: "account-a", items: items))
+            XCTAssertEqual(stored, [keptSecond: second])
+        }
     }
 
     func testADamagedIdentityStaysForItsReader() {
@@ -3436,6 +3556,200 @@ extension RunnerTests {
         }
         wait(for: [refused], timeout: 3)
         XCTAssertEqual(fixture.saves + fixture.stops + fixture.starts + fixture.requests.count, 0)
+    }
+
+    private func controllerTold(
+        _ session: TunnelSessionStatus, by fixture: RunnerSessionFixture
+    ) throws -> TunnelController {
+        let answer = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(session))
+        return fixture.controller { environment in
+            environment.send = { _, done in done(.success(answer)) }
+        }
+    }
+
+    /// The window says that all the traffic is blocked, or that a part leaves
+    /// directly, from these fields.
+    func testTheWindowIsToldOnlyTheProtectionThatTheExtensionConfirmed() throws {
+        func applied(_ splitMode: String, exceptions: Bool, verified: Bool) -> TunnelAppliedProtection {
+            TunnelAppliedProtection(
+                splitMode: splitMode, hasRouteExceptions: exceptions, killSwitchVerified: verified)
+        }
+        let full = applied("off", exceptions: false, verified: true)
+        let direct = applied("exclude", exceptions: true, verified: true)
+        let failed = applied("off", exceptions: false, verified: false)
+        // The session, then the route exceptions (nil: unknown) and the kill
+        // switch that are reported.
+        let cases: [(
+            label: String, status: NEVPNStatus, phase: TunnelPhase, engine: Bool, killSwitch: Bool,
+            applied: TunnelAppliedProtection?, exceptions: Bool?, verified: Bool
+        )] = [
+            ("standby", .connected, .standby, false, true, full, false, true),
+            ("standby with direct routes", .connected, .standby, false, true, direct, true, true),
+            ("standby not confirmed", .connected, .standby, false, true, failed, false, false),
+            ("standby without the kill switch", .connected, .standby, false, false, full, false, false),
+            ("no plan yet", .connected, .standby, false, true, nil, nil, false),
+            ("standby whose engine still runs", .connected, .standby, true, true, full, nil, false),
+            ("starting", .connecting, .standby, false, true, full, nil, false),
+            ("tunnel", .connected, .tunnel, true, true, full, false, true),
+            ("tunnel with direct routes", .connected, .tunnel, true, true, direct, true, true),
+            ("tunnel whose engine has stopped", .connected, .tunnel, false, true, full, nil, false),
+        ]
+        for entry in cases {
+            let fixture = try RunnerSessionFixture(killSwitch: true)
+            fixture.status = entry.status
+            let session = TunnelSessionStatus(
+                owner: .wireguard, phase: entry.phase, killSwitch: entry.killSwitch, ipv4Only: false,
+                engineRunning: entry.engine, connectInFlight: false, sessionGeneration: "displayed",
+                appliedProtection: entry.applied)
+            let controller = try controllerTold(session, by: fixture)
+            let read = expectation(description: entry.label)
+            controller.networkProtectionStatus(family: .wireguard) { result in
+                let state = try? result.get()
+                let known = entry.exceptions != nil
+                XCTAssertEqual(state?["active"]?.boolValue, true, entry.label)
+                XCTAssertEqual(state?["hasRouteExceptions"]?.boolValue, entry.exceptions, entry.label)
+                XCTAssertEqual(state?["killSwitchVerified"]?.boolValue, entry.verified, entry.label)
+                XCTAssertEqual(
+                    state?["appliedSplitMode"]?.stringValue, known ? entry.applied?.splitMode : nil, entry.label)
+                XCTAssertEqual(state?["appliedIpv4Only"]?.boolValue, known ? false : nil, entry.label)
+                read.fulfill()
+            }
+            wait(for: [read], timeout: 5)
+        }
+    }
+
+    /// A WireGuard server that never answered is not connected. OpenVPN is up
+    /// only once its server answered, and then says when it no longer does.
+    func testOnlyATunnelWhoseServerAnswersIsConnected() throws {
+        let cases: [(owner: TunnelOwner, phase: TunnelPhase, peerHealthy: Bool?, connected: Bool)] = [
+            (.wireguard, .tunnel, true, true),
+            (.wireguard, .tunnel, false, false),
+            (.wireguard, .tunnel, nil, false),
+            (.wireguard, .standby, true, false),
+            (.openvpn, .tunnel, true, true),
+            (.openvpn, .tunnel, false, false),
+            (.openvpn, .tunnel, nil, true),
+        ]
+        for entry in cases {
+            let fixture = try RunnerSessionFixture()
+            let session = TunnelSessionStatus(
+                owner: entry.owner, phase: entry.phase, killSwitch: false, ipv4Only: false,
+                engineRunning: entry.phase == .tunnel, peerHealthy: entry.peerHealthy, connectInFlight: false)
+            let controller = try controllerTold(session, by: fixture)
+            let read = expectation(description: "\(entry)")
+            controller.isConnected(family: TunnelFamily.of(entry.owner)) { result in
+                XCTAssertEqual(try? result.get(), entry.connected, "\(entry)")
+                read.fulfill()
+            }
+            wait(for: [read], timeout: 5)
+        }
+    }
+
+    /// What the window reads.
+    private func protectionState(_ controller: TunnelController) -> [String: JSONValue]? {
+        let read = expectation(description: "status read")
+        var state: [String: JSONValue]?
+        controller.networkProtectionStatus(family: .wireguard) { result in
+            state = try? result.get()
+            read.fulfill()
+        }
+        wait(for: [read], timeout: 5)
+        return state
+    }
+
+    /// Posts what macOS announces, and waits until the controller has read
+    /// what it reads then (`answered`) and has saved the release that a stop
+    /// owes.
+    private func announce(
+        _ notification: Notification.Name, to controller: TunnelController, answered: XCTestExpectation
+    ) {
+        // Saving the release reads the preferences again.
+        answered.assertForOverFulfill = false
+        NotificationCenter.default.post(name: notification, object: nil)
+        wait(for: [answered], timeout: 5)
+        let drained = expectation(description: "operations done")
+        XCTAssertTrue(controller.enqueue { done in done(); drained.fulfill() })
+        wait(for: [drained], timeout: 5)
+    }
+
+    /// In System Settings, or by another VPN that takes its place. The rule
+    /// and includeAllNetworks must not go on blocking the network then.
+    func testAConfigurationChangedOutsideTheApplicationIsAStop() throws {
+        for change in ["none", "disabled", "rule off", "removed"] {
+            let fixture = try RunnerSessionFixture(killSwitch: true)
+            let controller = fixture.controller(observeChanges: true) { environment in
+                // The end of the session alone says nothing here.
+                environment.extensionActivated = { false }
+            }
+            XCTAssertEqual(protectionState(controller)?["active"]?.boolValue, true, change)
+            // Every read of the preferences makes new objects.
+            let next = NETunnelProviderManager()
+            next.protocolConfiguration = fixture.manager.protocolConfiguration?.copy() as? NEVPNProtocol
+            next.isEnabled = change != "disabled"
+            next.onDemandRules = fixture.manager.onDemandRules
+            next.isOnDemandEnabled = change != "rule off"
+            fixture.manager = next
+            fixture.installed = change != "removed"
+            fixture.status = .disconnected
+            let answered = expectation(description: change)
+            fixture.afterRead = { _ in answered.fulfill() }
+            announce(.NEVPNConfigurationChange, to: controller, answered: answered)
+
+            let state = protectionState(controller)
+            XCTAssertEqual(state?["active"]?.boolValue, false, change)
+            XCTAssertEqual(state?["stoppedOutsideApp"]?.boolValue, change != "none", change)
+            let released = ["disabled", "rule off"].contains(change)
+            XCTAssertEqual(fixture.saves, released ? 1 : 0, change)
+            XCTAssertEqual(next.isOnDemandEnabled, !released, change)
+            XCTAssertEqual(next.protocolConfiguration?.includeAllNetworks, !released, change)
+            XCTAssertEqual(fixture.starts + fixture.stops + fixture.requests.count, 0, change)
+        }
+    }
+
+    /// A session that ends without an error was stopped by the user, unless
+    /// the rule restarts it, or the extension is being replaced: an update
+    /// ends the session in the same way.
+    func testOnlyAnEndThatTheUserCausedIsAStop() throws {
+        let refusal = TunnelError(RestorePolicy.stoppedOutsideApp).nsError
+        // Whether the extension is activated at the end, then once the error
+        // is read.
+        let cases: [(
+            label: String, killSwitch: Bool, before: NEVPNStatus, error: NSError?,
+            atTheEnd: Bool, atTheAnswer: Bool, stop: Bool
+        )] = [
+            ("stopped by the user", false, .connected, nil, true, true, true),
+            ("extension being replaced", false, .connected, nil, false, false, false),
+            ("extension replaced meanwhile", false, .connected, nil, false, true, false),
+            ("replacement just begun", false, .connected, nil, true, false, false),
+            ("restarted by the rule", true, .connected, nil, true, true, false),
+            ("restart refused by the extension", true, .connecting, refusal, true, true, true),
+        ]
+        for entry in cases {
+            let fixture = try RunnerSessionFixture(killSwitch: entry.killSwitch)
+            fixture.status = entry.before
+            var activated = true
+            let answered = expectation(description: entry.label)
+            let controller = fixture.controller(observeChanges: true) { environment in
+                environment.extensionActivated = { activated }
+                environment.startFailure = { _, done in
+                    activated = entry.atTheAnswer
+                    done(entry.error)
+                    // The controller handles it in the next turn.
+                    DispatchQueue.main.async { answered.fulfill() }
+                }
+            }
+            XCTAssertEqual(protectionState(controller)?["active"]?.boolValue, true, entry.label)
+            fixture.status = .disconnected
+            activated = entry.atTheEnd
+            announce(.NEVPNStatusDidChange, to: controller, answered: answered)
+
+            let state = protectionState(controller)
+            XCTAssertEqual(state?["active"]?.boolValue, false, entry.label)
+            XCTAssertEqual(state?["stoppedOutsideApp"]?.boolValue, entry.stop, entry.label)
+            XCTAssertEqual(fixture.saves, entry.stop ? 1 : 0, entry.label)
+            XCTAssertEqual(fixture.manager.isOnDemandEnabled, entry.killSwitch && !entry.stop, entry.label)
+            XCTAssertEqual(fixture.starts + fixture.stops + fixture.requests.count, 0, entry.label)
+        }
     }
 
     func testAutomaticWriteCannotUseAnotherConfigurationOnSuccessfulReload() throws {

@@ -241,9 +241,17 @@ func (pair *pairedTunnel) answerSolicitation(t *testing.T) tunnelStatus {
 	if code != codeOK || before.lastHandshake == 0 {
 		t.Fatalf("no working session: %+v, code %d", before, code)
 	}
+	_, sent := pair.bind.seen()
 	if tunnelSolicit(pair.handle) != codeOK {
 		t.Fatal("solicit refused")
 	}
+	// One question per resolver, each from its own goroutine: one that left
+	// after this helper would be a message of the next step. The peer drops
+	// the IPv6 one, so only the sockets show it.
+	eventually(t, "every question", func() bool {
+		_, types := pair.bind.seen()
+		return len(types) >= len(sent)+len(pair.tunnel.resolvers)
+	})
 	question := nextPacket(t, pair.server.Inbound)
 	if _, to, payload, ok := parseUDPPacket(question); !ok || to.Port() != dnsPort ||
 		!bytes.Equal(payload, solicitationQuery) {

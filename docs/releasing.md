@@ -108,6 +108,14 @@ and both rulesets must be `active`.
 
 ## Prepare the checkout
 
+For the first public release, first commit these changes: remove the notice at
+the top of `README.md` and `README.fr.md`, which says that nothing is published,
+and the same sentence from `SECURITY.md`. Check that the version is the one that
+`LICENSING.md` and the supported versions of `SECURITY.md` announce (1.4.7), and
+take a build number above 2. The drafts of `v0.9.1` and `v0.9.2` were trials of
+the signed release, on 30 December 2026: they lack every correction made since,
+so do not publish them.
+
 Release only from a clean checkout of the commit to publish. Push that commit
 to `main` and wait for its Source checks to pass: the push runs every job, the
 Intel engine included, and the release workflow does not wait for them.
@@ -135,6 +143,10 @@ run_id="$(gh run list --workflow ci.yml --event workflow_dispatch --branch main 
 gh run watch "$run_id" --exit-status
 test "$(gh run view "$run_id" --json headSha --jq .headSha)" = "$(git rev-parse HEAD)"
 ```
+
+The CodeQL analysis of the Swift code only runs every week and by hand, and has
+never completed yet. Start it with `gh workflow run codeql.yml --ref main`, read
+its result, and start it again if GitHub had no free Mac.
 
 Then tag it:
 
@@ -333,8 +345,8 @@ git push origin "v$version"
 The tag is pushed before the assets are published and is never moved or
 deleted ([LICENSING.md](../LICENSING.md#source-tags-of-published-releases)).
 Create the GitHub release for the tag, attach the DMG and `SHA256SUMS`, and
-describe the changes and the supported macOS versions. Keep the notarization
-logs with the release records.
+describe the changes and the supported macOS versions. Mark a build meant for
+testers as a pre-release. Keep the notarization logs with the release records.
 
 ## Release workflow
 

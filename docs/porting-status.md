@@ -28,7 +28,8 @@ Swift, Go or Objective-C++ code has to pass them again.
 | Localization generator `--check` | Passes; protected terms are enforced. |
 | Go engine | `gofmt`, `go vet` for the host and for darwin arm64 and amd64, and the tests, including the Stealth relay round trip against the patched Xray. |
 | Xcode project | `generate_project.py --check` passes and the order of its entries does not depend on the host. |
-| Shell scripts | `bash -n` on every script, plus a review for the bash 3.2 that macOS ships. The build, signing and notarization scripts also run with stand-ins for Apple's tools (`tools/tests/release-scripts-test.sh`): no real certificate, profile or notarization has been used yet. |
+| Shell scripts | `bash -n` on every script, plus a review for the bash 3.2 that macOS ships. The build, signing and notarization scripts also run with stand-ins for Apple's tools (`tools/tests/release-scripts-test.sh`). |
+| Signed release (CI, macos-15) | The release workflow ran for the tags `v0.9.1` and `v0.9.2` on 30 December 2026, with the Developer ID certificate and both provisioning profiles: Apple accepted the application and the DMG, both tickets are stapled, and `spctl` answers `Notarized Developer ID`. Neither build has been installed on a Mac yet. |
 | Native build (CI, macos-15, Xcode 16.4) | `tools/build-native.sh` builds the universal Go engine and the OpenVPN 3 Core dependencies (vcpkg); `tools/build-macos.sh --unsigned` compiles and links the application and the network extension, verifies the bundle layout, both architectures (arm64, x86_64) and the macOS 13.0 deployment target, and produces the unsigned DMG. |
 | Native unit tests | Both XCTest targets pass on the CI: `RunnerTests` (application, shared messages and policies) and `TunnelTests`, which compiles the code of the network extension. They start no tunnel. |
 | Running on a Mac | **Not done yet.** Nothing has been launched: the system extension, the tunnels and the user interface on macOS are untested. |
@@ -255,7 +256,9 @@ physical interface:
   within about 5 seconds (`on-demand rule put back`). Quit at the same moment
   ends the application only once the rule is saved;
 - put the Mac to sleep for a minute during a session start: the start goes on
-  after the wake instead of failing at once;
+  after the wake instead of failing at once. The same while OpenVPN connects to
+  a server that does not answer yet: the attempt keeps the rest of its 25
+  seconds after the wake, and succeeds if the server answers in that time;
 - make a first connection fail, without split tunnelling: from a disconnected
   application, turn Wi-Fi off, connect, wait for the error, turn Wi-Fi on and
   watch for 60 seconds. `scutil --nc status "FuzeVPN"` stays disconnected or
@@ -506,7 +509,13 @@ physical interface:
   configuration has it on with split tunnelling. If the extension logs
   `provider start_options_mismatch`, they arrive: it must hold the saved kill
   switch, and the window must show the traffic as blocked. The start options of
-  the application must never log it.
+  the application must never log it. Then the other way round, with the saved kill
+  switch off, nothing connected and a request with the kill switch on. After a
+  **Disconnect**, the extension refuses it unless it carries the `epoch` of the
+  saved configuration: restart the Mac while connected instead. If the options
+  arrive, the extension is expected to hold the traffic of the Mac until a
+  **Disconnect** or a stop in System Settings. Check that both give the network
+  back.
 - Two FuzeVPN configurations: at a first connection, leave the request to add the
   VPN configuration open, end the application with `kill -9`, open it again,
   connect and accept both requests. Note whether **System Settings → VPN** lists
@@ -913,6 +922,11 @@ with the kill switch, then without:
 - the same, but B presses **Cancel** within the next two seconds, several times:
   when traffic stays blocked, one **Disconnect** brings it back, in B's window
   as in A's;
+- A connects with a domain in the split tunnelling list, then disconnects. From
+  B, a standard account, look for that domain in `scutil --nc show FuzeVPN` and
+  in `/Library/Preferences/com.apple.networkextension.plist`, before and after
+  the **Disconnect**. If B can read it, say so in the known limitations (multiple
+  users), and have the **Disconnect** remove the list from the configuration;
 - whether B sees the configuration that A saved, and whether the changes made by
   B reach A's application as notifications (`NEVPNConfigurationChange`,
   `NEVPNStatusDidChange`);
@@ -1092,11 +1106,32 @@ checked with a dictionary in their place.
   `statusItem.button?.window` in that state, with an automatically hidden menu
   bar and over a full-screen application: if they tell the first case from the
   two others, the red button can ask to quit instead of hiding the window.
+- On macOS 26 and later, turn the FuzeVPN icon off in **System Settings → Menu
+  Bar** while FuzeVPN runs, then open FuzeVPN with the icon already off: once
+  normally, once hidden at a login. Note `statusItem.isVisible` each time, with
+  the frame and the `occlusionState` as above. If `isVisible` is false, the
+  window must stay within reach, as when the icon is hidden in the settings of
+  FuzeVPN. If it stays true, the red button hides the window to no icon, and
+  opening FuzeVPN again shows it: the known behaviour behind a notch.
 - Connected, on the connection page, hide the window, minimize it, then cover it
   with another window: in Activity Monitor, the CPU time and the idle wake ups of
   FuzeVPN drop each time. When the window comes back, the duration and the
   counters are right at once and keep moving, also after the display slept and
   after a change of Space.
+- With a development build, which `heap` can read, count the sessions that macOS
+  keeps in the application (`heap <pid> | grep NETunnelProviderSession`) before
+  and after 20 connections and disconnections, then after a day with the
+  application open. Each read of
+  the VPN configurations may leave one behind, and each change of the settings
+  causes two reads. If the number grows with each connection, have
+  `TunnelController` give its state to `VpnActivityObserver` instead of a second
+  read.
+- In the Finder, open `~/Library/Containers`, then the folder of FuzeVPN, and the
+  `com.fuzevpn.app` folder under its `Data/Library/Application Support`: their
+  name ends like the one of an application. If the Finder shows one of them as an
+  application, say in the [diagnostics guide](diagnostics.md) and in
+  [Removal](distribution.md#removal) to use **Show Package Contents** or the
+  Terminal. The identifier itself does not change.
 - Notifications: turn the switch off and on before any connection, and macOS
   asks for the permission. Refused, the switch stays off with the way to allow
   them; the next try opens **System Settings → Notifications**, on FuzeVPN if
@@ -1144,8 +1179,9 @@ checked with a dictionary in their place.
   in the keychain: codesign accepts the SHA-1 it is given, and `codesign -dvv`
   shows the same certificate for the application, the extension, each framework
   and the DMG.
-- `tools/sign-macos.sh`, which the release workflow uses, has never signed with a
-  real certificate. Compare it with a build signed by Xcode:
+- `tools/sign-macos.sh`, which the release workflow uses, signed two builds that
+  Apple notarized, but no Mac has started them. Compare it with a build signed
+  by Xcode:
 
   ```sh
   tools/build-macos.sh --unsigned --no-dmg
@@ -1163,8 +1199,8 @@ checked with a dictionary in their place.
   application, then run it with `--resume <submission ID>`. It submits only the
   DMG. Do the same while it waits for the DMG: it submits nothing, and `stapler`
   accepts both.
-- The first run of the release workflow: the **Sign, notarize and staple** job
-  waits for its approval, and the build job shows no secret.
+- The release workflow: the logs of its build job show no secret. Its **Sign,
+  notarize and staple** job was approved by hand in both runs.
 
 ## Decisions that depend on the FuzeVPN API
 
