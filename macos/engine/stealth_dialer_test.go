@@ -479,6 +479,31 @@ func TestStealthDialerBoundsTheFirstAnswer(t *testing.T) {
 	}
 }
 
+// A device on the path can freeze a connection that was working, without a FIN
+// or a reset. Only the keep-alive probes end it then, and the relay opens
+// another one. This checks the limit given to the system, not its effect.
+func TestStealthDialerBoundsAFrozenConnection(t *testing.T) {
+	_, remote := listenEntry(t, "tcp4")
+	d := newTarget(remote, 1, 0)
+	var probes net.KeepAliveConfig
+	d.connect = func(dialer *net.Dialer, ctx context.Context, network, address string) (net.Conn, error) {
+		probes = dialer.KeepAliveConfig
+		return dialer.DialContext(ctx, network, address)
+	}
+	c, err := d.dial(t.Context(), entryDestination(remote))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if probes.Count == 0 {
+		probes.Count = 9 // the default of net
+	}
+	limit := probes.Idle + time.Duration(probes.Count)*probes.Interval
+	if !probes.Enable || probes.Idle != 45*time.Second || limit != 75*time.Second {
+		t.Fatalf("a frozen connection is kept %v, with %+v", limit, probes)
+	}
+}
+
 // The real pinning applies to the interface set by a path change.
 func TestStealthTargetRepathPinsRealSockets(t *testing.T) {
 	_, remote := listenEntry(t, "tcp4")
