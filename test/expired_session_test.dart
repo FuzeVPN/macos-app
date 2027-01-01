@@ -42,12 +42,16 @@ class _Api extends fixtures.ProbeApi {
   int logins = 0;
   Object? loginError;
 
+  /// Holds a sign-in until it completes.
+  Completer<void>? loginGate;
+
   @override
   Future<AuthSession> login({
     required String email,
     required String password,
   }) async {
     logins++;
+    await loginGate?.future;
     if (loginError case final error?) throw error;
     rejected = false;
     return const AuthSession(accessToken: 'new-synthetic-token');
@@ -653,6 +657,40 @@ void _macOSTests() {
       expect(h.app.vpnStatus, VpnStatus.blocked);
       h.app.dispose();
     });
+
+    for (final scope in [_Scope.full, _Scope.excluded]) {
+      for (final refused in [false, true]) {
+        testWidgets('a tunnel lost during a sign-in comes back after it '
+            '(${scope.name}, credentials ${refused ? 'refused' : 'accepted'})',
+            (tester) async {
+          final h = await _start(connected: true, scope: scope);
+          h.api.rejected = true;
+          await h.app.refreshDevices();
+          h.api.loginGate = Completer();
+          if (refused) {
+            h.api.loginError = const ApiException(
+              statusCode: 401,
+              errorCode: 'invalid_credentials',
+              observedHttpStatus: 401,
+            );
+          }
+          final signingIn = _signIn(h);
+          await _dropTunnel(tester, h);
+          // The attempt that comes due meanwhile waits for the sign-in.
+          await _elapse(tester, 10);
+          expect(h.wireGuard.reconnectCalls, 0);
+
+          h.api.loginGate!.complete();
+          // With exclusions, signing in asks for a Disconnect first.
+          expect(await signingIn, scope == _Scope.full && !refused);
+          await _elapse(tester, 15);
+          expect(h.app.vpnStatus, VpnStatus.connected);
+          expect(h.wireGuard.reconnectCalls, 1);
+          expect(h.wireGuard.disconnectCalls, 0);
+          h.app.dispose();
+        });
+      }
+    }
 
     testWidgets('a sign-in waits for a running resume, and a refused one '
         'leaves the next attempts', (tester) async {
