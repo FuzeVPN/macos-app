@@ -1103,8 +1103,8 @@ final class TunnelController {
         let center = NotificationCenter.default
         observers.append(center.addObserver(
             forName: .NEVPNStatusDidChange, object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.statusDidChange()
+        ) { [weak self] notification in
+            self?.statusDidChange(of: notification.object as? NEVPNConnection)
         })
         observers.append(center.addObserver(
             forName: .NEVPNConfigurationChange, object: nil, queue: .main
@@ -2907,9 +2907,13 @@ final class TunnelController {
 
     // MARK: Notifications
 
-    private func statusDidChange() {
+    private func statusDidChange(of connection: NEVPNConnection?) {
         if manager == nil && started && !managerLoaded {
-            loadManager(create: false) { _ in }
+            // Every read creates connections, whose first status is announced
+            // too. Only a session can select one of several configurations.
+            if let connection = connection, TunnelController.isRunning(connection.status) {
+                loadManager(create: false) { _ in }
+            }
             return
         }
         storeStatus()
