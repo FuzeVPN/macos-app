@@ -214,11 +214,9 @@ final class AppLifecycle: NSObject, NSWindowDelegate {
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         updatePresentation(visible: true)
-        if #available(macOS 14.0, *) {
-            NSApp.activate()
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        // Also on macOS 14 and later, although deprecated: activate() may leave
+        // the window of a menu bar application behind the active one.
+        NSApp.activate(ignoringOtherApps: true)
         // Activation is cooperative: when the system refuses it (another app
         // in front), ask for attention instead, like FlashWindowEx.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
