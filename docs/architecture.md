@@ -465,7 +465,9 @@ menu, following the macOS convention, and the icon can be hidden from the
 settings. macOS does not tell an application that its icon has no room in the
 menu bar, for example behind the notch of a MacBook: the red button then hides
 the window to an icon that cannot be seen. Opening FuzeVPN again (Applications,
-Spotlight) shows the window.
+Spotlight) shows the window. Whether macOS tells it that the icon was turned off
+in **System Settings → Menu Bar** (macOS 26 and later) is not checked yet (see
+the [port status](porting-status.md#10-window-menus-and-notifications)).
 
 ## Accounts, devices and sign-in
 

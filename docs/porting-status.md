@@ -1095,6 +1095,13 @@ checked with a dictionary in their place.
   `statusItem.button?.window` in that state, with an automatically hidden menu
   bar and over a full-screen application: if they tell the first case from the
   two others, the red button can ask to quit instead of hiding the window.
+- On macOS 26 and later, turn the FuzeVPN icon off in **System Settings → Menu
+  Bar** while FuzeVPN runs, then open FuzeVPN with the icon already off: once
+  normally, once hidden at a login. Note `statusItem.isVisible` each time, with
+  the frame and the `occlusionState` as above. If `isVisible` is false, the
+  window must stay within reach, as when the icon is hidden in the settings of
+  FuzeVPN. If it stays true, the red button hides the window to no icon, and
+  opening FuzeVPN again shows it: the known behaviour behind a notch.
 - Connected, on the connection page, hide the window, minimize it, then cover it
   with another window: in Activity Monitor, the CPU time and the idle wake ups of
   FuzeVPN drop each time. When the window comes back, the duration and the
