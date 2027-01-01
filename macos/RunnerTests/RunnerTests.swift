@@ -3822,6 +3822,68 @@ extension RunnerTests {
         }
     }
 
+    /// macOS enables one VPN configuration at a time. Nothing else tells these
+    /// two apart, and their order in the preferences says nothing.
+    func testTheEnabledOneOfTwoEqualConfigurationsConnects() throws {
+        for released in [false, true] {
+            for (first, second) in [(true, false), (false, true), (true, true), (false, false)] {
+                let label = "released \(released), enabled \(first) \(second)"
+                let fixture = try RunnerSessionFixture()
+                let duplicate = try RunnerSessionFixture()
+                for entry in [fixture, duplicate] { entry.change(TunnelIPC.configurationReleasedKey, to: released) }
+                fixture.manager.isEnabled = first
+                duplicate.manager.isEnabled = second
+                fixture.extra = duplicate.manager
+                fixture.command = .success(.null)
+                let enabled = first ? fixture.manager : duplicate.manager
+                var started: NETunnelProviderManager?
+                let failure = connection(fixture, automaticResume: false) { environment in
+                    environment.status = { $0 === started ? .connected : .disconnected }
+                    environment.connectedAt = { $0 === started ? fixture.date : nil }
+                    environment.start = { manager, _ in started = manager }
+                }
+                if first == second {
+                    XCTAssertEqual(failure, "runtime_status_unavailable", label)
+                    XCTAssertNil(started, label)
+                    XCTAssertEqual(fixture.saves, 0, label)
+                } else {
+                    XCTAssertNil(failure, label)
+                    XCTAssertTrue(started === enabled, label)
+                    XCTAssertEqual(fixture.saves, 1, label)
+                    XCTAssertEqual(fixture.requests, ["wireguard.connect"], label)
+                }
+                XCTAssertEqual(fixture.manager.isEnabled, first, label)
+                XCTAssertEqual(duplicate.manager.isEnabled, second, label)
+                XCTAssertEqual(fixture.removals, 0, label)
+            }
+        }
+    }
+
+    func testADisconnectNeverMovesToAnEqualConfigurationEnabledMeanwhile() throws {
+        let fixture = try RunnerSessionFixture()
+        let duplicate = try RunnerSessionFixture()
+        duplicate.manager.isEnabled = false
+        fixture.extra = duplicate.manager
+        fixture.status = .disconnected
+        // The release is refused, and read again before the second try.
+        fixture.refuseRemoval = true
+        fixture.beforeRead = {
+            guard $0.reads == 2 else { return }
+            $0.manager.isEnabled = false
+            $0.extra?.isEnabled = true
+        }
+        let controller = fixture.controller()
+        let settled = expectation(description: "disconnect given up")
+        controller.disconnect(family: .wireguard, stopTimeoutCode: "tunnel_failure") { error in
+            XCTAssertEqual(error?.code, "connection_cancelled")
+            settled.fulfill()
+        }
+        wait(for: [settled], timeout: 5)
+        XCTAssertEqual(fixture.reads, 2)
+        XCTAssertEqual(fixture.saves, 1)
+        XCTAssertEqual(fixture.stops + fixture.requests.count, 0)
+    }
+
     func testUninstallNeverStopsASessionThatReturnedAfterTheWindowChecked() throws {
         let fixture = try RunnerSessionFixture(killSwitch: true)
         fixture.change(TunnelIPC.configurationUserKey, to: "other")
