@@ -509,7 +509,13 @@ physical interface:
   configuration has it on with split tunnelling. If the extension logs
   `provider start_options_mismatch`, they arrive: it must hold the saved kill
   switch, and the window must show the traffic as blocked. The start options of
-  the application must never log it.
+  the application must never log it. Then the other way round, with the saved kill
+  switch off, nothing connected and a request with the kill switch on. After a
+  **Disconnect**, the extension refuses it unless it carries the `epoch` of the
+  saved configuration: restart the Mac while connected instead. If the options
+  arrive, the extension is expected to hold the traffic of the Mac until a
+  **Disconnect** or a stop in System Settings. Check that both give the network
+  back.
 - Two FuzeVPN configurations: at a first connection, leave the request to add the
   VPN configuration open, end the application with `kill -9`, open it again,
   connect and accept both requests. Note whether **System Settings → VPN** lists
