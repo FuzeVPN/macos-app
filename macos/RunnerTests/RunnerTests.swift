@@ -2710,6 +2710,40 @@ final class RunnerTests: XCTestCase {
         XCTAssertEqual(error.code, "storage_failure")
     }
 
+    /// The key may still be whole: no new one takes its place, and a reset
+    /// for an account deletes nothing.
+    func testAnAmneziaWgKeyThatCannotBeReadIsNotReplaced() throws {
+        let item = IdentityStore.amneziaWgIdentityItem
+        let record = try XCTUnwrap(identityRecords(of: "account-a")[item])
+        var later = try XCTUnwrap(JSONSerialization.jsonObject(with: record) as? [String: Any])
+        later["v"] = 2
+        let answers: [(String, IdentityKeychain.ReadResult)] = [
+            ("Keychain error", .failure(errSecInteractionNotAllowed)),
+            ("later version", .found(try JSONSerialization.data(withJSONObject: later))),
+        ]
+        for (label, answer) in answers {
+            for account in ["account-a", "account-b"] {
+                var changed: [String] = []
+                let items = IdentityItems(
+                    read: { $0 == item ? answer : .missing },
+                    write: { item, _ in
+                        changed.append(item)
+                        return errSecSuccess
+                    },
+                    delete: { item in
+                        changed.append(item)
+                        return errSecSuccess
+                    }
+                )
+                let keys = IdentityStore.amneziaWgIdentity(
+                    account: account, create: true, engineRunning: false, items: items)
+                XCTAssertNil(keys?.publicKey, label)
+                XCTAssertFalse(IdentityStore.resetAmneziaWg(account: account, items: items), label)
+                XCTAssertEqual(changed, [], label)
+            }
+        }
+    }
+
     func testADamagedIdentityStaysForItsReader() {
         let damaged = Data("damaged".utf8)
         var stored = [IdentityStore.openVpnActiveItem: damaged]
