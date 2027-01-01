@@ -28,7 +28,8 @@ Swift, Go or Objective-C++ code has to pass them again.
 | Localization generator `--check` | Passes; protected terms are enforced. |
 | Go engine | `gofmt`, `go vet` for the host and for darwin arm64 and amd64, and the tests, including the Stealth relay round trip against the patched Xray. |
 | Xcode project | `generate_project.py --check` passes and the order of its entries does not depend on the host. |
-| Shell scripts | `bash -n` on every script, plus a review for the bash 3.2 that macOS ships. The build, signing and notarization scripts also run with stand-ins for Apple's tools (`tools/tests/release-scripts-test.sh`): no real certificate, profile or notarization has been used yet. |
+| Shell scripts | `bash -n` on every script, plus a review for the bash 3.2 that macOS ships. The build, signing and notarization scripts also run with stand-ins for Apple's tools (`tools/tests/release-scripts-test.sh`). |
+| Signed release (CI, macos-15) | The release workflow ran for the tags `v0.9.1` and `v0.9.2` on 30 December 2026, with the Developer ID certificate and both provisioning profiles: Apple accepted the application and the DMG, both tickets are stapled, and `spctl` answers `Notarized Developer ID`. Neither build has been installed on a Mac yet. |
 | Native build (CI, macos-15, Xcode 16.4) | `tools/build-native.sh` builds the universal Go engine and the OpenVPN 3 Core dependencies (vcpkg); `tools/build-macos.sh --unsigned` compiles and links the application and the network extension, verifies the bundle layout, both architectures (arm64, x86_64) and the macOS 13.0 deployment target, and produces the unsigned DMG. |
 | Native unit tests | Both XCTest targets pass on the CI: `RunnerTests` (application, shared messages and policies) and `TunnelTests`, which compiles the code of the network extension. They start no tunnel. |
 | Running on a Mac | **Not done yet.** Nothing has been launched: the system extension, the tunnels and the user interface on macOS are untested. |
@@ -1146,8 +1147,9 @@ checked with a dictionary in their place.
   in the keychain: codesign accepts the SHA-1 it is given, and `codesign -dvv`
   shows the same certificate for the application, the extension, each framework
   and the DMG.
-- `tools/sign-macos.sh`, which the release workflow uses, has never signed with a
-  real certificate. Compare it with a build signed by Xcode:
+- `tools/sign-macos.sh`, which the release workflow uses, signed two builds that
+  Apple notarized, but no Mac has started them. Compare it with a build signed
+  by Xcode:
 
   ```sh
   tools/build-macos.sh --unsigned --no-dmg
@@ -1165,8 +1167,8 @@ checked with a dictionary in their place.
   application, then run it with `--resume <submission ID>`. It submits only the
   DMG. Do the same while it waits for the DMG: it submits nothing, and `stapler`
   accepts both.
-- The first run of the release workflow: the **Sign, notarize and staple** job
-  waits for its approval, and the build job shows no secret.
+- The release workflow: the logs of its build job show no secret. Its **Sign,
+  notarize and staple** job was approved by hand in both runs.
 
 ## Decisions that depend on the FuzeVPN API
 
