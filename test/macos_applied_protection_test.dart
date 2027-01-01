@@ -5,6 +5,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fuzevpn_macos/app_theme.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/core/secure_store.dart';
@@ -226,6 +227,14 @@ void main() {
     await tester.pump();
     expect(find.text('Portée de la protection inconnue'), findsOneWidget);
     expect(find.text('Protégé'), findsNothing);
+    // The green of the protected state would promise what the text does not.
+    final label = tester.widget<Text>(
+      find.descendant(
+        of: find.byKey(const ValueKey('connection-control-panel')),
+        matching: find.text('VPN connecté'),
+      ),
+    );
+    expect(label.style?.color, AppTheme.ivory);
     await tester.pumpWidget(const SizedBox());
     app.dispose();
   });

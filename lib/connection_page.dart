@@ -474,7 +474,9 @@ class _ConnectionHero extends StatelessWidget {
           : subscriptionRequired
           ? const Color(0xFFFFBE70)
           : switch (controller.vpnStatus) {
-              VpnStatus.connected when controller.usesAnotherAccountsVpn =>
+              VpnStatus.connected
+                  when controller.usesAnotherAccountsVpn ||
+                      controller.tunnelScopeUnknown =>
                 AppTheme.ivory,
               VpnStatus.connected => const Color(0xFF66D9AA),
               VpnStatus.blocked => const Color(0xFFFFBE70),
