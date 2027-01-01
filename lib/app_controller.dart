@@ -7366,7 +7366,9 @@ class AppController extends ChangeNotifier {
             pending != null &&
             !_connectionRequestedByUser) {
           // A first POST can lose its answer after the user has removed
-          // that very device. An automatic retry must not add it again.
+          // that very device. An automatic retry must not add it again. A
+          // list that could not be read proves nothing: on macOS, where the
+          // attempts go on until one succeeds, the next one reads it again.
           final listed = await _readEnrollmentDevices(current);
           if (!current()) return;
           if (!listed ||
@@ -7377,7 +7379,9 @@ class AppController extends ChangeNotifier {
                         ? device.hasWireGuardProfile == true
                         : device.hasAmneziaWgProfile),
               )) {
-            _cancelAutomaticReconnect();
+            if (listed || !PlatformFeatures.endlessReconnect) {
+              _cancelAutomaticReconnect();
+            }
             failure = deviceErrorMessage ??
                 (recoverWireGuard
                     ? _wireGuardPlatformErrorMessage('unexpected_error')

@@ -3,6 +3,7 @@
 // connection is refused, and finds its account and its connection again once
 // the Internet is back, without ever releasing the block by itself.
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
@@ -253,6 +254,53 @@ void main() {
       expect(lab.bridge.disconnectCalls, 0);
       lab.close();
     });
+
+    for (final removed in [false, true]) {
+      testWidgets('a first enrollment without an answer '
+          '${removed ? 'and removed since ends' : 'goes on'} once the device '
+          'list can be read again', (tester) async {
+        final lab = DeviceLab()..store.preference = 'wireguard';
+        lab.server.beforeAnswer['register source'] = () {
+          lab.server.offline = true;
+          throw const HttpException('Connection closed');
+        };
+        await _run(tester, lab.open().initialize());
+        await _run(tester, lab.app.quickConnect());
+        expect(lab.computers, hasLength(1));
+        expect(
+          await lab.store.pendingDeviceEnrollment(accountA.userId),
+          isNotNull,
+        );
+        lab
+          ..close()
+          ..server.offline = false
+          ..bridge.protectionActive = true;
+
+        void unreadable() {
+          lab.server.beforeRequest['devices'] = unreadable;
+          throw refusal(HttpStatus.serviceUnavailable, 'service_unavailable');
+        }
+
+        lab.server.beforeRequest['devices'] = unreadable;
+        await _run(tester, lab.open().initialize());
+        await _elapse(tester, const Duration(seconds: 20));
+        _expectBlocked(lab);
+        expect(lab.bridge.attempts, isEmpty);
+
+        lab.server.beforeRequest.clear();
+        if (removed) lab.server.removeDevice(lab.computers.single.id);
+        await _elapse(tester, const Duration(minutes: 1));
+        if (PlatformFeatures.apiUnderKillSwitch && !removed) {
+          expect(lab.app.vpnStatus, VpnStatus.connected);
+        } else {
+          _expectBlocked(lab);
+        }
+        // Found again with the key that enrolled it, never added twice.
+        expect(lab.computers, hasLength(removed ? 0 : 1));
+        expect(lab.bridge.disconnectCalls, 0);
+        lab.close();
+      });
+    }
 
     for (final launching in [true, false]) {
       for (final signalled in [true, false]) {
