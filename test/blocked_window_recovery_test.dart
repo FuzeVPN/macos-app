@@ -532,6 +532,37 @@ void main() {
       });
     }
 
+    for (final during in [false, true]) {
+      testWidgets('the automatic reconnection turned on '
+          '${during ? 'again during the attempts' : 'while blocked'} tries '
+          'again', (tester) async {
+        final lab = await _enrolled(tester);
+        lab.server.silent.add(serverA.id);
+        if (!during) await _run(tester, lab.app.setAutomaticReconnect(false));
+        lab.bridge.connected = false;
+        await _elapse(tester, const Duration(seconds: 30));
+        _expectBlocked(lab);
+        if (during) await _run(tester, lab.app.setAutomaticReconnect(false));
+        final attempts = lab.bridge.attempts.length;
+
+        // Off, nothing is tried, however long it lasts.
+        await _elapse(tester, const Duration(minutes: 6));
+        expect(lab.bridge.attempts, hasLength(attempts));
+
+        await _run(tester, lab.app.setAutomaticReconnect(true));
+        lab.server.silent.clear();
+        await _elapse(tester, const Duration(minutes: 5, seconds: 10));
+        if (PlatformFeatures.endlessReconnect) {
+          expect(lab.app.vpnStatus, VpnStatus.connected);
+        } else {
+          expect(lab.bridge.attempts, hasLength(attempts));
+        }
+        expect(lab.bridge.protectionActive, isTrue);
+        expect(lab.bridge.disconnectCalls, 0);
+        lab.close();
+      });
+    }
+
     for (final removed in [false, true]) {
       testWidgets('a first enrollment without an answer '
           '${removed ? 'and removed since ends' : 'goes on'} once the device '
