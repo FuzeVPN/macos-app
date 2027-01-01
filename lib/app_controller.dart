@@ -1459,7 +1459,9 @@ class AppController extends ChangeNotifier {
   static const _runtimeVerificationDelays = [250, 1000, 2000];
   // Windows starts the installed service with delayed auto-start. Keep passive
   // observations alive for about five minutes instead of abandoning it before
-  // SCM has started the service. Other observation failures remain short-lived.
+  // SCM has started the service. Other observation failures remain short-lived
+  // there. On macOS, only the user would end that state afterwards: every
+  // failure takes these delays.
   static const _serviceStartupVerificationDelays = [
     250,
     1000,
@@ -3535,7 +3537,9 @@ class AppController extends ChangeNotifier {
   }
 
   void _scheduleRuntimeVerificationRetry() {
-    final delays = _runtimeVerificationFailureCode == 'broker_unavailable'
+    final delays =
+        PlatformFeatures.sharedVpnConfiguration ||
+            _runtimeVerificationFailureCode == 'broker_unavailable'
         ? _serviceStartupVerificationDelays
         : _runtimeVerificationDelays;
     if (_disposed ||

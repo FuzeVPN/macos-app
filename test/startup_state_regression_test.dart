@@ -992,6 +992,65 @@ void main() {
     app.dispose();
   });
 
+  for (final running in [true, false]) {
+    testWidgets('macOS: the state is read again by itself after a longer '
+        'failure (tunnel: $running)', (tester) async {
+      withHostPlatform(HostPlatform.macos);
+      final wg = _StartupWireGuard()
+        ..connected = running
+        ..protectionActive = true
+        ..statusUnavailable = true
+        ..protectionUnavailable = true;
+      final ov = _StartupOpenVpn()..statusUnavailable = true;
+      final app = _makeController(
+        api: _StartupApi(),
+        wireguard: wg,
+        openVpn: ov,
+      );
+      await _initialize(tester, app);
+      for (var second = 0; second < 5; second++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(app.runtimeVerificationPending, isTrue);
+
+      wg.statusUnavailable = wg.protectionUnavailable = false;
+      ov.statusUnavailable = false;
+      for (var second = 0; second < 5; second++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(app.runtimeVerificationPending, isFalse);
+      expect(
+        app.vpnStatus,
+        running ? VpnStatus.connected : VpnStatus.blocked,
+      );
+      expect(wg.disconnectCalls + wg.connectCalls, 0);
+      app.dispose();
+    });
+  }
+
+  testWidgets('macOS: these reads end after about five minutes', (
+    tester,
+  ) async {
+    withHostPlatform(HostPlatform.macos);
+    final wg = _StartupWireGuard()..statusUnavailable = true;
+    final ov = _StartupOpenVpn()..statusUnavailable = true;
+    final app = _makeController(
+      api: _StartupApi(),
+      wireguard: wg,
+      openVpn: ov,
+    );
+    await _initialize(tester, app);
+    for (var second = 0; second < 340; second++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    final calls = wg.statusCalls;
+    await tester.pump(const Duration(minutes: 5));
+    expect(wg.statusCalls, calls);
+    expect(app.runtimeVerificationPending, isTrue);
+    expect(wg.prepareCalls + wg.connectCalls + wg.disconnectCalls, 0);
+    app.dispose();
+  });
+
   testWidgets('dispose cancels passive startup retries', (tester) async {
     final wg = _StartupWireGuard()..statusUnavailable = true;
     final app = _makeController(api: _StartupApi(), wireguard: wg);
