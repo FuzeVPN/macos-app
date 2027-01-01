@@ -467,7 +467,12 @@ extension AmneziaWgFlow on AppController {
           // the service then keeps native IPv6 blocked.
           familiesChanged = true;
           dualStack = false;
-          unawaited(refreshLocations());
+          // Only a requested connection gives [destinationAllowed]. On macOS
+          // a background preparation leaves the catalogue alone: once read, it
+          // would start the same preparation again, without any pause.
+          if (destinationAllowed != null || !PlatformFeatures.isMacOS) {
+            unawaited(refreshLocations());
+          }
           await DiagnosticLog.record(
             area: 'network',
             event: 'ipv6_enrollment_fallback',
