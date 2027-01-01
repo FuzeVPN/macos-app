@@ -916,6 +916,11 @@ with the kill switch, then without:
 - the same, but B presses **Cancel** within the next two seconds, several times:
   when traffic stays blocked, one **Disconnect** brings it back, in B's window
   as in A's;
+- A connects with a domain in the split tunnelling list, then disconnects. From
+  B, a standard account, look for that domain in `scutil --nc show FuzeVPN` and
+  in `/Library/Preferences/com.apple.networkextension.plist`, before and after
+  the **Disconnect**. If B can read it, say so in the known limitations (multiple
+  users), and have the **Disconnect** remove the list from the configuration;
 - whether B sees the configuration that A saved, and whether the changes made by
   B reach A's application as notifications (`NEVPNConfigurationChange`,
   `NEVPNStatusDidChange`);
