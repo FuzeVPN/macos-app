@@ -15,6 +15,7 @@ import 'package:fuzevpn_macos/app_exit.dart';
 import 'package:fuzevpn_macos/core/models.dart';
 import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/core/stealth_cache.dart';
+import 'package:fuzevpn_macos/core/window_bridge.dart';
 import 'package:fuzevpn_macos/core/windows_update_controller.dart';
 import 'package:fuzevpn_macos/l10n/app_localizations.dart';
 import 'package:fuzevpn_macos/l10n/framework_localizations.dart';
@@ -108,6 +109,48 @@ void main() {
       expect(h.app.profile, isNotNull);
       expect(h.app.savedSessionVerificationPending, isFalse);
       expect(h.app.locations, isNotEmpty);
+      h.app.dispose();
+    });
+  }
+
+  for (final event in [
+    WindowsConnectivityEvent.systemResumed,
+    WindowsConnectivityEvent.networkAvailable,
+  ]) {
+    testWidgets('a silent OpenVPN session outlives ${event.name}', (
+      tester,
+    ) async {
+      final h = await _open();
+      await _elapse(tester, const Duration(seconds: 30));
+      expect(h.app.vpnStatus, VpnStatus.connected);
+
+      // The monitor has not confirmed the loss yet.
+      h.engine.goSilent();
+      await h.window.listener!(event);
+      await _elapse(tester, const Duration(seconds: 30));
+      expect(h.engine.reconnectCalls, 0);
+      expect(h.engine.session, isTrue);
+      expect(h.app.vpnStatus, VpnStatus.error);
+      expect(h.app.errorMessage, _silentServer);
+
+      h.engine.answer();
+      await _elapse(tester, const Duration(seconds: 6));
+      expect(h.engine.reconnectCalls, 0);
+      expect(h.app.vpnStatus, VpnStatus.connected);
+      h.app.dispose();
+    });
+
+    testWidgets('${event.name} reconnects an OpenVPN session that ended', (
+      tester,
+    ) async {
+      final h = await _open();
+      await _elapse(tester, const Duration(seconds: 30));
+
+      h.engine.end();
+      await h.window.listener!(event);
+      await _elapse(tester, const Duration(seconds: 4));
+      expect(h.engine.reconnectCalls, 1);
+      expect(h.app.vpnStatus, VpnStatus.connected);
       h.app.dispose();
     });
   }
@@ -223,6 +266,7 @@ typedef _Harness = ({
   _Api api,
   _OpenVpn engine,
   ProbeWireGuard wireguard,
+  ProbeWindow window,
 });
 
 Future<_Harness> _open({
@@ -239,16 +283,24 @@ Future<_Harness> _open({
   final wireguard = (cached == null ? ProbeWireGuard() : _Fallback(engine))
     ..appliedKillSwitch = killSwitch;
   final api = _Api(engine);
+  final window = ProbeWindow();
   final app = AppController(
     api: api,
     store: (cached ?? _Store(preference))..killSwitchSetting = killSwitch,
     wireguard: wireguard,
     openVpn: engine,
-    window: ProbeWindow(),
+    window: window,
     updates: _NoUpdates(),
+    now: TestWidgetsFlutterBinding.instance.clock.now,
   );
   await app.initialize();
-  return (app: app, api: api, engine: engine, wireguard: wireguard);
+  return (
+    app: app,
+    api: api,
+    engine: engine,
+    wireguard: wireguard,
+    window: window,
+  );
 }
 
 Future<void> _elapse(WidgetTester tester, Duration total) async {

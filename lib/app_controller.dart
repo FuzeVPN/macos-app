@@ -5203,10 +5203,21 @@ class AppController extends ChangeNotifier {
         // is left to the health monitor, which bounds that uncertainty.
         final generation = _connectionStateMachine.generation;
         final running = await _safe<bool>(_isTunnelStillConnected(protocol));
+        // Without the kill switch, a silent OpenVPN session holds the traffic
+        // and an attempt would end it: the health monitor confirms that loss,
+        // then leaves the session to its retries (see [_openVpnStillRetries]).
+        final stillRetries =
+            running == false &&
+            PlatformFeatures.silentTunnelKeepsRoutes &&
+            protocol == VpnProtocol.openVpn &&
+            (_preferences.protocolNeedsReload ||
+                protocolPreference == VpnProtocolPreference.openVpn) &&
+            (await _readNativeProtection(protocol))?.status?.phase == 'tunnel';
         if (!_isCurrentConnectionGeneration(generation) ||
             vpnStatus != VpnStatus.connected ||
             activeProtocol != protocol ||
-            running != false) {
+            running != false ||
+            stillRetries) {
           return;
         }
       }

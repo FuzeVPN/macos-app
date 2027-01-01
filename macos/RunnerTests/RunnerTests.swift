@@ -2806,6 +2806,7 @@ private final class RunnerSessionFixture {
     var generation = "original"
     var sessionGeneration = "displayed"
     var liveOwner = TunnelOwner.wireguard
+    var engineRunning = false
     var installed = true
     var extra: NETunnelProviderManager?
     var reverseOrder = false
@@ -2932,7 +2933,7 @@ private final class RunnerSessionFixture {
                 done(.success(.object([
                     "owner": .string(self.liveOwner.rawValue), "phase": .string("standby"),
                     "killSwitch": .bool(false), "ipv4Only": .bool(false),
-                    "engineRunning": .bool(false), "connectInFlight": .bool(false),
+                    "engineRunning": .bool(self.engineRunning), "connectInFlight": .bool(false),
                     "mutationGeneration": .string(self.generation),
                     "sessionGeneration": .string(self.sessionGeneration),
                 ])))
@@ -2948,15 +2949,23 @@ private final class RunnerSessionFixture {
 
 extension RunnerTests {
     private func automaticConnection(_ fixture: RunnerSessionFixture) -> String? {
-        let controller = fixture.controller()
-        let completed = expectation(description: "automatic connection")
+        connection(fixture, automaticResume: true)
+    }
+
+    private func connection(
+        _ fixture: RunnerSessionFixture,
+        automaticResume: Bool,
+        configure: (inout TunnelEnvironment) -> Void = { _ in }
+    ) -> String? {
+        let controller = fixture.controller(configure: configure)
+        let completed = expectation(description: "connection")
         let request = ConnectRequest(
             plan: fixture.plan, prepare: TunnelRequest(method: "wireguard.prepareConnection", args: .object([:])),
             method: "wireguard.connect", arguments: .object([:]), secret: nil)
         var failure: String?
         XCTAssertTrue(controller.enqueue { done in
             let attempt = controller.beginAttempt(.wireguard)
-            controller.connect(request, automaticResume: true, attempt: attempt) { result in
+            controller.connect(request, automaticResume: automaticResume, attempt: attempt) { result in
                 if case .failure(let error) = result { failure = error.code }
                 controller.endAttempt(attempt)
                 done()
@@ -3463,6 +3472,43 @@ extension RunnerTests {
         XCTAssertEqual(fixture.starts, 1)
         XCTAssertEqual(fixture.saves, 1)
         XCTAssertEqual(fixture.stops + fixture.requests.count, 0)
+    }
+
+    /// Without the kill switch, when the extension does not answer the status
+    /// read that precedes the command: the session that the request started
+    /// ends, since macOS would show a connected VPN over clear traffic.
+    func testUnansweredStatusEndsOnlyTheIdleSessionThatTheRequestStarted() throws {
+        for automaticResume in [false, true] {
+            for (scenario, starts, stops) in [
+                ("started", 1, 1), ("already running", 0, 0), ("engine", 1, 0), ("successor", 1, 0),
+            ] {
+                let label = "\(scenario), automatic \(automaticResume)"
+                let fixture = try RunnerSessionFixture()
+                fixture.command = .success(.null)
+                if scenario != "already running" { fixture.status = .disconnected }
+                var reads = 0
+                let failure = connection(fixture, automaticResume: automaticResume) { environment in
+                    let send = environment.send
+                    environment.send = { method, done in
+                        if method == TunnelMethod.sessionStatus {
+                            reads += 1
+                            if reads == 1 {
+                                done(.failure(TunnelError("runtime_status_unavailable")))
+                                return
+                            }
+                            fixture.engineRunning = scenario == "engine"
+                            if scenario == "successor" { fixture.generation = "read \(reads)" }
+                        }
+                        send?(method, done)
+                    }
+                }
+                XCTAssertEqual(failure, "runtime_status_unavailable", label)
+                XCTAssertEqual(fixture.requests, [], label)
+                XCTAssertEqual(fixture.starts, starts, label)
+                XCTAssertEqual(fixture.stops, stops, label)
+                XCTAssertEqual(fixture.status, stops == 1 ? .disconnected : .connected, label)
+            }
+        }
     }
 
     func testPartialRemovalRemainsVisibleAndIsReconciledAtLaunch() throws {

@@ -1841,10 +1841,13 @@ final class TunnelController {
         completion: @escaping (Result<JSONValue, TunnelError>) -> Void
     ) {
         let transport = error.code.hasPrefix("broker_")
+        // None when the request was never sent, its status read having failed.
+        // The session it started is then retired on its first idle generation.
+        let addressed = attempt.cleanupGeneration
         guard !retainsProtection, !transport, startedNow || error.code != "tunnel_active",
               error.code != "runtime_owned_by_another_user",
               let expected = attempt.cleanup, !expected.onDemand,
-              let generation = attempt.cleanupGeneration, !generation.isEmpty, let manager = manager,
+              startedNow || addressed != nil, let manager = manager,
               cleanupIdentity(manager, family: attempt.family) == expected else {
             completion(.failure(error))
             return
@@ -1854,7 +1857,8 @@ final class TunnelController {
         let finish = { completion(.failure(error)) }
         sessionStatus(mutationProbe: true) { result in
             guard case .success(let status) = result, !status.engineRunning, !status.connectInFlight,
-                  status.mutationGeneration == generation else {
+                  let generation = status.mutationGeneration, !generation.isEmpty,
+                  addressed == nil || addressed == generation else {
                 finish()
                 return
             }
