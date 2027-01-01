@@ -45943,7 +45943,7 @@ const translationCatalogs = <String, Map<String, String>>{
     "Souhaitez-vous vraiment changer de serveur ? Votre connexion VPN sera interrompue pendant le changement, puis rétablie automatiquement.": "አገልጋዩን መቀየር እርግጠኛ ነዎት? በለውጡ ወቅት የ VPN ግንኙነትዎ ይቋረጣል፣ ከዚያም በራስ-ሰር እንደገና ይገናኛል።",
     "Statut indisponible": "ሁኔታው አይገኝም",
     "Stockage protégé": "የተጠበቀ ማከማቻ",
-    "Supprimer": "ሰርዝ",
+    "Supprimer": "አጥፋ",
     "Sur macOS, les règles de routage du VPN s’appliquent aussi au DNS et à WebRTC.": "በ macOS ላይ የ VPN የመስመር ምርጫ ደንቦች ለ DNS እና ለ WebRTC ጭምር ተፈጻሚ ይሆናሉ።",
     "Système": "ስርዓት",
     "Sécurité": "ደህንነት",

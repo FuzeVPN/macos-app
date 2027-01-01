@@ -224,6 +224,17 @@ void main() {
     );
   });
 
+  test('a window that erases something names its two buttons apart', () {
+    for (final MapEntry(key: code, value: catalog)
+        in translationCatalogs.entries) {
+      expect(
+        catalog['Supprimer']!.toLowerCase(),
+        isNot(catalog['Annuler']!.toLowerCase()),
+        reason: code,
+      );
+    }
+  });
+
   test('the device page counts devices, not VPN locations', () {
     for (final code in ['hi', 'ja', 'zh_Hant']) {
       final catalog = translationCatalogs[code]!;
