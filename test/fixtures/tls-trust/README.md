@@ -14,3 +14,8 @@ this local test server. Never use it in production. No CA private key is stored.
 `root-certificate.der` and `root-certificate.pem` encode the same public root.
 Tests inject this root as the result of successful platform verification, then
 require a new strict TLS handshake to succeed.
+
+`expired-portal-certificate.pem` is a self-signed certificate for
+`portal.example.test`, valid from 1 January 2020 to 1 January 2021, like the one
+of a captive portal that answers in place of the service. It uses the same
+public test key. Never install it in a trust store.

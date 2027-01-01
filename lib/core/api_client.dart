@@ -2178,10 +2178,13 @@ class _ResolvedApiConnection {
               context: activeContext,
               onBadCertificate: (certificate) {
                 // macOS reports every rejection as the same failure: only
-                // the certificate tells a wrong date.
+                // the certificate tells a wrong date. A self-signed one comes
+                // from a box of the network, such as a captive portal, not
+                // from the service: its dates prove nothing.
                 final date = now();
-                if (date.isBefore(certificate.startValidity) ||
-                    date.isAfter(certificate.endValidity)) {
+                if (certificate.issuer != certificate.subject &&
+                    (date.isBefore(certificate.startValidity) ||
+                        date.isAfter(certificate.endValidity))) {
                   dateRejected = true;
                 }
                 final der = certificate.der;
