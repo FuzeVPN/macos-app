@@ -1107,6 +1107,12 @@ checked with a dictionary in their place.
   FuzeVPN drop each time. When the window comes back, the duration and the
   counters are right at once and keep moving, also after the display slept and
   after a change of Space.
+- In the Finder, open `~/Library/Containers`, then the folder of FuzeVPN, and the
+  `com.fuzevpn.app` folder under its `Data/Library/Application Support`: their
+  name ends like the one of an application. If the Finder shows one of them as an
+  application, say in the [diagnostics guide](diagnostics.md) and in
+  [Removal](distribution.md#removal) to use **Show Package Contents** or the
+  Terminal. The identifier itself does not change.
 - Notifications: turn the switch off and on before any connection, and macOS
   asks for the permission. Refused, the switch stays off with the way to allow
   them; the next try opens **System Settings → Notifications**, on FuzeVPN if
