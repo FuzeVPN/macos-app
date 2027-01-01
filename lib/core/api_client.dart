@@ -1298,19 +1298,6 @@ class ApiClient {
     }
   }
 
-  Future<DeviceProfiles> deviceProfiles({
-    required String token,
-    required String deviceId,
-  }) async {
-    final response = await _request(
-      'GET',
-      '/v1/devices/${Uri.encodeComponent(deviceId)}/profiles',
-      token: token,
-    );
-    final body = await _readJsonObject(response);
-    return DeviceProfiles.fromJson(body);
-  }
-
   Future<OpenVpnActivation> createOpenVpnProfile({
     required String token,
     required String deviceId,

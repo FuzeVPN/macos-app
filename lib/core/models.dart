@@ -820,43 +820,6 @@ class DeviceList {
   }
 }
 
-class VpnProfile {
-  const VpnProfile({required this.protocol, required this.status});
-
-  final VpnProtocol protocol;
-  final String status;
-
-  factory VpnProfile.fromJson(Map<String, dynamic> json) {
-    final protocol = json['protocol'];
-    final parsedProtocol = protocol is String
-        ? vpnProtocolFromApi(protocol)
-        : null;
-    if (parsedProtocol == null) {
-      throw const FormatException('Profil VPN invalide.');
-    }
-    final status = json['status'];
-    return VpnProfile(
-      protocol: parsedProtocol,
-      status: status is String && RegExp(r'^[a-z0-9_]{1,64}$').hasMatch(status)
-          ? status
-          : 'unknown',
-    );
-  }
-}
-
-class DeviceProfiles {
-  const DeviceProfiles({required this.profiles});
-
-  final List<VpnProfile> profiles;
-
-  factory DeviceProfiles.fromJson(Map<String, dynamic> json) => DeviceProfiles(
-    profiles: (json['profiles'] as List? ?? const [])
-        .whereType<Map<String, dynamic>>()
-        .map(VpnProfile.fromJson)
-        .toList(growable: false),
-  );
-}
-
 /// Activation data is intentionally short-lived. It is handed straight to
 /// the Windows OpenVPN bridge and is never displayed, logged or persisted by
 /// Dart, which keeps only [notAfter]: at the next connection it decides
