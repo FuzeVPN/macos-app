@@ -3560,6 +3560,113 @@ extension RunnerTests {
         }
     }
 
+    /// What the window reads.
+    private func protectionState(_ controller: TunnelController) -> [String: JSONValue]? {
+        let read = expectation(description: "status read")
+        var state: [String: JSONValue]?
+        controller.networkProtectionStatus(family: .wireguard) { result in
+            state = try? result.get()
+            read.fulfill()
+        }
+        wait(for: [read], timeout: 5)
+        return state
+    }
+
+    /// Posts what macOS announces, and waits until the controller has read
+    /// what it reads then (`answered`) and has saved the release that a stop
+    /// owes.
+    private func announce(
+        _ notification: Notification.Name, to controller: TunnelController, answered: XCTestExpectation
+    ) {
+        // Saving the release reads the preferences again.
+        answered.assertForOverFulfill = false
+        NotificationCenter.default.post(name: notification, object: nil)
+        wait(for: [answered], timeout: 5)
+        let drained = expectation(description: "operations done")
+        XCTAssertTrue(controller.enqueue { done in done(); drained.fulfill() })
+        wait(for: [drained], timeout: 5)
+    }
+
+    /// In System Settings, or by another VPN that takes its place. The rule
+    /// and includeAllNetworks must not go on blocking the network then.
+    func testAConfigurationChangedOutsideTheApplicationIsAStop() throws {
+        for change in ["none", "disabled", "rule off", "removed"] {
+            let fixture = try RunnerSessionFixture(killSwitch: true)
+            let controller = fixture.controller(observeChanges: true) { environment in
+                // The end of the session alone says nothing here.
+                environment.extensionActivated = { false }
+            }
+            XCTAssertEqual(protectionState(controller)?["active"]?.boolValue, true, change)
+            // Every read of the preferences makes new objects.
+            let next = NETunnelProviderManager()
+            next.protocolConfiguration = fixture.manager.protocolConfiguration?.copy() as? NEVPNProtocol
+            next.isEnabled = change != "disabled"
+            next.onDemandRules = fixture.manager.onDemandRules
+            next.isOnDemandEnabled = change != "rule off"
+            fixture.manager = next
+            fixture.installed = change != "removed"
+            fixture.status = .disconnected
+            let answered = expectation(description: change)
+            fixture.afterRead = { _ in answered.fulfill() }
+            announce(.NEVPNConfigurationChange, to: controller, answered: answered)
+
+            let state = protectionState(controller)
+            XCTAssertEqual(state?["active"]?.boolValue, false, change)
+            XCTAssertEqual(state?["stoppedOutsideApp"]?.boolValue, change != "none", change)
+            let released = ["disabled", "rule off"].contains(change)
+            XCTAssertEqual(fixture.saves, released ? 1 : 0, change)
+            XCTAssertEqual(next.isOnDemandEnabled, !released, change)
+            XCTAssertEqual(next.protocolConfiguration?.includeAllNetworks, !released, change)
+            XCTAssertEqual(fixture.starts + fixture.stops + fixture.requests.count, 0, change)
+        }
+    }
+
+    /// A session that ends without an error was stopped by the user, unless
+    /// the rule restarts it, or the extension is being replaced: an update
+    /// ends the session in the same way.
+    func testOnlyAnEndThatTheUserCausedIsAStop() throws {
+        let refusal = TunnelError(RestorePolicy.stoppedOutsideApp).nsError
+        // Whether the extension is activated at the end, then once the error
+        // is read.
+        let cases: [(
+            label: String, killSwitch: Bool, before: NEVPNStatus, error: NSError?,
+            atTheEnd: Bool, atTheAnswer: Bool, stop: Bool
+        )] = [
+            ("stopped by the user", false, .connected, nil, true, true, true),
+            ("extension being replaced", false, .connected, nil, false, false, false),
+            ("extension replaced meanwhile", false, .connected, nil, false, true, false),
+            ("replacement just begun", false, .connected, nil, true, false, false),
+            ("restarted by the rule", true, .connected, nil, true, true, false),
+            ("restart refused by the extension", true, .connecting, refusal, true, true, true),
+        ]
+        for entry in cases {
+            let fixture = try RunnerSessionFixture(killSwitch: entry.killSwitch)
+            fixture.status = entry.before
+            var activated = true
+            let answered = expectation(description: entry.label)
+            let controller = fixture.controller(observeChanges: true) { environment in
+                environment.extensionActivated = { activated }
+                environment.startFailure = { _, done in
+                    activated = entry.atTheAnswer
+                    done(entry.error)
+                    // The controller handles it in the next turn.
+                    DispatchQueue.main.async { answered.fulfill() }
+                }
+            }
+            XCTAssertEqual(protectionState(controller)?["active"]?.boolValue, true, entry.label)
+            fixture.status = .disconnected
+            activated = entry.atTheEnd
+            announce(.NEVPNStatusDidChange, to: controller, answered: answered)
+
+            let state = protectionState(controller)
+            XCTAssertEqual(state?["active"]?.boolValue, false, entry.label)
+            XCTAssertEqual(state?["stoppedOutsideApp"]?.boolValue, entry.stop, entry.label)
+            XCTAssertEqual(fixture.saves, entry.stop ? 1 : 0, entry.label)
+            XCTAssertEqual(fixture.manager.isOnDemandEnabled, entry.killSwitch && !entry.stop, entry.label)
+            XCTAssertEqual(fixture.starts + fixture.stops + fixture.requests.count, 0, entry.label)
+        }
+    }
+
     func testAutomaticWriteCannotUseAnotherConfigurationOnSuccessfulReload() throws {
         let fixture = try RunnerSessionFixture()
         fixture.status = .disconnected
