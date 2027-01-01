@@ -5,9 +5,11 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fuzevpn_macos/app_controller.dart';
 import 'package:fuzevpn_macos/core/models.dart';
+import 'package:fuzevpn_macos/core/native_tunnel_errors.dart';
 import 'package:fuzevpn_macos/core/platform_features.dart';
 import 'package:fuzevpn_macos/core/window_bridge.dart';
 
@@ -555,6 +557,45 @@ void main() {
         if (PlatformFeatures.endlessReconnect) {
           expect(lab.app.vpnStatus, VpnStatus.connected);
         } else {
+          expect(lab.bridge.attempts, hasLength(attempts));
+        }
+        expect(lab.bridge.protectionActive, isTrue);
+        expect(lab.bridge.disconnectCalls, 0);
+        lab.close();
+      });
+    }
+
+    for (final resumed in [true, false]) {
+      testWidgets('an automatic ${resumed ? 'resume' : 'connection'} that '
+          'nobody cancelled is not the last one', (tester) async {
+        if (!resumed && !PlatformFeatures.endlessReconnect) {
+          markTestSkipped('Windows runs no connection when nothing resumes.');
+          return;
+        }
+        final lab = await _enrolled(tester, preference: 'wireguard');
+        final cancelled = PlatformException(code: connectionCancelledCode);
+        // The system replaces the session under the attempt.
+        if (resumed) {
+          lab.bridge.resumeGate = Completer()
+            ..future.ignore()
+            ..completeError(cancelled);
+        } else {
+          lab.bridge
+            ..resumesNothing = true
+            ..duringHandshake = () => throw cancelled;
+        }
+        lab.bridge.connected = false;
+        await _elapse(tester, const Duration(seconds: 20));
+        _expectBlocked(lab);
+        expect(lab.app.errorMessage, connectionCancelledBlockedMessage);
+        final attempts = lab.bridge.attempts.length;
+
+        lab.bridge.resumeGate = null;
+        await _elapse(tester, const Duration(minutes: 5, seconds: 10));
+        if (PlatformFeatures.endlessReconnect) {
+          expect(lab.app.vpnStatus, VpnStatus.connected);
+        } else {
+          _expectBlocked(lab);
           expect(lab.bridge.attempts, hasLength(attempts));
         }
         expect(lab.bridge.protectionActive, isTrue);

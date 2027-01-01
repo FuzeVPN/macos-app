@@ -315,7 +315,9 @@ another one, nor after a
 **Disconnect**, a stop made outside the application or the removal of this Mac
 from the account, while a server change is followed, over the session of
 another macOS account, nor without an account, except for a tunnel that the
-extension may resume without one.
+extension may resume without one. An attempt cancelled while it prepares the
+protection counts as a stop made outside the application: macOS gives the same
+answer to both.
 
 Without the kill switch, nothing is blocked between two attempts and the main
 button connects at once. The window then says that FuzeVPN will try again by
